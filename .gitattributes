@@ -5,3 +5,7 @@
 *.mp4 binary
 *.mp3 binary
 *.wav binary
+
+# 哈希锁定的兼容源码与测试夹具按二进制处理，禁止行尾转换
+tests/fixtures/** binary
+resources/source_cache_compat/** binary

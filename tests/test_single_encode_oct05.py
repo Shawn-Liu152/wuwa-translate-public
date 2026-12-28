@@ -104,8 +104,15 @@ def test_incomplete_preparation_is_hidden_even_without_success_pointer(manager):
         with pytest.raises(FileNotFoundError): manager.artifact_path(row['id'], name)
 
 
-def test_burn_accepts_prepared_range_and_change_invalidates_delivery(manager, monkeypatch):
+def test_burn_accepts_prepared_range_and_change_invalidates_delivery(manager, monkeypatch, tmp_path):
     row, video, receipt, subtitle = prepared_job(manager)
+    fake_ffprobe = tmp_path / 'ffprobe.exe'
+    fake_ffprobe.write_bytes(b'')
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil, 'which',
+        lambda name, *a, **kw: str(fake_ffprobe) if name == 'ffprobe' else real_which(name, *a, **kw),
+    )
     # Simulate the actual ffprobe boundary, preserving the real PTS validator.
     # Keyframe preroll starts at 6s and both streams cover 7.37..13.21s.
     observed = []

@@ -27,6 +27,8 @@ def main():
         pass
     with args.output.open('x', encoding='utf-8') as out:
         out.write(render_report(job))
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
     print('已生成任务耗时诊断')
 
 

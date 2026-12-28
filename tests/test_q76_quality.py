@@ -1,4 +1,5 @@
 """q76 regression tests: Whisper hyphen attachment, EN morphological entity guard, JA/KO entity & hallucination fixes."""
+import sys
 from types import SimpleNamespace
 import pytest
 
@@ -28,8 +29,7 @@ def _run_mock_whisper(monkeypatch, segments, language="en"):
     monkeypatch.setattr(wt, "_preflight_cuda_runtime", lambda: [])
     monkeypatch.setattr(wt, "_select_vad_runtime", lambda: True)
     monkeypatch.setattr(wt, "_vad_import_safe", lambda: True)
-    import faster_whisper
-    monkeypatch.setattr(faster_whisper, "WhisperModel", FakeModel)
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=FakeModel))
     return wt.transcribe("dummy.wav", model_size="fake", language=language, use_vad=False)
 
 
