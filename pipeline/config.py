@@ -9,6 +9,7 @@
 - 日志级别
 """
 import ipaddress
+import math
 import os
 import re
 from urllib.parse import urlsplit, urlunsplit
@@ -165,6 +166,26 @@ class Config:
     PROVIDER = _PROVIDER_OVERRIDE or infer_provider(LLM_BASE_URL)
     LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.3"))
     LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "8192"))  # 推理模型需要更大空间
+    # Admission control is shared by endpoint+model within this workbench
+    # process. Zero RPM/TPM means unconfigured; it does not infer an upstream quota.
+    # 默认上限与 UI/翻译器最大并发 MAX_CONCURRENT=8 对齐（默认翻译并发仍为 3），
+    # 避免用户主动调高 translation_parallelism (4..8) 时在网关准入层被静默限死在 3。
+    LLM_PROVIDER_CONCURRENCY = int(os.getenv("LLM_PROVIDER_CONCURRENCY", "8"))
+    LLM_PROVIDER_RPM = int(os.getenv("LLM_PROVIDER_RPM", "0"))
+    LLM_PROVIDER_TPM = int(os.getenv("LLM_PROVIDER_TPM", "0"))
+    LLM_PROVIDER_FAILURE_THRESHOLD = int(os.getenv("LLM_PROVIDER_FAILURE_THRESHOLD", "3"))
+    LLM_PROVIDER_CIRCUIT_SECONDS = float(os.getenv("LLM_PROVIDER_CIRCUIT_SECONDS", "30"))
+    if (LLM_PROVIDER_CONCURRENCY < 1 or LLM_PROVIDER_RPM < 0 or LLM_PROVIDER_TPM < 0
+            or LLM_PROVIDER_FAILURE_THRESHOLD < 1 or not math.isfinite(LLM_PROVIDER_CIRCUIT_SECONDS)
+            or LLM_PROVIDER_CIRCUIT_SECONDS <= 0):
+        raise ValueError("LLM provider 并发/熔断必须为正数，RPM/TPM 必须为非负整数")
+    # Total wall time and idle read budgets are independent of transport retry
+    # counts. Qwen3.8 Flash defaults come from the successful bounded probes;
+    # other endpoints retain their existing 300s single-request allowance.
+    LLM_BATCH_DEADLINE_SECONDS = float(os.getenv("LLM_BATCH_DEADLINE_SECONDS", "360"))
+    LLM_QWEN38_BATCH_DEADLINE_SECONDS = float(os.getenv("LLM_QWEN38_BATCH_DEADLINE_SECONDS", "240"))
+    if any(not math.isfinite(value) or value <= 0 for value in (LLM_BATCH_DEADLINE_SECONDS, LLM_QWEN38_BATCH_DEADLINE_SECONDS)):
+        raise ValueError("LLM 批次总时限必须是正数")
     # PERF-P0-02：任务前 API/模型权限预检开关。
     # "on"（默认）= 现行为：需要翻译的全新/部分恢复任务先做一次 128 token 预检。
     # "off" = 跳过预检，错误改由第一批暴露（省一次往返，坏 key 会多花一个批次的请求）。
@@ -173,6 +194,12 @@ class Config:
     if _PREFLIGHT_RAW not in {"on", "off", "true", "false", "1", "0"}:
         raise ValueError("LLM_PREFLIGHT 只接受 on/off/true/false/1/0")
     LLM_PREFLIGHT_ENABLED = _PREFLIGHT_RAW in {"on", "true", "1"}
+    # 国内直连大模型端点自动绕过下载代理，避免全局代理绕路海外或关闭代理时断连；
+    # 设为 "off" 时强制按配置代理转发全部翻译请求。
+    _BYPASS_DOMESTIC_RAW = os.getenv("LLM_PROXY_BYPASS_DOMESTIC", "on").strip().lower()
+    if _BYPASS_DOMESTIC_RAW not in {"on", "off", "true", "false", "1", "0"}:
+        raise ValueError("LLM_PROXY_BYPASS_DOMESTIC 只接受 on/off/true/false/1/0")
+    LLM_PROXY_BYPASS_DOMESTIC = _BYPASS_DOMESTIC_RAW in {"on", "true", "1"}
 
     # O-2：关闭上游 reasoning（thinking）的开关，归一化为 auto/on/off。
     # 默认 auto = 由 translator.preflight() 发一次超小探测请求决定该站点是否
@@ -202,8 +229,9 @@ class Config:
     # 单批最坏情况 = 语义补译 3 次 × 传输重试 3 次 = 9 次调用 + 长 Backoff。
     # 预算只约束「传输层已反复退避 + 语义补译仍未通过」的组合场景：
     # 累计 API 调用数达到预算后停止继续补译，原因写入 manifest 的
-    # validation_events（kind=attempt_budget_exhausted）。传输健康的
-    # 批次（每次 1 次调用 × 3 次补译 = 3 次）不受任何影响。
+    # validation_events（kind=attempt_budget_exhausted）。普通批次仍至多三轮；
+    # 显式部分响应持续漏项时，最后一轮可按ID拆分。每个ID仍至多三轮，
+    # 所有拆分请求共用这一个传输预算。
     try:
         BATCH_API_ATTEMPT_BUDGET = max(
             1, int(os.getenv("LLM_BATCH_ATTEMPT_BUDGET", "6"))
@@ -287,9 +315,11 @@ class Config:
     ROUND1_SOURCE_TOKEN_BUDGET = int(
         os.getenv("ROUND1_SOURCE_TOKEN_BUDGET", "2600")
     )
-    MAX_CONCURRENT = 5            # 最大并发 API 请求
+    MAX_CONCURRENT = 8            # 最大并发 API 请求
+    # 术语锚点已改为预扫描只读、manifest 写入带锁保护，默认上限与 MAX_CONCURRENT=8 对齐
+    # （单任务默认 translation_parallelism 仍为 3，调高到 4..8 时不再在有状态任务被静默限死在 3）
     STATEFUL_MAX_CONCURRENT = max(
-        1, min(3, int(os.getenv("STATEFUL_MAX_CONCURRENT", "3")))
+        1, min(8, int(os.getenv("STATEFUL_MAX_CONCURRENT", "8")))
     )                              # manifest/术语锚定任务的安全并发上限
     ENABLE_ALIAS = True           # 是否启用 Alias 修正
     ENABLE_JAPANESE_FILTER = True # 是否过滤日文

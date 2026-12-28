@@ -1,0 +1,221 @@
+{
+  "human_gold": false,
+  "authorship": "machine-authored/unreviewed",
+  "examples": [
+    {
+      "language": "en",
+      "category": "attempt_result",
+      "source": "I didn't pull for that character.",
+      "proposed_translation": "我没有为抽那个角色尝试抽卡",
+      "wrong_translation": "我没抽到那个角色"
+    },
+    {
+      "language": "en",
+      "category": "attempt_result",
+      "source": "I obtained that character on my sixth pull.",
+      "proposed_translation": "我第六抽抽到了那个角色",
+      "wrong_translation": "我第六抽想抽那个角色"
+    },
+    {
+      "language": "en",
+      "category": "ability_willingness",
+      "source": "I cannot heal right now.",
+      "proposed_translation": "我现在无法治疗",
+      "wrong_translation": "我现在不愿意治疗"
+    },
+    {
+      "language": "en",
+      "category": "ability_willingness",
+      "source": "I can heal, but I refuse to.",
+      "proposed_translation": "我能治疗，但不愿意",
+      "wrong_translation": "我不能治疗"
+    },
+    {
+      "language": "en",
+      "category": "mood",
+      "source": "Please open the map.",
+      "proposed_translation": "请打开地图",
+      "wrong_translation": "地图打开了"
+    },
+    {
+      "language": "en",
+      "category": "mood",
+      "source": "The map is already open.",
+      "proposed_translation": "地图已经打开了",
+      "wrong_translation": "请打开地图"
+    },
+    {
+      "language": "en",
+      "category": "ownership",
+      "source": "My teammate borrowed your account.",
+      "proposed_translation": "我的队友借用了你的账号",
+      "wrong_translation": "你的队友借用了我的账号"
+    },
+    {
+      "language": "en",
+      "category": "ownership",
+      "source": "Your teammate borrowed my account.",
+      "proposed_translation": "你的队友借用了我的账号",
+      "wrong_translation": "我的队友借用了你的账号"
+    },
+    {
+      "language": "en",
+      "category": "kinship",
+      "source": "My older sister called your younger brother.",
+      "proposed_translation": "我姐姐给你弟弟打了电话",
+      "wrong_translation": "我妹妹给你哥哥打了电话"
+    },
+    {
+      "language": "en",
+      "category": "kinship",
+      "source": "My younger sister called your older brother.",
+      "proposed_translation": "我妹妹给你哥哥打了电话",
+      "wrong_translation": "我姐姐给你弟弟打了电话"
+    },
+    {
+      "language": "ja",
+      "category": "attempt_result",
+      "source": "そのキャラを狙ってガチャを回しただけだ。",
+      "proposed_translation": "只是为了抽那个角色抽了卡",
+      "wrong_translation": "已经抽到那个角色了"
+    },
+    {
+      "language": "ja",
+      "category": "attempt_result",
+      "source": "そのキャラは6回目で手に入った。",
+      "proposed_translation": "第6次就抽到那个角色了",
+      "wrong_translation": "第6次想抽那个角色"
+    },
+    {
+      "language": "ja",
+      "category": "ability_willingness",
+      "source": "今は回復できない。",
+      "proposed_translation": "现在无法治疗",
+      "wrong_translation": "现在不想治疗"
+    },
+    {
+      "language": "ja",
+      "category": "ability_willingness",
+      "source": "回復できるけど、したくない。",
+      "proposed_translation": "能治疗，但不想治疗",
+      "wrong_translation": "不能治疗"
+    },
+    {
+      "language": "ja",
+      "category": "mood",
+      "source": "マップを開いてください。",
+      "proposed_translation": "请打开地图",
+      "wrong_translation": "地图打开了"
+    },
+    {
+      "language": "ja",
+      "category": "mood",
+      "source": "マップはもう開いている。",
+      "proposed_translation": "地图已经打开了",
+      "wrong_translation": "请打开地图"
+    },
+    {
+      "language": "ja",
+      "category": "ownership",
+      "source": "私の仲間が君のアカウントを借りた。",
+      "proposed_translation": "我的队友借了你的账号",
+      "wrong_translation": "你的队友借了我的账号"
+    },
+    {
+      "language": "ja",
+      "category": "ownership",
+      "source": "君の仲間が私のアカウントを借りた。",
+      "proposed_translation": "你的队友借了我的账号",
+      "wrong_translation": "我的队友借了你的账号"
+    },
+    {
+      "language": "ja",
+      "category": "kinship",
+      "source": "私の姉が君の弟に電話した。",
+      "proposed_translation": "我姐姐给你弟弟打了电话",
+      "wrong_translation": "我妹妹给你哥哥打了电话"
+    },
+    {
+      "language": "ja",
+      "category": "kinship",
+      "source": "私の妹が君の兄に電話した。",
+      "proposed_translation": "我妹妹给你哥哥打了电话",
+      "wrong_translation": "我姐姐给你弟弟打了电话"
+    },
+    {
+      "language": "ko",
+      "category": "attempt_result",
+      "source": "그 캐릭터를 노리고 뽑기를 했을 뿐이에요.",
+      "proposed_translation": "只是为了抽那个角色抽了卡",
+      "wrong_translation": "已经抽到那个角色了"
+    },
+    {
+      "language": "ko",
+      "category": "attempt_result",
+      "source": "그 캐릭터는 여섯 번째에 얻었어요.",
+      "proposed_translation": "第六次就抽到那个角色了",
+      "wrong_translation": "第六次想抽那个角色"
+    },
+    {
+      "language": "ko",
+      "category": "ability_willingness",
+      "source": "지금은 회복할 수 없어요.",
+      "proposed_translation": "现在无法治疗",
+      "wrong_translation": "现在不想治疗"
+    },
+    {
+      "language": "ko",
+      "category": "ability_willingness",
+      "source": "회복할 수 있지만 하기 싫어요.",
+      "proposed_translation": "能治疗，但不想治疗",
+      "wrong_translation": "不能治疗"
+    },
+    {
+      "language": "ko",
+      "category": "mood",
+      "source": "지도를 열어 주세요.",
+      "proposed_translation": "请打开地图",
+      "wrong_translation": "地图打开了"
+    },
+    {
+      "language": "ko",
+      "category": "mood",
+      "source": "지도는 이미 열려 있어요.",
+      "proposed_translation": "地图已经打开了",
+      "wrong_translation": "请打开地图"
+    },
+    {
+      "language": "ko",
+      "category": "ownership",
+      "source": "내 팀원이 네 계정을 빌렸어요.",
+      "proposed_translation": "我的队友借了你的账号",
+      "wrong_translation": "你的队友借了我的账号"
+    },
+    {
+      "language": "ko",
+      "category": "ownership",
+      "source": "네 팀원이 내 계정을 빌렸어요.",
+      "proposed_translation": "你的队友借了我的账号",
+      "wrong_translation": "我的队友借了你的账号"
+    },
+    {
+      "language": "ko",
+      "category": "kinship",
+      "source": "내 누나가 네 남동생에게 전화했어요.",
+      "proposed_translation": "我姐姐给你弟弟打了电话",
+      "wrong_translation": "我妹妹给你哥哥打了电话"
+    },
+    {
+      "language": "ko",
+      "category": "kinship",
+      "source": "내 여동생이 네 형에게 전화했어요.",
+      "proposed_translation": "我妹妹给你哥哥打了电话",
+      "wrong_translation": "我姐姐给你弟弟打了电话"
+    }
+  ],
+  "prompt_sha256": {
+    "en": "c59b00d5057b0ea8ec9828cbd30763161b10c846bb3b9cc1c556402296d3830f",
+    "ja": "cd94cc34d848b2e2bfcf35d61462b2450439b8b2ed653a36324b1cf4994d429a",
+    "ko": "360884fb08682556b94e166e6555d17c3b7cd55d90e4b8c39da1ae38e1b227a0"
+  }
+}

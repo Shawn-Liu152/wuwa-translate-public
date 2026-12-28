@@ -235,6 +235,9 @@ def merge_risk_views(
         for field in (
             "local_evidence", "local_evidence_text", "local_error",
             "round2_text",
+            "errors", "source_span",
+            "application_policy", "review_route", "accepted", "applied",
+            "validation_reasons", "suggestion_text", "patch_proofs", "decision_origin",
         ):
             if field in automatic:
                 item[field] = automatic[field]
@@ -269,7 +272,7 @@ def merge_risk_views(
             # conflict, or advisory-only hint) leave the human queue.  The
             # ``review_required`` flag is deliberately left untouched, so
             # ``_delivery_status`` keeps returning ``review_required``.
-            if derived in {"pending", "review", "failed"} and item.get(
+            if (not item.get('application_policy') and derived in {"pending", "review", "failed"}) and item.get(
                 "review_required", False
             ):
                 resolvable, why = triage_risk_item(item, whitelist)

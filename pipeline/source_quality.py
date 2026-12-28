@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -139,7 +140,7 @@ def assess_source_srt(
             re.sub(r"(?:>>+|\[[^\]]+\])", " ", subtitle.text).strip()
         )
     ) / len(subtitles)
-    counts = {item: normalised.count(item) for item in set(normalised)}
+    counts = Counter(normalised)
     # A repeated one/two-character name can be legitimate dialogue evidence.
     # Hallucination loops are repeated phrase-sized emissions, typically over
     # dense short cues or silence.

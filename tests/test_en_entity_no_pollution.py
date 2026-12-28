@@ -66,3 +66,56 @@ def test_grammar_fragments_are_not_canonicalized_as_character_names(source):
     })
     assert result.text == source
     assert result.canonical in {(), ("Rover",)}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "If Jinhsi misses, do not use her skill.",
+        "Unless Jinhsi misses, use her skill.",
+        "When Jinhsi misses, wait for her next attack.",
+        "Only Jinhsi can use this skill.",
+        "No Jinhsi follow-up is available.",
+        "Jinhsi if she misses must wait.",
+        "Jinhsi unless interrupted can use her skill.",
+        "Jinhsi when interrupted must wait.",
+        "Jinhsi only attacks once.",
+        "Jinhsi no longer attacks.",
+        "Go Jinhsi, use the skill.",
+        "If-Jinhsi misses, wait.",
+    ],
+)
+def test_confirmed_entity_cannot_swallow_neighboring_grammar(source, tmp_path):
+    result = normalize_en_entities(
+        source, glossary={"Jinhsi": "今汐"}, data_dir=str(tmp_path),
+    )
+    assert result.text == source
+    assert result.canonical == ("Jinhsi",)
+    assert "unique-similarity-canonicalized" not in result.reason
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("jin Gran is here", "Jingran is here"),
+        ("Ching Xiao is here", "Ching Xiao is here"),
+        ("Open the gate, not the Strider Gate.", "Open the gate, not the Stridergate."),
+    ],
+)
+def test_exact_split_recovers_but_unconfirmed_edit_distance_does_not(source, expected, tmp_path):
+    result = normalize_en_entities(
+        source,
+        glossary={"Jingran": "景燃", "Qingxiao": "清宵", "Stridergate": "隧门"},
+        data_dir=str(tmp_path),
+    )
+    assert result.text == expected
+
+
+def test_registered_nonexact_split_alias_preserves_possessive(tmp_path):
+    import json
+    (tmp_path/'asr_corrections_en.json').write_text(
+        json.dumps({'Ching Xiao':'Qingxiao'}), encoding='utf-8')
+    result = normalize_en_entities("Ching Xiao's story", glossary=GLOSSARY,
+                                   data_dir=str(tmp_path))
+    assert result.text == "Qingxiao's story"
+    assert result.canonical == ('Qingxiao',)

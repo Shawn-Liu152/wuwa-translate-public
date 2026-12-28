@@ -1,0 +1,43 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync('web/static/workbench-core.js', 'utf8');
+function harness(hash = '#bootstrap=synthetic') {
+  const calls = []; let handler = () => new Response('{}');
+  const window = {location: {hash, pathname:'/app', search:'', origin:'http://127.0.0.1:8888'}, history:{replaceState(){window.location.hash='';}}, setTimeout, clearTimeout, dispatchEvent(){}};
+  vm.runInNewContext(source, {window, document:{}, URL, URLSearchParams, Headers, AbortController, TextDecoder, Blob, CustomEvent:class{}, console, fetch:async (url, opts) => {calls.push({url,opts}); if (url === '/api/session/bootstrap') return Response.json({csrf_token:'csrf',proof_token:'proof'}); return handler(url,opts);}});
+  return {core:window.SubtitleWorkbenchCore,calls,setHandler(fn){handler=fn;}};
+}
+(async () => {
+  const h=harness(); await h.core.apiRequest('/api/jobs');
+  assert.equal(h.calls.at(-1).opts.headers.get('X-Subtitle-Proof'),'proof');
+  await h.core.apiRequest('/api/jobs',{method:'POST'});
+  assert.equal(h.calls.at(-1).opts.headers.get('X-Subtitle-CSRF'),'csrf');
+  h.setHandler(() => Response.json({csrf_token:'newcsrf'}));
+  await h.core.reconnectLocalSession();
+  assert.equal(h.calls.at(-1).opts.headers['X-Subtitle-Proof'],'proof');
+  const fresh=harness(''); await assert.rejects(fresh.core.apiRequest('/api/jobs'));
+  assert.equal(fresh.calls.length,0, 'missing proof must fail before cookie restoration');
+  let stream;
+  h.setHandler(() => new Response(new ReadableStream({start(c){stream=c;}}), {headers:{'content-type':'text/event-stream'}}));
+  const es=h.core.createEventStream('/api/jobs/synthetic/stream?after=0');
+  const received=[]; es.onmessage=e=>received.push(e.data);
+  await new Promise(r=>setTimeout(r,10));
+  stream.enqueue(new TextEncoder().encode('data: {"seq":2,\r\n'));
+  stream.enqueue(new TextEncoder().encode('data: "text":"synthetic"}\r\n\r\n'));
+  await new Promise(r=>setTimeout(r,10));
+  assert.equal(received.length,1); assert.equal(JSON.parse(received[0]).seq,2);
+  assert.equal(h.calls.at(-1).opts.headers.get('X-Subtitle-Proof'),'proof');
+  es.close();
+  h.setHandler(() => new Response(new Uint8Array(40),{headers:{'content-type':'image/png'}}));
+  await assert.rejects(h.core.fetchThumbnail('/api/jobs/synthetic/artifacts/thumbnail', {maxBytes:32}), /过大/);
+  h.setHandler(() => new Response(new Uint8Array(24),{headers:{'content-type':'video/mp4'}}));
+  const clipBlob = await h.core.fetchMediaClip('/api/jobs/synthetic/media-clip?start_ms=0&end_ms=2000', {maxBytes:64});
+  assert.equal(clipBlob.size, 24);
+  assert.equal(h.calls.at(-1).opts.headers['X-Subtitle-Proof'], 'proof');
+  h.setHandler(() => new Response(new Uint8Array(40),{headers:{'content-type':'video/mp4'}}));
+  await assert.rejects(h.core.fetchMediaClip('/api/jobs/synthetic/media-clip?start_ms=0&end_ms=2000', {maxBytes:32}), /过大/);
+  h.setHandler(() => new Response(new Uint8Array(10),{headers:{'content-type':'text/html'}}));
+  await assert.rejects(h.core.fetchMediaClip('/api/jobs/synthetic/media-clip?start_ms=0&end_ms=2000'), /格式不支持/);
+  console.log('PASS proof, csrf, memory-only refresh, reconnect, authenticated SSE, bounded thumbnail, bounded media clip');
+})().catch(e=>{console.error(e);process.exitCode=1;});

@@ -17,9 +17,18 @@ import sqlite3
 import unicodedata
 from contextlib import contextmanager
 from difflib import SequenceMatcher
+from functools import lru_cache
+from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 from pipeline.languages import normalize_language_pair
+
+
+@lru_cache(maxsize=1024)
+def _english_term_pattern(source: str) -> re.Pattern:
+    """Bound compiled spelling rules; target translations remain uncached."""
+    escaped_term = re.escape(source).replace(r"\ ", r"\s+")
+    return re.compile(rf"(?<![A-Za-z0-9]){escaped_term}(?![A-Za-z0-9])", re.IGNORECASE)
 
 
 _FUZZY_NAME_CATEGORIES = {
@@ -87,12 +96,17 @@ class GlossaryDB:
         # → {"Changli": "长离", "Echo": "声骸", "Scar": "伤痕"}
     """
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, *, read_only: bool = False):
         """
         Args:
             db_path: glossary.db 文件路径
+            read_only: 只读加载，禁止新建、迁移与写入。
         """
         self._db_path = db_path
+        self._read_only = read_only
+        if read_only:
+            self._invalidate_cache()
+            return
         # A pre-language database is user data.  Keep a one-time, adjacent
         # backup before adding columns so migration is recoverable even if a
         # later application version cannot read the new schema.
@@ -215,12 +229,29 @@ class GlossaryDB:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         """创建数据库连接"""
-        conn = sqlite3.connect(self._db_path)
+        if self._read_only:
+            uri = Path(self._db_path).resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True)
+        else:
+            conn = sqlite3.connect(self._db_path)
         conn.row_factory = sqlite3.Row
         try:
             yield conn
         finally:
             conn.close()
+
+    def arbitration_terms(self, game: str, language: str) -> Dict[str, str]:
+        """Read the task glossary and overlay the JA/KO seeds without writing."""
+        rows = self.list_all(game=game, source_language=language) if os.path.isfile(self._db_path) else []
+        terms = {row["source_term"]: row["target_term"] for row in rows}
+        if language in {"ja", "ko"}:
+            for source, target, seed_game, _, lang, *_ in _shipped_rows(os.path.dirname(self._db_path)):
+                if game == seed_game and language == lang:
+                    terms.setdefault(source, target)
+        self._all_terms = terms
+        self._all_terms_game = game
+        self._all_terms_language = language
+        return terms
 
     # ---- 写入 ----
 
@@ -456,7 +487,6 @@ class GlossaryDB:
                     english in existing for existing in selected_non_english_terms
             )):
                 continue
-            escaped_term = re.escape(english).replace(r"\ ", r"\s+")
             if source_language == "ja":
                 matched_term = (
                     unicodedata.normalize("NFKC", english)
@@ -475,11 +505,7 @@ class GlossaryDB:
                 )
             else:
                 matched_term = False
-                for term_match in re.finditer(
-                    rf"(?<![A-Za-z0-9]){escaped_term}(?![A-Za-z0-9])",
-                    searchable_text,
-                    re.IGNORECASE,
-                ):
+                for term_match in _english_term_pattern(english).finditer(searchable_text):
                     if any(
                         term_match.start() < end and term_match.end() > start
                         for start, end in selected_english_spans
@@ -673,9 +699,7 @@ _SHIPPED_MULTILINGUAL_SEEDS = {
 }
 
 
-def _seed_shipped_multilingual_terms(db: GlossaryDB, data_dir: str) -> None:
-    """Add shipped non-English terms without replacing user-maintained entries."""
-
+def _shipped_rows(data_dir: str):
     rows = []
     for filename, (expected_language, allowed_categories) in _SHIPPED_MULTILINGUAL_SEEDS.items():
         source = os.path.join(data_dir, filename)
@@ -706,6 +730,12 @@ def _seed_shipped_multilingual_terms(db: GlossaryDB, data_dir: str) -> None:
                     str(payload.get("game") or "wuwa"), category,
                     expected_language, source_term, "zh-CN", target_term,
                 ))
+    return rows
+
+
+def _seed_shipped_multilingual_terms(db: GlossaryDB, data_dir: str) -> None:
+    """Add shipped non-English terms without replacing user-maintained entries."""
+    rows = _shipped_rows(data_dir)
     if not rows:
         return
     with db._connect() as conn:

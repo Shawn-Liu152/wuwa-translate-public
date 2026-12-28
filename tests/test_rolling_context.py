@@ -1,7 +1,7 @@
 """阶段 E 测试：Rolling Context（滚动上下文）。
 
 验证：上下文（含后文）被注入 prompt，但格式上明确区分——
-batch 行用 >>> 标记，上下文行四空格缩进；模板规则硬性禁止
+batch 行用 >>> 标记，上下文独立分区且不用输出编号格式；模板规则硬性禁止
 把上下文翻进当前 ID（Case 8）。
 """
 import os
@@ -33,16 +33,16 @@ def test_context_includes_following_subs():
     builder = _builder()
     batch = all_subs[3:7]  # id 4-7
     text = builder._format_subtitles_with_context(batch, all_subs, context_window=2)
-    # batch 之后的行（id 8、9）以四空格缩进出现
-    assert "    [8] 문장8" in text
-    assert "    [9] 문장9" in text
+    # batch 之后的行仍保留，但不采用输出编号格式
+    assert "参考 ID=8：문장8" in text
+    assert "参考 ID=9：문장9" in text
     # batch 之前的行（id 2、3）也在
-    assert "    [2] 문장2" in text
-    assert "    [3] 문장3" in text
+    assert "参考 ID=2：문장2" in text
+    assert "参考 ID=3：문장3" in text
 
 
 def test_context_marks_batch_but_never_context_ids():
-    """格式区分：batch 行 >>> 标记，上下文行四空格；上下文行绝不带 >>>。"""
+    """格式区分：参考在只读区，不采用目标编号或 >>>。"""
     all_subs = _subs(10)
     builder = _builder()
     batch = all_subs[4:6]  # id 5-6
@@ -53,14 +53,10 @@ def test_context_marks_batch_but_never_context_ids():
     assert ">>> [7]" not in text
     assert ">>> [8]" not in text
     assert ">>> [4]" not in text
-    # 上下文行必须是四空格缩进
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith(">>>"):
-            continue
-        assert line.startswith("    "), f"上下文行必须四空格缩进: {line!r}"
+    reference, targets = text.split('【本批待译原文】', 1)
+    assert '【仅供理解的相邻原文，不输出】' in reference
+    assert '[7]' not in reference and '[8]' not in reference
+    assert '문장7' not in targets and '문장8' not in targets
 
 
 def test_template_rule_prevents_context_leak():

@@ -18,6 +18,7 @@ import re
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Dict, List, Optional
+from pipeline.pipeline_manifest import PipelineCancelled, raise_if_cancelled
 
 from pipeline.preprocess.source_arbitration import (
     ArbitratedUnit, ArbitrationKnowledge, _KO_STOPWORDS,
@@ -352,6 +353,7 @@ def reconstruct_sources(
     max_units: int = 25,
     progress_callback=None,
     trace_path: Optional[str] = None,
+    cancel_check=None,
 ) -> Dict[str, Dict]:
     """对高风险句调用 LLM 重建源文本。
 
@@ -385,6 +387,7 @@ def reconstruct_sources(
     # 前后文：按时间序取整个 ordered 列表的相邻句（用全部 canonical/evidence）
     all_keys = sorted(units.keys())
     for unit in ordered:
+        raise_if_cancelled(cancel_check)
         try:
             before, after = _neighbour_texts(unit, units, all_keys)
         except Exception:
@@ -399,6 +402,8 @@ def reconstruct_sources(
                 prompt, max_tokens=512, attempts=3,
             )
             raw_response = response
+        except PipelineCancelled:
+            raise
         except Exception as exc:
             error_msg = type(exc).__name__
             results[unit.key] = {

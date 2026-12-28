@@ -67,8 +67,8 @@ def test_round_two_prompt_includes_all_reviewer_evidence():
     prompt = _round_two_prompt([_ko_item()], {"에이메스": "爱弥斯"}, "ko")
     payload = json.loads(prompt)
     assert payload["items"][0]["source_text"] == "에이메스, 진짜 내가 갈게"
-    assert payload["items"][0]["primary_evidence"] == "진짜 내가 갈게 게이드"
-    assert payload["items"][0]["secondary_evidence"] == "에이메스 진짜 내가 갈게"
+    assert "primary_evidence" not in payload["items"][0]
+    assert "secondary_evidence" not in payload["items"][0]
     assert payload["items"][0]["round1_chinese"] == "我要去隧门"
     assert payload["items"][0]["required_name_terms"] == {"에이메스": "爱弥斯"}
     assert payload["items"][0]["context_before"] == ""
@@ -90,7 +90,7 @@ def test_round_two_prompt_anchors_keep_and_blocks_concat():
     assert "虚构人名" in rules  # 阶段 F 新增：幻觉实体检查
     assert "否定翻反" in rules and "数字错误" in rules
     assert "kana_residue" in rules and "hangul_residue" in rules
-    assert "必须 replace" in rules
+    assert "仅有 canonical 证据时 replace" in rules
 
 
 def test_round_two_prompt_en_uses_canonical_source_and_keep_anchor():
@@ -156,6 +156,7 @@ def test_evaluate_round_two_en_accepts_minimal_number_fix_with_evidence():
         "text": "我抽了20次",
         "confidence": 0.9,
         "reason": "canonical span '20 pulls' was mistranslated as 10次; correct 10 to 20",
+        "errors": [{"type":"number","severity":"major","source_span":"20","translation_span":"10","replacement":"20"}],
     }
     result = _evaluate_round_two_decision(_en_item(), decision, {})
     assert result["accepted"] is True
@@ -176,6 +177,7 @@ def test_evaluate_round_two_en_accepts_negation_fix_with_evidence():
         "text": "我绝对不会去",
         "confidence": 0.9,
         "reason": "canonical span 'never go' is negated; Round 1 reversed it",
+        "errors": [{"type":"negation","severity":"major","source_span":"never go","translation_span":"会去","replacement":"绝对不会去"}],
     }
     result = _evaluate_round_two_decision(item, decision, {})
     assert result["accepted"] is True
@@ -240,7 +242,9 @@ def test_evaluate_round_two_accepts_entity_fix_case9():
         "decision": "replace",
         "text": "爱弥斯，我真的要去。",
         "confidence": 0.9,
+        "source_span": "에이메스",
         "reason": "canonical source contains 에이메스 (爱弥斯); round1 missed entity",
+        "errors": [{"type":"entity","severity":"major","source_span":"에이메스, 진짜 내가 갈게","translation_span":"我要去隧门","replacement":"爱弥斯，我真的要去。"}],
     }
     result = _evaluate_round_two_decision(item, decision, {"에이메스": "爱弥斯"})
     assert result["accepted"] is True
@@ -253,28 +257,30 @@ def test_low_confidence_kana_cleanup_is_published_but_stays_in_review():
     item = {
         "subtitle_id": 52,
         "source_language": "ja",
-        "source_text": "エチルックってなんやねん。",
-        "english": "エチルックってなんやねん。",
-        "primary_evidence": "エチルックってなんやねん。",
+        "source_text": "エイメスってなんやねん。",
+        "english": "エイメスってなんやねん。",
+        "primary_evidence": "エイメスってなんやねん。",
         "secondary_evidence": "",
-        "translated": "エチルック是什么鬼啊",
+        "translated": "エイメス是什么鬼啊",
         "reasons": ["kana_residue"],
-        "term_hints": {},
+        "term_hints": {"エイメス": "爱弥斯"},
         "start": "00:00:00,000",
         "end": "00:00:02,000",
     }
     decision = {
         "decision": "replace",
-        "text": "艾奇鲁克是什么鬼啊",
+        "text": "爱弥斯是什么鬼啊",
         "confidence": 0.7,
-        "reason": "去除日文假名残留",
+        "source_span": "エイメス",
+        "reason": "以已确认术语去除日文假名残留",
+        "errors": [{"type":"terminology","severity":"major","source_span":"エイメス","translation_span":"エイメス","replacement":"爱弥斯"}],
     }
 
-    result = _evaluate_round_two_decision(item, decision, {})
+    result = _evaluate_round_two_decision(item, decision, {"エイメス": "爱弥斯"})
 
     assert result["accepted"] is False
     assert result["applied"] == "round2_review"
-    assert result["text"] == "艾奇鲁克是什么鬼啊"
+    assert result["text"] == "爱弥斯是什么鬼啊"
     assert result["validation_reasons"] == ["low_confidence"]
 
 
@@ -355,15 +361,13 @@ def test_reviewer_99_regression_scenario():
     assert "不是重新仲裁双源" in rules
     # 验证 item 中 source_text 是 canonical 而非 primary
     assert payload["items"][0]["source_text"] == "그만해요."
-    assert payload["items"][0]["primary_evidence"] == "소용 없어요."
+    assert "primary_evidence" not in payload["items"][0]
+    assert item["primary_evidence"] == "소용 없어요."
     assert payload["items"][0]["round1_chinese"] == "住手！"
 
 
 def test_reviewer_replace_based_on_primary_not_canonical_rejected():
-    """确定性门禁局限：短文本（“住手！”vs“没用的。”）无法触发 excessive_rewrite。
-    这证明对短句 Regression，确定性门禁不够用——prompt 层面的 canonical
-    source-of-truth 规则是必要防线。
-    """
+    """短句也必须有逐字 canonical 证据，raw ASR 不能授权替换。"""
     item = {
         "subtitle_id": 99,
         "source_language": "ko",
@@ -386,14 +390,9 @@ def test_reviewer_replace_based_on_primary_not_canonical_rejected():
         "reason": "原文소용 없어요明确意为'没用'",
     }
     result = _evaluate_round_two_decision(item, decision, {})
-    # 短文本（2 vs 3 chars）不触发 excessive_rewrite（阈值 >= 6）
-    # 确定性门禁确实无法拦截——这是已知局限
-    # prompt 层面的 canonical source-of-truth 规则是唯一的预防手段
-    comparable_r1 = len("住手")
-    comparable_cand = len("没用的")
-    assert min(comparable_r1, comparable_cand) < 6, \
-        "短文本不应触发 excessive_rewrite"
-    # 但 prompt 已经明确禁止 Reviewer 这样做
+    assert result["accepted"] is False
+    assert result["text"] == "住手！"
+    assert "canonical_evidence_invalid" in result["validation_reasons"]
     prompt = _round_two_prompt([item], {}, "ko")
     payload = json.loads(prompt)
     rules = " ".join(payload["rules"])
@@ -428,9 +427,11 @@ def test_round_two_accepts_long_ja_fix_with_common_phrases():
     )
     decision = {
         "decision": "replace",
-        "text": "也就是说这个锚点是最早期、连拉海洛这地名都还不存在时就留下的，是开启门的钥匙吧。",
+        "text": "也就是说这个锚点是最早期、连拉海洛这地名都还不存在时就留下的门钥匙。",
+        "errors": [{"type":"addition","severity":"major","source_span":"門を開く鍵","translation_span":"星门","replacement":"门"}],
         "confidence": 0.9,
-        "reason": "源文ゲート仅指门，round1 译为星门添加了原文没有的星字，应改为门",
+        "source_span": "門を開く鍵",
+        "reason": "源文門仅指门，round1 译为星门添加了原文没有的星字，应改为门",
     }
     result = _evaluate_round_two_decision(
         item, decision, {"ラハイロイ": "拉海洛"},
@@ -454,8 +455,10 @@ def test_round_two_accepts_ja_negation_fix_with_transliteration():
     )
     decision = {
         "decision": "replace",
-        "text": "总觉得完全没来。完全没来。蕾姆塔洛斯酱的话绝对没问题。",
+        "text": "总觉得完全没来。蕾姆塔洛斯酱的话绝对没问题。",
+        "errors": [{"type":"negation","severity":"major","source_span":"なんかめっちゃ来てない","translation_span":"好多东西涌过来了","replacement":"总觉得完全没来"}],
         "confidence": 0.9,
+        "source_span": "来てない",
         "reason": "来てない 明确表示没来，round1 否定翻转，修正",
     }
     result = _evaluate_round_two_decision(item, decision, {})

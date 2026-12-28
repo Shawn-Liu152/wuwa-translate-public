@@ -16,6 +16,14 @@ def test_portable_builder_is_ascii_for_windows_powershell_51():
     assert BUILDER.read_bytes().isascii()
 
 
+def test_portable_builder_emits_only_ascii_paths():
+    script = BUILDER.read_text(encoding="utf-8")
+    assert '"start_translation_workbench.bat"' in script
+    assert '"stop_translation_workbench.bat"' in script
+    assert "Non-ASCII path entered portable package" in script
+    assert "21551, 21160" not in script
+
+
 def test_portable_builder_uses_sanitized_committed_source_and_verified_components():
     script = BUILDER.read_text(encoding="utf-8")
     tracked_inputs = script.split("$trackedBuildInputs = @(", 1)[1].split("\n)", 1)[0]

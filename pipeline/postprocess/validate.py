@@ -149,7 +149,10 @@ _KNOWN_SAFE_WORDS = {
 }
 
 
-def check_english_residual(text: str) -> Tuple[bool, List[str]]:
+_SOURCE_PLATFORM_WORDS = frozenset({'discord', 'youtube'})
+
+
+def check_english_residual(text: str, *, source_text: str | None = None) -> Tuple[bool, List[str]]:
     """
     检查中文译文中是否残留英文单词。
 
@@ -163,10 +166,15 @@ def check_english_residual(text: str) -> Tuple[bool, List[str]]:
         return False, []
 
     words = _ENGLISH_WORD_RE.findall(text)
+    # A small literal platform-name exception requires evidence in this ID's
+    # source. Neighbor speech and an unknown game entity never grant it.
+    source_words = {word.casefold() for word in _ENGLISH_WORD_RE.findall(source_text or '')}
     # 排除已知安全词（大小写不敏感）
     residual = [w for w in words if w not in _KNOWN_SAFE_WORDS
                 and w.upper() not in _KNOWN_SAFE_WORDS
-                and w.capitalize() not in _KNOWN_SAFE_WORDS]
+                and w.capitalize() not in _KNOWN_SAFE_WORDS
+                and not (w.casefold() in _SOURCE_PLATFORM_WORDS
+                         and w.casefold() in source_words)]
 
     return len(residual) > 0, residual
 
@@ -183,10 +191,34 @@ def validate_english_residual(output_results: list) -> List[str]:
     """
     warnings = []
     for r in output_results:
-        has_en, words = check_english_residual(r.translated)
+        has_en, words = check_english_residual(r.translated, source_text=r.original)
         if has_en:
             warnings.append(f"字幕 #{r.id}: 英文残留 {words}")
     return warnings
+
+
+def check_review_residue(subtitles, items):
+    """Check semantic IDs before display splitting, merging or renumbering."""
+    allowed = set()
+    for item in items:
+        if not item.get("review_required") or item.get("state") in {"resolved", "verified", "auto_resolved"}:
+            continue
+        for reason in item.get("reasons") or ():
+            name = str(reason).split(":", 1)[0]
+            if name in {"kana_residue", "hangul_residue"}:
+                allowed.add((str(item.get("subtitle_id")), name))
+    seen = set()
+    present = False
+    for row in subtitles:
+        for name, pattern in (("kana_residue", r"[\u3040-\u30ff]"),
+                              ("hangul_residue", r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")):
+            if re.search(pattern, row.text):
+                key = (str(row.id), name)
+                if key not in allowed or key in seen:
+                    raise ValidationError(f"字幕 #{row.id} 存在未标记的原文残留")
+                seen.add(key)
+                present = True
+    return present
 
 
 def validate_display_cues(

@@ -145,6 +145,14 @@ def test_round_one_retries_only_ids_with_untranslated_proper_nouns(
         encoding="utf-8",
     )
     _minimal_pipeline(monkeypatch)
+    # A confirmed local target still requires a repair. Unknown names without
+    # that evidence now remain explicit review items under q24's new policy.
+    class OfficialGlossary(_Glossary):
+        def extract_from_text(self, text, game='wuwa'):
+            return {'Violet': '薇尔莉特'}
+        def list_all(self, game='wuwa'):
+            return [{'source_term':'Violet','target_term':'薇尔莉特','category':'character'}]
+    monkeypatch.setattr(main, 'load_glossary_db', lambda data_dir=None: OfficialGlossary())
     calls = []
 
     class Translator:

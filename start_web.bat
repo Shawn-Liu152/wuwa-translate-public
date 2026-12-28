@@ -37,7 +37,7 @@ if not defined PYTHON_EXE (
 :check
 if not defined PYTHON_EXE (
   echo Python is not available. Run install_web.bat first.
-  pause
+  if not defined SUBTITLE_FROM_CC_ENTRY if not defined SUBTITLE_LAUNCH_NO_PAUSE pause
   exit /b 1
 )
 
@@ -47,8 +47,15 @@ if errorlevel 1 (
   echo The selected Python runtime cannot load the Web dependencies.
   echo Runtime: %PYTHON_EXE%
   echo Run install_web.bat, then try again.
-  pause
+  if not defined SUBTITLE_FROM_CC_ENTRY if not defined SUBTITLE_LAUNCH_NO_PAUSE pause
   exit /b 1
 )
 
 "%PYTHON_EXE%" -m web.launcher --project-root "%~dp0."
+set "LAUNCH_EXITCODE=%errorlevel%"
+if "%LAUNCH_EXITCODE%"=="0" exit /b 0
+echo.
+echo Workbench did not start. Review the message above.
+echo If it is already running, finish or pause tasks before closing its start window.
+if not defined SUBTITLE_FROM_CC_ENTRY if not defined SUBTITLE_LAUNCH_NO_PAUSE pause
+exit /b %LAUNCH_EXITCODE%

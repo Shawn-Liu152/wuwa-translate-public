@@ -40,19 +40,40 @@ def test_unknown_name_is_not_rewritten_or_transliterated():
     assert "景" not in result.text and "清" not in result.text
 
 
+def test_split_gate_term_is_normalized_only_when_confirmed_in_glossary():
+    text = 'Open the gate, not the Strider Gate.'
+    known = normalize_en_entities(text, glossary={'Stridergate':'隧门'})
+    assert known.text == 'Open the gate, not the Stridergate.'
+    assert known.canonical == ('Stridergate',)
+    unknown = normalize_en_entities(text, glossary={'Echo':'声骸'})
+    assert unknown.text == text
+
+
 def test_word_boundaries_prevent_substring_matches():
     result = normalize_en_entities("NotJingran remains untouched", glossary=GLOSSARY)
     assert result.text == "NotJingran remains untouched"
     assert result.confidence == "low"
 
 
-def test_similar_token_is_advisory_and_not_rewritten():
-    # 2026-08-10 修复：唯一高置信相似候选（距离 ≤2 且无歧义）自动
-    # canonicalize——Jingram→Jingran 是 m/n 听写混淆，必须恢复 canonical
-    # 再翻译，否则 LLM 会自由音译出"金格拉姆"等假名。
-    result = normalize_en_entities("Jingram is here", glossary=GLOSSARY)
-    assert result.text == "Jingran is here"
-    assert "Jingran" in result.canonical
+def test_similar_token_is_advisory_and_not_rewritten(tmp_path):
+    # Editing distance alone is not evidence that a speaker named Jingran.
+    result = normalize_en_entities("Jingram is here", glossary=GLOSSARY,
+                                   data_dir=str(tmp_path))
+    assert result.text == "Jingram is here"
+    assert result.canonical == ()
+    assert result.confidence == "medium"
+    assert any(candidate.canonical == "Jingran" for candidate in result.candidates)
+    assert result.events and all(event.decision == "rejected" for event in result.events)
+
+
+def test_registered_similar_alias_still_recovers_entity(tmp_path):
+    import json
+    (tmp_path/'asr_corrections_en.json').write_text(
+        json.dumps({'Jingram':'Jingran'}), encoding='utf-8')
+    result = normalize_en_entities("Jingram's arrival", glossary=GLOSSARY,
+                                   data_dir=str(tmp_path))
+    assert result.text == "Jingran's arrival"
+    assert result.canonical == ("Jingran",)
     assert result.confidence == "high"
 
 

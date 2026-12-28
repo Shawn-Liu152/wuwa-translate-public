@@ -1,10 +1,18 @@
 # Third-party notices for the Windows portable package
 
+## Application images and pet sprites
+
+The exact application image inventory is recorded in `ASSET-RIGHTS.json`.
+Current images have no verified asset-specific author or redistribution license
+record; their status is `unverified`. They are not covered by a project source
+code license. Future public source and portable package builds are blocked while
+such images are included. `licenses/assets/` retains suitable public evidence
+records when the maintainer has verified rights and attribution requirements.
+The gate checks evidence records and hashes; it does not itself obtain rights.
+
 The Windows portable package is assembled from the project's committed Git
 revision.  It does not include FFmpeg, Whisper, CUDA, model files, browser
-cookies, API keys, or private task data. Project-authored code and documentation
-use the MIT License in LICENSE; this does not relicense third-party components,
-artwork, game assets or trademarks.
+cookies, API keys, or private task data.
 
 ## CPython
 

@@ -21,7 +21,7 @@ class JobChangeCache:
             self._entries.pop(job_id, None)
             self._next_refresh = 0.0
 
-    def snapshot(self, root, load):
+    def snapshot(self, root, load, *, records=None):
         with self._lock:
             now = self._clock()
             if root == self._root and now < self._next_refresh:
@@ -30,7 +30,7 @@ class JobChangeCache:
                 self._entries.clear()
                 self._root = root
             entries, snapshot = {}, {}
-            for path in root.glob('*/job.json'):
+            for path in (records() if records is not None else root.glob('*/job.json')):
                 job_id = path.parent.name
                 try:
                     stat = path.stat()

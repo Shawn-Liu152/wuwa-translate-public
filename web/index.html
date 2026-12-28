@@ -7,7 +7,7 @@
   <meta name="description" content="本地视频字幕翻译、术语管理与风险审校工作台">
   <title>视频字幕翻译工作台</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/app.css?v=20260923-three-ux-css27">
+  <link rel="stylesheet" href="/static/app.css?v=20261015-timing-v49">
   <link rel="stylesheet" href="/static/pet.css?v=20260729-pet-fit1">
 </head>
 <body class="workbench-active empty-state">
@@ -17,7 +17,7 @@
   <dialog id="session-recovery" aria-labelledby="session-recovery-title" aria-describedby="session-recovery-note">
     <h2 id="session-recovery-title">会话已失效</h2>
     <p>这不是任务为空，已保存的任务不会因此删除。</p>
-    <p id="session-recovery-note">请从“启动工作台”重新进入。若新页面已恢复连接，可回到本页重新连接，保留当前任务地址。</p>
+    <p id="session-recovery-note">临时断网可点“重新连接”。刷新或关闭页面会丢失页面连接凭据；请先等待任务完成，或从仍可用的页面暂停任务，再正常关闭启动窗口并重新启动。未保存的编辑请先复制留存。</p>
     <p class="form-note">若仍失效，请关闭工作台服务后重新启动，使用新打开的页面。重新连接会刷新本页；未保存的修改请先确认。</p>
     <button type="button" id="session-reconnect">重新连接</button>
   </dialog>
@@ -64,7 +64,7 @@
     <div class="rail-foot">
       <span class="service-status"><span class="dot" aria-hidden="true"></span> 本地服务</span>
       <small id="health" aria-live="polite">检测中…</small>
-      <small class="app-version" id="app-version" translate="no">v0.2.0-beta.6</small>
+      <small class="app-version" id="app-version" translate="no">v0.2.0-beta.7</small>
     </div>
   </aside>
 
@@ -147,18 +147,18 @@
                 <input required id="url-base-url" name="base_url" type="url" autocomplete="off" spellcheck="false">
                 <label for="url-api-key">API Key</label>
                 <input id="url-api-key" name="api_key" type="password" autocomplete="off" spellcheck="false">
-                <small id="url-api-key-status" class="credential-status" aria-live="polite">尚未配置 API Key</small>
-                <label for="url-api-key-storage">新 Key 的保存方式</label>
-                <select id="url-api-key-storage" name="api_key_storage">
-                  <option value="session" selected>仅本次程序会话</option>
-                  <option value="secure">安全保存到此 Windows 用户</option>
-                </select>
+                <small id="url-api-key-status" class="credential-status" aria-live="polite">尚未保存 API Key</small>
                 <label for="url-model">模型名称</label>
                 <input required id="url-model" name="model" autocomplete="off" spellcheck="false">
               </div>
               <button class="run-button quick-create-run" type="submit">
                 <span class="button-label">下载素材</span><span aria-hidden="true">→</span>
               </button>
+            </div>
+            <div class="source-settings range-settings">
+              <label for="clip-start">开始时间<input id="clip-start" name="clip_start" placeholder="00:00:00" autocomplete="off" inputmode="decimal"></label>
+              <label for="clip-end">结束时间<input id="clip-end" name="clip_end" placeholder="留空到结尾" autocomplete="off" inputmode="decimal"></label>
+              <p class="field-help">支持 01:08:00 或 68:00，可附毫秒。只翻译和下载所选片段；精确剪切可能需要重编码。</p>
             </div>
             <p class="form-note" id="url-note" aria-live="polite"></p>
 
@@ -199,6 +199,20 @@
                   <option value="480">流畅 · 480p</option>
                 </select>
                 <p class="field-help">选择下载上限；源视频没有对应档位时自动回退到更低清晰度。</p>
+              <details class="performance-options">
+                <summary>速度与分段设置</summary>
+                <label>翻译并发<input name="translation_parallelism" type="number" min="1" max="8" value="3"></label>
+                <small>首译默认同时翻译 3 批，最多 8 批；并发可能受到供应商限流。</small>
+                <label>下载片段并发<input name="fragment_concurrency" type="number" min="1" max="8" value="3"></label>
+                <label class="setting-toggle"><span>按段处理并导出分P</span><input name="segment_pipeline" type="checkbox" role="switch"></label>
+                <small>当前段的必审项通过后才会生成；每个完成分P可单独下载。</small>
+                <label>每段目标时长（秒）<input name="segment_seconds" type="number" min="300" max="1800" value="900"></label>
+                <label>单P体积上限（GB，十进制）<input name="max_part_gb" type="number" min="1" max="16" step="0.1" value="16"></label>
+                <small>分段开启时生效，范围1至16GB（十进制）。</small>
+                <label>成片编码<select name="burn_profile"><option value="balanced">均衡（默认）</option><option value="fast">更快（文件可能更大）</option></select></label>
+                <label class="setting-toggle"><span>尝试硬件解码</span><input name="hardware_decode" type="checkbox" role="switch"></label>
+                <small>硬件不支持时回退；提速幅度需同条件实测。</small>
+              </details>
                 <label for="download-proxy">下载代理</label>
                 <input id="download-proxy" name="proxy" value="http://127.0.0.1:7890" autocomplete="off" spellcheck="false">
                 <label for="url-round2-model">Round 2 模型（可选）</label>
@@ -230,6 +244,7 @@
               </div>
               <div class="toggles">
                 <label><input type="checkbox" name="download_video" checked> 下载视频</label>
+                <label><input type="checkbox" name="burn_after_translation"> 审校后自动生成带字幕视频</label>
                 <label class="required-option" title="双源字幕校对需要与任务一致的源语言字幕">
                   <input type="checkbox" checked disabled> 下载源语言字幕（必需）
                 </label>
@@ -378,9 +393,11 @@
             <h2>风险审校</h2>
           </div>
           <div class="filters">
+            <label class="sr-only" for="risk-search">按关键词筛选风险</label>
+            <input type="search" id="risk-search" class="risk-search-input" placeholder="筛选原文 / 译文 / 原因 / #编号" autocomplete="off">
             <label class="sr-only" for="risk-filter">风险状态</label>
             <select id="risk-filter" autocomplete="off">
-              <option value="unresolved" selected>需要我处理</option>
+              <option value="unresolved" selected>待我处理</option>
               <option value="review">待人工复核</option>
               <option value="pending">待处理</option>
               <option value="resolved">已修正</option>
@@ -416,7 +433,14 @@
             <button type="button" id="bulk-recommended">批量采用推荐结果</button>
             <button type="button" id="bulk-verify">全部确认无误</button>
           </div>
-          <span class="shortcut-hint">快捷键：1 Round 1 · 2 Round 2 · Enter 保存</span>
+          <div class="review-bulk-replace" role="group" aria-label="同类译名批量替换">
+            <input type="text" id="bulk-replace-find" placeholder="查找译文词（如 伦）" autocomplete="off" aria-label="查找待审译文中的词">
+            <span class="review-replace-arrow" aria-hidden="true">→</span>
+            <input type="text" id="bulk-replace-with" placeholder="替换为（如 琳奈）" autocomplete="off" aria-label="替换为目标译名">
+            <span id="bulk-replace-count" class="review-replace-count" aria-live="polite" hidden></span>
+            <button type="button" id="bulk-replace-apply">批量改译</button>
+          </div>
+          <span class="shortcut-hint">快捷键：1 Round 1 · 2 Round 2 · E 编辑 · P 听原声 · Enter 保存 · Esc 退出编辑 · J/K 切换</span>
         </div>
         <div id="risk-list" class="risk-list" aria-live="polite">
           <div class="empty">尚未选择已完成任务</div>
@@ -508,7 +532,7 @@
           <div>
             <p class="eyebrow" translate="no">MY WORKBENCH</p>
             <h2>把常用习惯放在这里</h2>
-            <p>普通配置保存在当前 Windows 用户目录；新 API Key 可选仅本次会话或安全保存到系统凭据管理器，页面不回显密钥。</p>
+            <p>普通配置保存在当前 Windows 用户目录；API Key 单独保存到系统凭据管理器，页面只显示保存状态。</p>
           </div>
           <span class="settings-stamp" aria-hidden="true">本机设置</span>
         </div>
@@ -539,6 +563,27 @@
             </label>
           </fieldset>
 
+          <fieldset class="settings-card settings-card-performance">
+            <legend>速度与存储</legend>
+              <details class="performance-options">
+                <summary>速度与分段设置</summary>
+                <label>翻译并发<input name="translation_parallelism" type="number" min="1" max="8" value="3"></label>
+                <small>首译默认同时翻译 3 批，最多 8 批；并发可能受到供应商限流。</small>
+                <label>下载片段并发<input name="fragment_concurrency" type="number" min="1" max="8" value="3"></label>
+                <label class="setting-toggle"><span>按段处理并导出分P</span><input name="segment_pipeline" type="checkbox" role="switch"></label>
+                <small>当前段的必审项通过后才会生成；每个完成分P可单独下载。</small>
+                <label>每段目标时长（秒）<input name="segment_seconds" type="number" min="300" max="1800" value="900"></label>
+                <label>单P体积上限（GB，十进制）<input name="max_part_gb" type="number" min="1" max="16" step="0.1" value="16"></label>
+                <small>分段开启时生效，范围1至16GB（十进制）。</small>
+                <label>成片编码<select name="burn_profile"><option value="balanced">均衡（默认）</option><option value="fast">更快（文件可能更大）</option></select></label>
+                <label class="setting-toggle"><span>尝试硬件解码</span><input name="hardware_decode" type="checkbox" role="switch"></label>
+                <small>硬件不支持时回退；提速幅度需同条件实测。</small>
+              </details>
+            <label>任务存储目录<input name="task_root" placeholder="留空使用项目 download；外置目录填写绝对路径"></label>
+            <label>任务空间预算（GiB）<input name="task_disk_limit_gb" type="number" min="1" max="2048" value="20"></label>
+            <p>存储目录和空间预算保存后下次启动生效；已有任务和文件不迁移。启动环境指定的目录优先。</p>
+            <p id="active-task-root" class="form-note"></p>
+          </fieldset>
           <fieldset class="settings-card settings-card-model">
             <legend><span>02</span>模型与接口</legend>
             <label class="setting-field">主模型
@@ -553,14 +598,7 @@
             </label>
             <label class="setting-field">API Key
               <input name="api_key" type="password" autocomplete="off" spellcheck="false">
-              <small id="settings-api-key-status" class="credential-status" aria-live="polite">尚未配置 API Key</small>
-            </label>
-            <label class="setting-field">新 Key 的保存方式
-              <select name="api_key_storage">
-                <option value="session" selected>仅本次程序会话</option>
-                <option value="secure">安全保存到此 Windows 用户</option>
-              </select>
-              <small>仅在填写新 Key 时生效；已有安全保存的 Key 可用下方按钮删除。</small>
+              <small id="settings-api-key-status" class="credential-status" aria-live="polite">尚未保存 API Key</small>
             </label>
             <button type="button" id="forget-api-key">忘记已保存 API Key</button>
             <label class="setting-field">批次大小
@@ -701,7 +739,7 @@
             </li>
             <li>
               <span class="manual-number">6</span>
-              <div><h4>预览、审校并下载</h4><p>完成后先看中文字幕预览；有必审风险时先确认或修正。必审项清零后，未做人工修改可下载 <code>final.zh.srt</code>，保存过人工审校则优先下载 <code>final.reviewed.zh.srt</code>。点击“整理过程文件”不会删除文件。</p></div>
+              <div><h4>下载并整理</h4><p>没做人工修改就下载 <code>final.zh.srt</code>；保存过人工审校则优先下载 <code>final.reviewed.zh.srt</code>。想让目录清爽时，点击“整理过程文件”，它不会删除任何文件。</p></div>
               <em>完成</em>
             </li>
           </ol>
@@ -715,7 +753,7 @@
               <li>VPN 节点能正常打开 YouTube</li>
               <li>下载组件正常；FFmpeg 仅影响视频下载</li>
               <li>模型接口地址以 <code>/v1</code> 结尾；远程接口只允许 HTTPS</li>
-              <li>API Key 已配置（本次会话或安全保存），或准备重新输入</li>
+              <li>API Key 已安全保存，或准备在本次会话重新输入</li>
             </ul>
           </section>
           <section class="manual-tip-card">
@@ -748,7 +786,7 @@
         </div>
         <div class="file-map">
           <article class="file-best"><span>人工审校后</span><code>final.reviewed.zh.srt</code><b>最优先下载</b></article>
-          <article><span>自动流程完成</span><code>final.zh.srt</code><b>必审项清零后交付</b></article>
+          <article><span>自动流程完成</span><code>final.zh.srt</code><b>直接使用</b></article>
           <article><span>过程文件</span><code>英文来源 / manifest / risk / round2</code><b>统一收纳，不删除</b></article>
         </div>
       </section>
@@ -764,7 +802,7 @@
         <div class="faq-search-wrap">
           <label for="faq-search">搜索问题</label>
           <input id="faq-search" type="search" autocomplete="off" placeholder="输入报错或功能名称…">
-          <small id="faq-result-count" aria-live="polite">66 个常见问题</small>
+          <small id="faq-result-count" aria-live="polite">84 个常见问题</small>
         </div>
       </div>
 
@@ -779,26 +817,40 @@
 
         <div class="faq-content" id="faq-list">
           <section class="faq-group" id="faq-download">
+            <details class="faq-item" data-faq-keywords="视频 重试 取消 停止 登录 429 限流">
+              <summary><span>Q</span>字幕完成后，视频失败或停止了，怎样接着下载？</summary>
+              <div><p><b>现象：</b>字幕已经生成，视频下载失败；或者刚停止就点击重试。<br><b>原因：</b>视频有独立的下载状态。停止后旧下载需要退出，新重试会排队等待；429只表示限流，不能单独认定需要登录。<br><b>操作步骤：</b>点击“重试视频”会保留字幕和翻译进度。明确需要登录或使用过一次性Cookie时，点击“更新认证并仅重试视频”，重新选择并提交认证；运行中的下载须先停止后再改。认证仅在您提交后启用，临时Cookie用后清理；此入口不需要翻译API Key。</p></div>
+            </details>
             <div class="faq-group-title"><span>01</span><h3>下载与 Cookie</h3></div>
+            <details class="faq-item" data-faq-keywords="范围 剪切 开始 结束 时间轴 clip 无字幕 越界 倒置">
+              <summary><span>Q</span>如何只翻译视频中的一段？</summary>
+              <div><p><b>操作：</b>新建 URL 任务填写开始/结束时间，格式为 HH:MM:SS 或 MM:SS，可附 .mmm 毫秒；开始留空从零，结束留空到结尾。开始须非负、结束大于开始，时长预检后超出实际时长或范围内无字幕会明确报错。请修改范围重新创建任务，不要复用另一个范围的文件。<br><b>字幕用途：</b>final.zh.srt 和 final.reviewed.zh.srt 保留原视频时间轴；final.clip.zh.srt 和 final.reviewed.clip.zh.srt 从片段零点开始，配合下载的片段视频。保存审校后片段字幕也会更新，旧成片显示为需要重新生成。<br><b>速度：</b>先准备字幕，再下载所选视频；仅YouTube策略且不依赖本地音频时，视频在独立队列下载，字幕就绪即可开始翻译。视频失败只重试视频，不重翻字幕；暂停任务会停止视频下载。Cookie文件任务和需要Whisper音频的任务仍先准备视频。精确切点可能需要重编码，长片段仍需要下载和编码时间。原始完整字幕保留作取证，翻译只读取范围副本。Whisper只有显式选择的策略需要时才运行。</p></div>
+            </details>
+            <details class="faq-item" data-faq-keywords="任务证据 专名 源纠错 听写 来源 术语 待确认">
+              <summary><span>Q</span>如何提前核对新剧情的名字和听写疑点？</summary>
+              <div><p><b>操作：</b>字幕就绪后、翻译开始前，在任务概览的“本任务术语与原文证据”中导入已整理的证据包。每项须有当前原句、资料引文和出处，源文修正还须完全匹配原句及唯一片段；请先核对对应画面或同段资料。<br><b>作用：</b>已确认且对应当前句及时间窗的术语才送入翻译和复核。未确认项继续保留；资料摘要不会自动变成源字幕。修正另存任务源文版本，原始字幕保留，不写入全局词库或翻译记忆，也不标成人工 Gold。<br><b>报错：</b>原句不匹配、证据缺失或范围冲突时，重新核对包中的原句和时间窗。运行中的任务不能更换证据，先暂停；已完成任务保留当前成品。证据改变时会重新验证后续检查点，避免复用不同原文的译文。</p></div>
+            </details>
             <details class="faq-item" data-faq-keywords="新建 创建任务 抽屉 弹窗 上传 srt youtube url WinError 17 跨盘">
               <summary><span>Q</span>创建任务的表单在哪里？</summary>
               <div><p><b>现象：</b>工作台不再一直显示创建任务的长表单。<br><b>原因：</b>创建入口已集中到弹窗，并会按素材来源只显示当前需要的字段。<br><b>操作步骤：</b>点击顶部或空状态中的“新建翻译任务”，先选择“YouTube / URL”或“上传已有字幕”，再填写对应字段；关闭后再次打开，当前页面内已填写的内容仍会保留。<br><b>跨盘上传失败：</b>旧版在系统临时目录与任务目录位于不同盘符时可能出现 WinError 17；更新并重启工作台后重新上传。新版会先在任务目录暂存，再原子写入，无需修改系统 TEMP。</p><button type="button" data-help-action="new-task">打开新建任务</button></div>
             </details>
             <details class="faq-item" data-faq-keywords="接口地址 endpoint api 模型 配置 保存 恢复">
               <summary><span>Q</span>为什么首次打开时模型和接口都是空的？</summary>
-              <div><p><b>现象：</b>首次使用没有预选模型或供应商接口。<br><b>原因：</b>模型与接口决定字幕发送到哪里，工作台不会替你做供应商选择。<br><b>操作步骤：</b>在新建 URL 任务时填写 API Base URL、API Key 和模型名称，并选择 Key 仅本次会话有效或安全保存。普通配置会跨程序重启恢复；Key 不会回显原文。</p></div>
+              <div><p><b>现象：</b>首次使用没有预选模型或供应商接口。<br><b>原因：</b>模型与接口决定字幕发送到哪里，工作台不会替你做供应商选择。<br><b>操作步骤：</b>在新建 URL 任务时填写 API Base URL、API Key 和模型名称。普通配置会跨程序重启恢复；Key 只显示“已安全保存”，不会回显原文。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="会话无效 任务列表读取失败 启动 401 重新启动 bootstrap 登录失效">
               <summary><span>Q</span>启动后提示“工作台会话无效 / 任务列表读取失败”</summary>
-              <div><p><b>现象：</b>刚启动就看到任务列表读取失败或会话无效。<br><b>原因：</b>服务重启或浏览器会话失效后，需要重新建立本地安全连接；这不表示任务丢失。<br><b>操作步骤：</b>更新到当前版本后重新从桌面启动器打开。工作台已运行时，重复双击启动器会重新打开现有页面，不会再启动一个冲突的服务；只有现有实例不可用时才创建新实例。看到“会话已失效”时，先使用启动器新打开的页面；若仍失效，关闭工作台服务后重新启动。新页面已恢复后，旧页可点“重新连接”刷新并保留当前任务地址；未成功的保存或导出不会自动重放。</p></div>
+              <div><p><b>现象：</b>刚启动就看到任务列表读取失败或会话无效；若根目录启动脚本立即显示“系统找不到指定的路径”，说明尚未进入服务。<br><b>原因：</b>服务重启或浏览器会话失效后，需要重新建立本地安全连接；这不表示任务丢失。旧版根目录脚本曾因 Windows 936 代码页误读中文目录；当前入口和目录已改为英文名。旧实例记录未清理时，即使旧程序已经退出，也可能因 Windows 进程查询受限而被拦住。<br><b>操作步骤：</b>从 cc 根目录双击“start_workbench.bat”；它会调用 project_files 中的现役工作台。若仍提示路径错误，确认“project_files/subtitle_pipeline/start_web.bat”存在，不要从历史隔离副本运行。更新到当前版本后重新从桌面启动器打开。重复启动不会打开旧地址，也不会启动第二个服务。启动失败时窗口会保留报错，不再闪退；若旧启动窗口已关闭但仍有后台工作台，请先等待任务完成或暂停任务，再运行 project_files/stop_workbench.bat 停止本目录服务，然后重新双击根入口。请回到原页面；临时断网可点“重新连接”。页面连接凭据仅保存在页面内存，刷新或关闭页面后需要重新启动服务。先等待任务完成，或从仍可用的页面暂停任务，再正常关闭启动窗口并从根入口重启；未保存的编辑请先复制留存。若提示旧实例状态无法确认，请先确认本目录启动窗口均已退出，再将 .runtime/workbench-instance.json 移到备份位置后重试。不要在服务运行时移动状态文件。未成功的保存或导出不会自动重放。</p></div>
             </details>
             <details class="faq-item" data-faq-code="job_state" data-faq-keywords="operation_blocked metadata_update_error cancelled interrupted 任务当前状态不允许执行此操作 任务信息更新失败 任务已取消 服务重启中断 状态 刷新 job_state">
               <summary><span>Q</span>错误码是 operation_blocked / cancelled / interrupted，任务卡住不能操作</summary>
-              <div><p><b>现象：</b>失败横幅显示 <code>operation_blocked</code>（任务当前状态不允许执行此操作）、<code>metadata_update_error</code>（任务信息更新失败）、<code>cancelled</code>（任务已取消）或 <code>interrupted</code>（服务重启中断了任务）。<br><b>原因：</b>这四类都不是模型或字幕的问题，而是任务状态与页面显示不同步：任务可能正在运行、已经被取消，或者工作台在下载/翻译途中被重启，页面上仍停留在旧状态。<code>cancelled</code> 与 <code>interrupted</code> 的产物都会保留，已经写入 <code>manifest</code> 的批次不会重复付费。<br><b>操作步骤：</b>先刷新任务列表或重新打开工作台页面，确认真实状态后再操作。<code>interrupted</code> 会复用已保存的接口、模型和安全 Key，点“继续失败批次”即可；只有凭据被接口拒绝时才需要在设置页更新。<code>cancelled</code> 如果确实不再需要，直接删除任务即可。</p></div>
+              <div><p>Pipeline 页的“后台执行情况”保存执行阶段和最近心跳。心跳只表示本机监控活着，是否真正推进仍以阶段进度为准；服务重启会将旧执行标为中断。后台视频下载失败或中断时，可单独“重试视频”，已完成字幕继续保留。</p></div>
+              <div><p><b>现象：</b>失败横幅显示 <code>operation_blocked</code>（任务当前状态不允许执行此操作）、<code>metadata_update_error</code>（任务信息更新失败）、<code>cancelled</code>（任务已取消）或 <code>interrupted</code>（服务重启中断了任务）。<br><b>原因：</b>这四类都不是模型或字幕的问题，而是任务状态与页面显示不同步：任务可能正在运行、已经被取消，或者工作台在下载/翻译途中被重启，页面上仍停留在旧状态。<code>cancelled</code> 与 <code>interrupted</code> 的产物都会保留，已经写入 <code>manifest</code> 的批次不会重复付费。<br><b>操作步骤：</b>先刷新任务列表或重新打开工作台页面，确认真实状态后再操作。<code>interrupted</code> 会复用任务中的接口与模型；仅在 Key 与该接口地址绑定时复用安全 Key，点“继续失败批次”即可；只有凭据被接口拒绝时才需要在设置页更新。<code>cancelled</code> 如果确实不再需要，直接删除任务即可。</p></div>
             </details>
             <details class="faq-item" data-faq-code="youtube_auth_required" data-faq-keywords="429 too many requests 机器人 登录 cookie youtube 下载失败 youtube_auth_required 登录凭据不可用">
               <summary><span>Q</span>YouTube 提示 429 或“确认不是机器人”</summary>
-              <div><p>当前 VPN 出口或匿名会话被 YouTube 限流。先换节点；仍失败就在当前任务点击“更换 Cookie 并重试”，选择自动读取 Google Chrome，或直接粘贴 Netscape cookies.txt 内容。不要连续无认证重试，也不需要删除并重建任务。</p><button type="button" data-help-action="download-options">查看首次下载选项</button></div>
+              <div><p>范围和空间预检同样保留明确的登录验证原因。视频标题不会作为登录验证依据；失败诊断不包含下载地址或凭据。空间预检已经明确要求登录时会停止，不再重复匿名请求。</p></div>
+              <div><p><b>现象：</b>字幕或视频下载明确出现 Sign in to confirm 时，任务保留 <code>youtube_auth_required</code> 和对应恢复入口，不再只显示笼统的下载失败。<br><b>原因：</b>YouTube 要求当前下载会话先完成登录验证；单独的 403 或解签失败不能证明需要登录，429 也可能需要等待限流恢复。<br><b>操作步骤：</b>先在 Chrome 打开该视频，完成网站要求的验证并确认能播放，再在当前任务点击“更换 Cookie 并重试”，选择自动读取 Google Chrome，或直接粘贴 Netscape cookies.txt 内容。读取前需要您明确选择；若浏览器凭据被占用，按提示完全退出 Chrome 后重试。不要连续无认证重试，不需要删除并重建任务，也不需要更换翻译 API Key；已完成的翻译批次保留。</p><button type="button" data-help-action="download-options">查看首次下载选项</button></div>
             </details>
             <details class="faq-item" data-faq-keywords="自动降级 降级 清晰度 单一流 画质下降 format 不可用 重试 下载失败">
               <summary><span>Q</span>提示“当前清晰度不可用，已自动降级重试”</summary>
@@ -826,15 +878,20 @@
             </details>
             <details class="faq-item" data-faq-keywords="cookie 安全 隐私 删除 保存 登录凭证">
               <summary><span>Q</span>Cookie 会不会被保存或上传？</summary>
-              <div><p><b>现象：</b>粘贴 Cookie 后，担心登录凭据留在便携目录、云盘或任务备份中。<br><b>原因：</b>Cookie 只交给项目当前 Python 环境中的 yt-dlp 请求 YouTube，不会写入任务 JSON、技术日志、下载产物或 <code>download/&lt;任务&gt;</code>。排队时正文只在进程内存；下载真正开始时才在当前 Windows 用户专属、关闭继承权限的本地临时目录生成随机文件。成功、失败、取消、暂停和强制停止都会删除并清空；异常断电留下的旧版或临时文件会在下次启动恢复任务前清理。<br><b>操作步骤：</b>优先匿名下载；确实需要登录时再使用 Chrome 或粘贴 Cookie。暂停、重启或崩溃后必须重新粘贴，系统不会为了方便而保留凭据。Cookie 等同登录凭证，请勿分享。</p></div>
+              <div><p><b>现象：</b>粘贴 Cookie 后，担心登录凭据留在便携目录、云盘或任务备份中。<br><b>原因：</b>Cookie 只交给项目当前 Python 环境中的 yt-dlp 请求 YouTube，不会写入任务 JSON、技术日志、下载产物或 <code>download/&lt;任务&gt;</code>。排队时正文只在进程内存；下载真正开始时才在当前 Windows 用户专属、关闭继承权限的本地临时目录生成随机文件。成功、失败、取消、暂停和强制停止都会删除并清空；异常断电留下的旧版或临时文件会在下次启动恢复任务前清理。<br><b>操作步骤：</b>优先匿名下载；确实需要登录时再使用 Chrome 或粘贴 Cookie。工作台只使用页面中的下载参数，会忽略外部 yt-dlp 配置及插件；若外部配置曾设置代理或认证，请在页面明确填写。暂停、重启或崩溃后必须重新粘贴，系统不会为了方便而保留凭据。Cookie 等同登录凭证，请勿分享。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="代理 vpn 翻译 中转站 失败 连接">
               <summary><span>Q</span>下载走代理，模型翻译也会走吗？</summary>
-              <div><p><b>现象：</b>下载或模型请求无法连接本机代理。<br><b>原因：</b>首次固定填写 <code>http://127.0.0.1:7890</code>，同一地址会传给下载与翻译阶段，并由本机设置跨程序重启恢复。<br><b>操作步骤：</b>代理工具监听其他地址时直接修改并保存；不使用代理时可以清空。代理字段不得包含用户名或密码。</p></div>
+              <div><p><b>现象：</b>下载或模型请求无法连接本机代理，或使用国内大模型接口时因全局代理绕路变慢。<br><b>原因：</b>首次固定填写 <code>http://127.0.0.1:7890</code>，下载阶段与海外模型接口共用该代理并跨程序重启恢复；而阿里云百炼/MaaS（<code>*.maas.aliyuncs.com</code>、<code>dashscope.aliyuncs.com</code>）、DeepSeek 官方、智谱、火山方舟等已知国内直连大模型端点默认自动免代理直连，避免走海外节点或关闭代理时中断翻译。<br><b>操作步骤：</b>代理工具监听其他地址时直接修改并保存；不使用代理时可以清空。若确需让国内端点也强制走代理，可在启动前设置 <code>LLM_PROXY_BYPASS_DOMESTIC=off</code>。代理字段不得包含用户名或密码。</p></div>
             </details>
             <details class="faq-item" data-faq-code="download_error" data-faq-keywords="所有 下载 都失败 素材下载失败 缺少 yt_dlp 模块 运行环境 依赖 安装 重装 start_web download_error 重试下载">
               <summary><span>Q</span>从网址创建任务时下载必失败，只提示“素材下载或处理失败”</summary>
               <div><p><b>现象：</b>用 <code>start_web.bat</code> 启动工作台后，所有“YouTube / URL”任务都在下载阶段失败，任务只显示“素材下载或处理失败”。<br><b>原因：</b>旧版下载子进程用 <code>-I</code> 隔离模式启动，会忽略启动环境注入的依赖路径；当首选运行环境的 yt_dlp 位于 <code>.runtime_deps</code> 而不是自带 site-packages 时，下载进程因此找不到 yt_dlp 模块。<br><b>操作步骤：</b>更新并重启工作台。新版让下载子进程与启动环境使用同一套依赖布局，并在缺失模块时把失败原因明确标为“缺少 yt_dlp 模块”。若重启后仍提示缺少模块，请运行项目根目录的 <code>install_web.bat</code> 重新安装依赖，再重启工作台。</p></div>
+            </details>
+            <details class="faq-item" data-faq-keywords="下载停滞 无进展 90秒 30秒 302 CDN 跳转 本地中继 代理 下载进程保护无法启动 重试视频">
+              <summary><span>Q</span>片段下载跳转失败，或日志不断刷新但视频一直没下载好</summary>
+              <p>媒体探测失败时先保留中继已报告的具体原因，再区分探测进程退出、结果过大、结果无法解析和源时长无效；不会把所有探测失败直接当成范围下载不支持，也不会保存签名网址或原始探测输出。字幕开始后旧下载计时仍会结束；源视频按同一次下载标识跨字幕轮次记录。耗时表中，字幕素材准备包含本任务历史尝试，源视频只包含当前下载，翻译和编码只包含当前字幕轮次；各行不可相加当成总交付时间。旧任务缺失的计时不猜测回填。</p>
+              <div><p><b>现象：</b>选段下载遇到302跳转失败，或视频下载长时间没有推进。<br><b>原因：</b>视频CDN可能跳转；FFmpeg可能等待断开的连接，重复日志也可能看似正常。<br><b>处理：</b>范围下载最多跟随2次HTTPS的googlevideo.com受限跳转，不向跳转目标转发Cookie或Authorization，最终仍须返回准确范围字节。本地中继探针不使用远端代理；远端下载保留页面代理设置，不必全局关闭代理。原生媒体下载连续90秒没有真实进展会停止本次下载；重复日志不会延长期限，媒体文件增长仍算进展。FFmpeg输入读取等待上限为30秒。Windows下载子进程会随下载进程退出而结束；若提示“下载进程保护无法启动”，本次不会启动无保护下载。<br><b>操作步骤：</b>检查代理或网络后，在原任务单独点击“重试视频”；已完成字幕、翻译检查点和下载分片保留。不要删除任务后重新翻译。此超时不是视频总时长上限；本地备用合并仍有独立的总时间限制。</p></div>
             </details>
           </section>
 
@@ -850,7 +907,7 @@
             </details>
             <details class="faq-item" data-faq-keywords="便携版 ffmpeg whisper 缺少 视频下载 上传 srt youtube 字幕 旧代码页 UnicodeEncodeError CLI">
               <summary><span>Q</span>便携版提示没有 FFmpeg 或 Whisper，还能翻译吗？</summary>
-              <div><p><b>现象：</b>状态栏提示缺少 FFmpeg 或本地 Whisper，视频下载和自适应识别选项会自动停用。<br><b>原因：</b>基础便携版只内置安全运行翻译与获取 YouTube 字幕所需的组件，不捆绑体积很大的视频转码器和 GPU 识别模型。封面会保留 YouTube 原始图片格式，VTT 字幕由工作台在本机转换为 SRT，不需要 FFmpeg。<br><b>操作步骤：</b>可以直接上传已有 SRT，或选择有对应源语言字幕的 YouTube 视频继续翻译。需要下载视频或生成“黑框白字2”带字幕视频时，请自行安装带 libass 的 FFmpeg 和中文字体并重启工作台；需要无字幕视频识别时，再安装可选 Whisper 环境。API Key 的安全保存方式不受这些可选组件影响。审校页显示“真正待处理 0”并已生成已审校字幕后，自动处理完成的条目不会再次拦截视频生成。最后一条必审项保存后显示“审校已完成”，点击“生成交付文件”即可生成黑框白字2 MP4；同一区域可下载已审校 SRT、查看进度、取消或重试，并打开当前任务目录。<br><b>命令行试运行异常：</b>旧版在非 UTF-8 代码页打印中文性能报告时可能出现 UnicodeEncodeError，SRT 虽已写出但进程报错；更新后重跑即可。新版会将当前代码页无法表示的字符转义输出，无需修改字幕文件。</p></div>
+              <div><p><b>现象：</b>状态栏提示缺少 FFmpeg 或本地 Whisper，视频下载和自适应识别选项会自动停用。<br><b>原因：</b>基础便携版只内置安全运行翻译与获取 YouTube 字幕所需的组件，不捆绑体积很大的视频转码器和 GPU 识别模型。封面会保留 YouTube 原始图片格式，VTT 字幕由工作台在本机转换为 SRT，不需要 FFmpeg。<br><b>操作步骤：</b>可以直接上传已有 SRT，或选择有对应源语言字幕的 YouTube 视频继续翻译。需要下载视频或生成“黑框白字2”带字幕视频时，请自行安装带 libass 的 FFmpeg 和中文字体并重启工作台；需要无字幕视频识别时，再安装可选 Whisper 环境。API Key 的安全保存方式不受这些可选组件影响。审校页显示“需核对信号 0”并已生成已审校字幕后，自动处理完成的条目不会再次拦截视频生成。最后一条必审项保存后显示“审校已完成”，点击“生成交付文件”即可生成黑框白字2 MP4；复核失败项和必审项排在普通提示前，风险信号不等于已确认错译，保存或确认也不冒充人工金标准。同一区域可下载已审校 SRT、查看进度、取消或重试，并打开当前任务目录。<br><b>命令行试运行异常：</b>旧版在非 UTF-8 代码页打印中文性能报告时可能出现 UnicodeEncodeError，SRT 虽已写出但进程报错；更新后重跑即可。新版会将当前代码页无法表示的字符转义输出，无需修改字幕文件。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="日语 英语 源语言 不匹配 上传 srt 校验">
               <summary><span>Q</span>日语或韩语任务提示源语言不匹配，或为什么音乐提示没有进入审核？</summary>
@@ -858,7 +915,7 @@
             </details>
             <details class="faq-item" data-faq-keywords="whisper 什么时候触发 自适应 本地识别">
               <summary><span>Q</span>Whisper 到底什么时候会运行？</summary>
-              <div><p>高级设置选择“自适应”时，YouTube 源语言字幕缺失、与任务语言不一致或质量不足才会运行完整 Whisper；选择“始终使用本地 Whisper”则每次运行。风险复核中的局部 Whisper 只处理需要音频证据的片段。</p></div>
+              <div><p>高级设置选择“自适应”时，YouTube 源语言字幕缺失、与任务语言不一致或质量不足才会运行完整 Whisper；选择“始终使用本地 Whisper”则每次运行。风险复核中的局部 Whisper 只处理需要音频证据的片段。上传 SRT 附带的视频会保留到翻译阶段；若提示缺少视频，请确认视频文件仍在任务目录，且未执行源媒体清理，再重新上传或关闭局部 Whisper。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="whisper permissionerror winerror 5 拒绝访问 python cuda dll 启动失败">
               <summary><span>Q</span>Whisper 启动时提示“WinError 5：拒绝访问”</summary>
@@ -868,17 +925,17 @@
               <summary><span>Q</span>YouTube 没有任务源语言字幕怎么办？</summary>
               <div><p>在高级设置中选择“自适应”并保持“下载视频”开启，系统会转用本地 Whisper。仅 YouTube 模式没有字幕时会直接失败，因为它没有可用的英文来源。</p></div>
             </details>
-            <details class="faq-item" data-faq-keywords="剪映 srt 可选 上传 等待 打开 app 找不到 安装路径">
-              <summary><span>Q</span>为什么必须上传剪映字幕，怎样直接打开剪映？</summary>
-              <div><p><b>现象：</b>旧英语任务可能仍停在“等待上传剪映主字幕”；日语和韩语自动多源任务无需剪映也能继续。<br><b>原因：</b>新版会比较 YouTube、Whisper 与可选剪映字幕，只有质量更高的来源才成为主源；浏览器启动桌面程序仍需本地工作台查找剪映专业版/CapCut。<br><b>操作步骤：</b>需要补充剪映证据时点击“打开剪映”，识别当前任务源语言并导出 SRT 后上传。找不到剪映时可设置 <code>SUBTITLE_CAPCUT_EXECUTABLE</code>；不上传时继续使用自动选择的同语言来源。</p></div>
+            <details class="faq-item" data-faq-keywords="剪映 srt 上传 原文待确认 裁切边界 等待 打开 app 找不到 安装路径">
+              <summary><span>Q</span>任务提示原文待确认时，怎样上传源语言字幕？</summary>
+              <div><p><b>现象：</b>任务在翻译前提示“原文待确认”。<br><b>原因：</b>自动字幕在裁切边界有跨界对白，原始字幕与当前来源有冲突，或已确认的字幕在开始处理前发生变化。<br><b>操作步骤：</b>如有裁切边界核对报告，下载后对照视频检查对白，上传保留原视频时间轴的已核对源语言 SRT。也可以在剪映中制作并导出 SRT。找不到剪映时可设置 <code>SUBTITLE_CAPCUT_EXECUTABLE</code>。未触发来源核对的旧等待任务仍可直接使用自动字幕。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="music 音乐 空字幕 重复 滚动 字幕 模型连续漏译 round 1">
               <summary><span>Q</span>为什么出现 [Music]、空字幕或重复句？</summary>
-              <div><p><b>现象：</b>字幕中出现 [Music]、空行或重复句；旧版本也可能在 Round 1 显示“模型连续漏译字幕”。<br><b>原因：</b>YouTube 滚动字幕和 ASR 会产生舞台标记与重叠窗口；旧版没有把带主播前缀的 <code>&gt;&gt; [music]</code> 识别为纯音乐，模型按要求返回空译文后又被漏译校验拦截。<br><b>操作步骤：</b>更新并重启工作台，打开失败任务后重新运行同一任务即可复用已经完成的批次。最终导出会清理音乐标记和相邻重复；极短字幕中的有效内容会先合并到相邻字幕，纯标记和空内容才会被清理。技术产物或旧风险记录仍可能保留原始证据。</p></div>
+              <div><p><b>现象：</b>字幕中出现 [Music]、空行或重复句；旧版本也可能在 Round 1 显示“模型连续漏译字幕”。<br><b>原因：</b>YouTube 滚动字幕和 ASR 会产生舞台标记与重叠窗口；旧版没有把带主播前缀的 <code>&gt;&gt; [music]</code> 或无括号舞台音乐描述（如 <code>Piano music plays</code>、<code>Soft music fades</code>）识别为纯音乐，模型按要求返回空译文后又被漏译校验拦截。<br><b>操作步骤：</b>更新并重启工作台，打开失败任务后重新运行同一任务即可复用已经完成的批次。新版仅在整条字幕为舞台音乐描述时判定为纯音乐，不会误删正常对白（如谈论钢琴音乐的句子）；最终导出会清理音乐标记和相邻重复；极短字幕中的有效内容会先合并到相邻字幕，纯标记和空内容才会被清理。技术产物或旧风险记录仍可能保留原始证据。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="术语 普通词 Window Level Slow Burn Launch 连续漏译 重试">
               <summary><span>Q</span>为什么普通英文单词会触发“模型连续漏译字幕”？</summary>
-              <div><p><b>现象：</b>句子本身已经翻译完整，但日志反复要求补译 Window、Level、Slow、Burn、Launch 等词。<br><b>原因：</b>旧版把所有命中的术语都当成必须逐字出现的硬术语；这些词在普通口语中并不总是游戏 UI 名称。<br><b>操作步骤：</b>更新并重启工作台，再对失败任务使用续跑。新版仍会把这些译名作为提示，但只有人物、地点、正式多词术语或明显 UI 形式才会触发阻断重试；已经成功的批次会从 manifest 恢复。</p></div>
+              <div><p><b>现象：</b>句子本身已经翻译完整，但日志反复要求补译 Window、Level、Slow、Burn、Launch 等词。<br><b>原因：</b>旧版把所有命中的术语都当成必须逐字出现的硬术语；这些词在普通口语中并不总是游戏 UI 名称。<br><b>操作步骤：</b>更新并重启工作台，再对失败任务使用续跑。新任务仍把词库作为提示；是否强制检查按源词与目标词组合及类别判断，不因含空格或连字符就当作官方专名。One shot, one kill译为“一击必杀”时，不会仅因没有“秒了”而反复补译。官方专名、明确数字UI和本任务已确认术语仍保留检查。未分类词条和无类别适配器仍采用保守检查，不能据此判断所有普通词义。新任务记录独立重试策略；旧任务续跑沿用旧策略和已付费提示，成功批次不重译。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="时间轴 对不上 延迟 提前 滞后 linger timing whisper youtube 滚动字幕">
               <summary><span>Q</span>为什么字幕和说话时间对不上？</summary>
@@ -914,7 +971,7 @@
             </details>
             <details class="faq-item" data-faq-keywords="日语 人名 人物 审校 round 2 风险">
               <summary><span>Q</span>为什么日语人物名即使译对了也会进入审校？</summary>
-              <div><p><b>现象：</b>风险页显示人物名需要人工确认，但没有自动重翻。<br><b>原因：</b>日语 ASR 的同音人名可能看似合理；系统要求人工确认所有已知人物名，但正确名字本身不是付费 Round 2 的理由。<br><b>操作步骤：</b>对照两路日语证据确认后保存即可；只有人名错误、漏译或与其他强风险同时出现时，才需要 Round 2。</p></div>
+              <div><p><b>现象：</b>风险页显示人物名需要人工确认，但没有自动重翻。<br><b>原因：</b>日语 ASR 的同音人名可能看似合理；系统要求人工确认所有已知人物名，但正确名字本身不是付费 Round 2 的理由。<br><b>操作步骤：</b>对照两路日语证据确认后保存即可；发现错误时可按需生成 Round 2 建议；先补齐原文依据，再比较并保存确认。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="日语 术语 翻译记忆 prompt 提示词 隔离">
               <summary><span>Q</span>日语会复用英语术语、提示词或翻译记忆吗？</summary>
@@ -938,35 +995,67 @@
             </details>
             <details class="faq-item" data-faq-keywords="韩语 人名 审校 术语 翻译记忆 prompt 隔离">
               <summary><span>Q</span>韩语任务的人名和术语是怎么处理的？</summary>
-              <div><p><b>现象：</b>担心韩语任务复用英语术语或翻译记忆，或人物名处理规则不明确。<br><b>原因：</b>术语、翻译记忆和提示词都按源语言隔离，韩语使用独立的 ko-zh-CN 提示词与韩文术语域；韩语人名候选会进入人工确认，正确名字本身不会触发付费 Round 2。<br><b>操作步骤：</b>在“术语库”和“提示词模板”选择韩语后再维护内容；风险审校中对照两路韩语证据确认人名后保存即可。</p></div>
+              <div><p><b>现象：</b>担心韩语任务复用英语术语或翻译记忆，或人物名处理规则不明确。<br><b>原因：</b>术语、翻译记忆和提示词都按源语言隔离，韩语使用独立的 ko-zh-CN 提示词与韩文术语域；韩语人名候选会进入人工确认，正确名字本身不会触发付费 Round 2。若未知主播网名或专名在首译中保留原韩文/日文片段（如 <code>hangul_residue</code> / <code>kana_residue</code>），会作为必审项进入风险审校队列而不是直接导致整任务报错失败；同时日/韩幻觉检测会先遮蔽已收录的多字官方中文术语（如索拉里斯、卡提希娅）避免跨 4 字切分边界误报，同一字幕的仲裁风险与普通风险也会合并到单张审校卡中避免重复审校，韩语转折连接词译成“但/却/而/反而”也不再误报条件丢失。<br><b>操作步骤：</b>在“术语库”和“提示词模板”选择韩语后再维护内容；风险审校中对照两路韩语证据确认人名或改译残留项后保存即可，所有必审残留项清零后才会放行最终交付。</p></div>
             </details>
           </section>
 
           <section class="faq-group" id="faq-translation">
+            <details class="faq-item" data-faq-keywords="成片 一次编码 片段 精确裁切 视频 准备 自动生成">
+              <summary><span>Q</span>怎样减少片段视频的重复编码？</summary>
+              <div><p><b>现象：</b>下载片段后，生成带字幕视频还要再次等待编码。<br><b>原因：</b>普通视频下载需要先生成准确的独立片段。<br><b>操作步骤：</b>新建 URL 任务时勾选“审校后自动生成带字幕视频”，填写起止时间，并选择 YouTube 字幕策略；无需本地 Whisper 且源格式兼容时，工作台先准备原压缩素材，审校完成后一次完成精确裁切和硬字幕编码。素材准备文件含关键帧前置内容，不能当作准确片段下载或预览；成片字幕从 00:00 开始。格式不兼容或需要 Whisper 时使用原下载方式。准备失败只需重试视频，已完成的字幕保留；字幕改动后需重新生成成片。此优化不代表总耗时已达到五分之一。</p></div>
+            </details>
             <div class="faq-group-title"><span>03</span><h3>模型与翻译</h3></div>
+            <details class="faq-item" data-faq-keywords="任务证据 逐条术语 同词多义 Sin 心 罪 二审 原文尚未确认">
+              <summary><span>Q</span>任务术语为什么要绑定到具体字幕？</summary>
+              <div><p><b>现象：</b>同一个听写词在剧情中是人物名，在主播评论中却是普通词。<br><b>原因：</b>整批套用一个译名会污染另一种含义。任务证据现在绑定字幕 ID、原文版本和时间，仅适用于列出的 ID；首轮提示、补译检查和复核共用同一绑定。<br><b>操作步骤：</b>导入有出处的任务证据包；未确认的条目不进入硬术语。提示“原文尚未确认”时先补充源字幕证据，重复二审不能修复缺失依据。任务证据不写入全局词库或人工 Gold。</p></div>
+            </details>
             <details class="faq-item" data-faq-keywords="待翻译 占位 不翻译 试运行 dry run api key 已完成">
               <summary><span>Q</span>为什么字幕全是“[待翻译]”英文？</summary>
               <div><p>这说明旧任务开启了试运行：它只检查流程和生成占位文件，不会调用模型，也不是真正的完成结果。现在工作台已经移除这个容易误触的选项。打开该任务，在详情中输入 API Key 后点击“开始正式翻译”即可复用已下载的视频、YouTube 字幕和 Whisper 结果，无需重新下载；原试运行占位产物会单独备份。</p></div>
             </details>
+            <details class="faq-item" data-faq-keywords="上下文 指代 称谓 所有格 普通词 原文证据">
+              <summary><span>Q</span>上下文怎样帮助翻译，为什么有时仍要人工确认？</summary>
+              <div><p>系统会为明确的称谓、指代解释和普通词定义保留原文 ID 与片段。指代只有明确绑定才细化；最近出现的人名、未知说话者的“我/你”、冲突事实和缺少长幼或性别的亲属称谓仍需人工核对。原文证据只用于理解，不能创建未确认中文译名，也不能把其他句的内容加入当前字幕。</p></div>
+            </details>
+            <details class="faq-item" data-faq-keywords="复核 错误类型 严重度 局部修正 最小补丁">
+              <summary><span>Q</span>Round 2 的局部修正建议怎样检查？</summary>
+              <div><p>复核建议会给出错误类型、模型建议的严重度、当前原文片段、错误中文片段和最小替换。系统检查片段是否存在、补丁是否重叠、结果是否夹带其他改写，并继续检查数字、术语和未知专名。复核新添重复长片段、把单个人说成多人，或无依据指定亲属性别时，会保留原译并提示核对；明确指玻璃窗的原文定义也会用于词义检查。缺少证据的旧候选保留供人工比较；模型严重度和置信度不能作为人工质量分。</p></div>
+            </details>
+            <details class="faq-item" data-faq-keywords="固定评测 人工验收 严重错译 漏检 误报 参数 温度 批次">
+              <summary><span>Q</span>怎样判断翻译优化确实有效？</summary>
+              <div><p>先用固定旧句检查回归，再用未参与提示修改的新句逐条验收。真人确认后统计严重错译、风险漏检与误报、实际修对与改坏。温度和批次一次只比较一个因素，并重复运行观察稳定性。当前脱敏结果的空白判断栏须离线填写；完成模型请求或测试通过不等于翻译质量已验收。</p></div>
+            </details>
             <details class="faq-item" data-faq-keywords="round 2 比 round 1 差 覆盖 替换 置信度">
               <summary><span>Q</span>为什么 Round 2 有时还不如 Round 1？</summary>
-              <div><p><b>现象：</b>Round 2 有时会改动一个与风险无关的词，结果反而不如 Round 1。<br><b>原因：</b>Round 2 是针对明确风险的校错器，不是整句重写器。当前版本默认保留 Round 1；相邻字幕会作为只读语境交给 Reviewer，避免把跨字幕才补全的短语误判为多译。系统只自动采用有源语言证据的最小修正，并拦截低置信度、无关重写、新增否定、未修完残句、数字或术语校验失败的候选；如果实体风险没有被实际修正、候选只改了其他语义，也会回退 Round 1 并留给人工复核。唯一的显示兜底是：日语或韩语 Round 1 已确定残留假名/韩文，而 Round 2 给出无源文字的低置信中文候选时，成品可先使用该候选避免残留，但它仍会留在“待我处理”，不会标成已解决或人工确认；普通文本冲突和阅读速度也只供人工比较。<br><b>操作步骤：</b>若旧任务里已经出现较差的 Round 2，请先在审校页选择 Round 1；要应用新规则，请重新创建同一链接并重新运行，旧版 Round 2 结果不会继续自动复用。</p></div>
+              <div><p><b>现象：</b>Round 2 有时误删已正确的人名，或把相邻行承接的内容当成多译。<br><b>原因：</b>原文片段存在只证明定位正确，不能证明替换语义正确；模型置信度不是自动采纳权限。当前自动阶段不再进行整批模型二审，仅在本地核对单个明确数字和绑定到具体字幕的任务术语逐字替换。含万、亿、million等倍率的数字只提示核对，不直接替换，防止把1万美元改成10000万美元；保留原译不等于已确认正确。其他语义建议保留供比较，不自动覆盖首轮；原文未确认时先补证据，日/韩残留也不能靠未经证实的改写兜底。<br><b>操作步骤：</b>需要时在风险页按需生成建议，连读相邻原文和中文后保存确认。原来的已付费建议与人工审校记录保留，模型 keep 不等于已确认。新规则只影响后续运行，不会自动改写已有成品。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="两个模型 flash 便宜 luna round1 round2 选择">
               <summary><span>Q</span>两个模型应该怎么选？</summary>
-              <div><p>主模型负责全量翻译。Round 2 只处理明确风险；留空时自动沿用主模型，不需要重复填写。</p></div>
+              <div><p>主模型负责全量翻译。Round 2 模型用于风险页的按需建议；留空时沿用主模型。自动证据修正在本地完成，不需要再选一个模型重翻一遍。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="上下文 前后两条 半句 残句 多人 reaction 视频标题 记忆">
               <summary><span>Q</span>为什么跨好几条字幕的半句话更容易译顺了？</summary>
               <div><p><b>现象：</b>快速 Reaction 或滚动字幕会把一句英文拆成多条，逐条翻译容易产生三个中文残句。<br><b>原因：</b>旧版本只附带前后各两条，并可能在机械批次边界切断完整句。当前版本会在 Token 硬上限内优先保持临近完整句，提供前后六条局部证据、最近十二条对话记忆，并注入视频标题、频道和全片锁定专名。<br><b>操作步骤：</b>新建或从头重跑任务以使用新上下文；旧任务会保留原有 manifest，避免静默改变已经付费生成的译文。</p></div>
             </details>
+            <details class="faq-item" data-faq-keywords="漏译 多译 上下文 ID 本批 待译 只读 续跑">
+              <summary><span>Q</span>为什么相邻参考字幕会被多译，或当前字幕被漏掉？</summary>
+              <div><p><b>原因：</b>目标和参考行混排时，模型可能把参考行也当作目标，或把另一条的信息移到当前 ID。<br><b>改进：</b>新任务明确列出本批输出 ID，并把本批待译原文与只读上下文分成两个区块。参考行不会采用译文输出编号格式；本批每个 ID 仍必须完整返回，漏译只补缺失 ID。旧任务续跑沿用原有输出布局并保留已付费译文，新布局记入新任务 manifest。<br><b>限制：</b>输出 ID 齐全不代表语义正确。遇到听写损坏、未知称谓或名字时，仍需先确认源文，不能通过翻译两遍自动确认。</p></div>
+            </details>
+            <details class="faq-item" data-faq-keywords="总耗时 成片 时间 五分之一 提速 20% 重试 排队 视频 下载 编码">
+              <summary><span>Q</span>提速目标怎样计算，字幕完成就算视频完成吗？</summary>
+              <div><p><b>口径：</b>目标是从提交链接到可下载带字幕视频，耗时不超过同条件旧流程的20%。计入字幕准备、翻译、审校等待、视频下载、编码、排队、暂停和重试；并行步骤按实际起止时间计算，不把各阶段相加。<br><b>查看：</b>任务卡片显示字幕耗时，交付区显示成片总耗时；没有生成、审校未通过或字幕已修改导致视频过期时，继续显示尚未就绪。新建任务记录提交时间；完整视频和全部分P首次实际通过下载许可检查后记录首次观测时间。编码结束时间不能代替下载许可终点；未检查全部成品时显示未记录；旧任务没有完整记录时显示未记录，不填零。首次观测可能晚于实际就绪，不代表精确的物理完成时刻。<br><b>限制：</b>短请求更快、提示更短或测试通过不等于达到五倍提速。验收需使用相同片段、画质、硬字幕方式和缓存条件，并确认翻译质量未变差。新任务仅向模型发送对应原文和证据原文，完整哈希、时间绑定和证据来源仍留在本地；旧任务续跑保留原证据布局。 视频未变化时复用进程内已校验的哈希状态；字幕每次读取，视频变化或重启后重新校验，减少反复读取大文件的等待。</p></div>
+            </details>
             <details class="faq-item" data-faq-keywords="费用 估算 deepseek flash pro 官方定价 人民币 中转站 缓存">
               <summary><span>Q</span>页面上的模型费用是怎样估算的？</summary>
-              <div><p>只有内置价格表能够识别的模型才会估算人民币费用，其他模型显示“暂不估算”。由于任务指标没有区分缓存命中 Token，页面按未命中缓存保守计算；实际扣费仍以接口供应商账单为准。</p></div>
+              <div><p>只有内置价格表能够识别的模型且用量完整时才会估算人民币费用，其他情况显示“费用未知（暂不估算）”；未知不等于零费用，旧指标中的零值也不代表实际账单。参考价注明记录日期，并非供应商当前报价。由于任务指标没有区分缓存命中 Token，页面按未命中缓存保守计算；实际扣费仍以接口供应商账单为准。关闭思考的参数取决于服务和型号：阿里云已列出的 Qwen3.8 型号使用 <code>reasoning_effort=none</code>，其他已适配阿里云型号使用 <code>enable_thinking</code>；其他兼容服务按其协议处理。<code>LLM_DISABLE_THINKING=off</code> 不注入关闭参数，仍保留原有 low 请求；<code>on</code> 请求关闭思考，默认 <code>auto</code> 经预检后决定。参数若被明确拒绝会记录降级，不把降级成功误报为关闭思考已生效。快模式仍需检查否定、条件与专名，不能把少量样例当作全面质量验收。</p></div>
             </details>
-            <details class="faq-item" data-faq-keywords="模型失败 401 429 timeout 接口 异常结构 漏回 id">
+            <details class="faq-item" data-faq-keywords="Qwen3.8 flash 200 推理 无正文 慢 思考 none enable_thinking">
+              <summary><span>Q</span>Qwen3.8 Flash 返回 200，却迟迟没有译文怎么办？</summary>
+              <div><p><b>现象：</b>连接正常但持续收到推理片段，直到超时仍没有完整译文。<br><b>原因：</b><code>reasoning_effort=low</code> 仍会推理；有些阿里云工作空间接口拒绝 <code>enable_thinking=false</code>，旧预检回退后并没有关闭思考。<br><b>操作：</b>更新并正常重启工作台。已适配的 Qwen3.8 Flash 会先探测 <code>reasoning_effort=none</code>，确认接受后用于后续请求；旧兼容缓存不会跳过这个探测。若关闭参数也被拒绝，会记录实际降级。已保存译文继续复用，只补缺失 ID，不能把有正文或请求更快等同于翻译质量通过。</p></div>
+            </details>
+            <details class="faq-item" data-faq-code="provider_session_required" data-faq-keywords="模型失败 400 401 429 timeout 接口 异常结构 漏回 id provider_session_required MissingSessionID 会话 Session">
               <summary><span>Q</span>模型为什么会失败或漏回字幕 ID？</summary>
-              <div><p><b>现象：</b>技术日志出现 HTTP 400、401/403、429、超时，提示接口地址为空，或模型漏回少量字幕 ID。<br><b>原因：</b>正式翻译必须明确填写接口地址，配置区会显示“请求将发送至”哪个主机；远程接口只允许 HTTPS，本机 <code>localhost</code>、<code>127.0.0.1</code>、<code>::1</code> 才可使用 HTTP。401/403 通常是 Key、模型权限或中转站问题；429/超时是限流或线路不稳。为防止恶意接口回显 Key、Cookie、字幕或本机路径，工作台不会保存或显示上游原始错误正文，只保留状态码和本地生成的排查提示。结构异常和漏回 ID 会保留已经有效的结果，只补请求缺失 ID；请求体、任务数量、任务目录空间或实时连接达到本机安全上限时，会在不删除已有任务的前提下拒绝新请求。<br><b>操作步骤：</b>确认页面显示的目标主机正确，再检查状态码、模型、接口、代理和请求限制；若看到本机安全上限提示，请先整理旧任务或断开不用的实时页面；修正后在原任务点击“继续失败批次”，不要立即从头重跑。</p></div>
+              <div><p><b>现象：</b>技术日志出现 HTTP 400、401/403、429、超时，提示接口地址为空，或模型漏回少量字幕 ID。<br><b>原因：</b>正式翻译必须明确填写接口地址，配置区会显示“请求将发送至”哪个主机；远程接口只允许 HTTPS，本机 <code>localhost</code>、<code>127.0.0.1</code>、<code>::1</code> 才可使用 HTTP。若错误码为 <code>provider_session_required</code>，网关要求额外的 Session ID；补 Key 或反复重试无法解决，请改用支持字幕翻译的兼容服务，或按服务商规则配置会话，工作台不会伪造 Session ID。401/403 通常是 Key、模型权限或中转站问题；429/超时是限流或线路不稳。为防止恶意接口回显 Key、Cookie、字幕或本机路径，工作台不会保存或显示上游原始错误正文，只保留状态码和本地生成的排查提示。漏回 ID 时，仅当返回的显式编号属于本批、唯一且顺序正确，才保留通过现有检查的译文，只补缺失或未通过检查的条目；补请求前先保存已完成条目，中途失败可继续复用。重复、未知编号或混入说明等格式歧义仍整批重试，防止字幕对应错误。空白编号仍视为未译，持续漏项在原请求预算内最后一轮逐条补译；本条原文提到Discord或YouTube时，可保留平台名称，避免仅因名称重译正确句子；相邻句提到的平台或未确认游戏名不适用。漏掉couldn’t、can’t、won’t等否定缩写时会加入必审，系统不会自动猜改；编号正确不代表语义正确，后续仍须核对原文；请求体、任务数量、任务目录空间或实时连接达到本机安全上限时，会在不删除已有任务的前提下拒绝新请求。任务目录默认 10 GiB 上限同时用于准入和运行中检查；运行中约每 0.5 秒扫描一次，并在下载、翻译、视频导出和快照的检查点停止超限任务。这不代表运行中的硬性磁盘配额：扫描耗时、缓冲写入和子进程退出可能造成超出，请预留余量。<br><b>操作步骤：</b>确认页面显示的目标主机正确，再检查状态码、模型、接口、代理和请求限制；若看到本机安全上限提示，请先整理旧任务或断开不用的实时页面；修正后在原任务点击“继续失败批次”，不要立即从头重跑。</p></div>
             </details>
             <details class="faq-item" data-faq-code="authentication_error" data-faq-keywords="authentication_error api key 无效 过期 无权访问 401 403 密钥 鉴权失败 模型接口">
               <summary><span>Q</span>错误码 authentication_error：API Key 无效、已过期或无权访问当前模型</summary>
@@ -984,9 +1073,9 @@
               <summary><span>Q</span>错误码 provider_unavailable / api_error / invalid_provider_response：接口暂时不可用</summary>
               <div><p><b>现象：</b>失败横幅显示 <code>provider_unavailable</code>（模型接口暂时不可用）、<code>api_error</code>（模型接口请求失败）、<code>invalid_provider_response</code>（模型接口返回无效内容）或 <code>internal_error</code>，右侧可能跟着“上游 HTTP 429 / 500 / 502 / 503”。<br><b>原因：</b>问题在供应商或线路上，不在你的配置：429 是限流，5xx 是接口自身故障，超时是线路不稳；<code>invalid_provider_response</code> 则是接口返回了 200 但正文不是可用的结构化结果。这几类都可能是暂时的。<br><b>操作步骤：</b>先等一两分钟再点“继续失败批次”——已经写入 <code>manifest</code> 的成功批次不会重复付费，只会重做失败的那几批。如果连续几轮都失败，换一个模型接口或换成官方直连地址；仍在 429 就调小批次大小、降低并发。不要从头重跑整个任务。</p></div>
             </details>
-            <details class="faq-item" data-faq-code="translation_batch" data-faq-keywords="translation_batch_error round2_invalid_response batch_processing_error pipeline_error 翻译批次失败 批次处理失败 round 2 返回无效结构化结果 继续失败批次 翻译任务失败">
+            <details class="faq-item" data-faq-code="translation_batch" data-faq-keywords="translation_incomplete translation_batch_error round2_invalid_response batch_processing_error pipeline_error 翻译批次失败 批次处理失败 round 2 返回无效结构化结果 继续失败批次 翻译任务失败">
               <summary><span>Q</span>错误码 translation_batch_error / batch_processing_error / pipeline_error：批次失败</summary>
-              <div><p><b>现象：</b>失败横幅显示 <code>translation_batch_error</code>（翻译批次失败）、<code>round2_invalid_response</code>（Round 2 返回无效结构化结果）、<code>batch_processing_error</code>（批次处理失败）或 <code>pipeline_error</code>（翻译任务失败）。任务已经跑了一段，中途停下。<br><b>原因：</b>某些批次在重试预算内仍然没有拿到可用结果，或者返回的结构缺少字幕 ID。这类失败是局部的：其余批次的译文已经写进 <code>manifest</code>，是有效的、已经付过费的产物。<br><b>操作步骤：</b>在原任务详情里点“继续失败批次”，系统会复用 <code>manifest</code> 只重做缺失的批次，不要选“从头重跑”。<code>round2_invalid_response</code> 同样只需继续——Round 2 会重做这一批，Round 1 的结果保持不变。如果同一批反复失败，在详情里把失败原因展开看一眼：残留英文、缺必需术语或多次未译会在技术日志里给出具体的批次和字幕 ID。</p></div>
+              <div><p><b>现象：</b>失败横幅显示 <code>translation_batch_error</code>（翻译批次失败）、<code>round2_invalid_response</code>（Round 2 返回无效结构化结果）、<code>batch_processing_error</code>（批次处理失败）或 <code>pipeline_error</code>（翻译任务失败）。任务已经跑了一段，中途停下。<br><b>原因：</b>某些批次在重试预算内仍然没有拿到可用结果，或者返回的结构缺少字幕 ID。这类失败是局部的：其余批次的译文已经写进 <code>manifest</code>，是有效的、已经付过费的产物。<br><b>操作步骤：</b>在原任务详情里点“继续失败批次”，系统会复用 <code>manifest</code> 只重做缺失的批次，不要选“从头重跑”。<code>round2_invalid_response</code> 同样只需继续——新版自动阶段按本地证据重新检查，旧已付费建议仍保留供比较。如果同一批反复失败，在详情里把失败原因展开看一眼：残留英文、缺必需术语或多次未译会在技术日志里给出具体的批次和字幕 ID。新版进度分别显示成功、失败、待处理批次数，百分比按成功批次计算；失败任务不会显示 100% 完成。旧版满进度可能只代表所有批次已经处理；缺少 ID 时不会把漏译结果当作成品。持续缺 ID 会显示 translation_incomplete、阶段、第几批和缺失字幕编号，先核对原始两路文本再继续，避免反复盲重试。若原文出现类似 we’Ragunna 的异常拼接，请同时核对原始两路字幕。英语缩写的撇号不作为人名候选的起始边界；普通代词、助动词和问候词也不会参与跨词专名匹配，例如 we can 不会改成 Weapon，you do 不会改成 Youhu。Weapons、Weaponry、Rovers 等复数和派生词不会被截成专名；每条实际改写与被拒绝的候选保留前后哈希、规则和原文片段，存在任务私有的 source-changes.json 过程文件中，不会写入技术日志或全局翻译记忆。更新后从原任务继续，原文一致的已完成译文会复用，受影响的句子会重新翻译。对已完成任务进行成品复查时，另存修正副本，并以实际画面核对专名。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="模型 一直处理中 reasoning 流式 sse 总时限 超时 取消 重试 恢复 manifest">
               <summary><span>Q</span>模型一直显示处理中，但没有返回译文怎么办？</summary>
@@ -998,7 +1087,11 @@
             </details>
             <details class="faq-item" data-faq-keywords="人名 术语 菲比 穗穗 violet 错误 审核">
               <summary><span>Q</span>人名仍然翻错，应该改哪里？</summary>
-              <div><p>先在术语表添加官方英文与中文，再补充常见 ASR 错拼。新任务中，只要所有有效英文证据命中已知人物名或可靠别名，即使 Round 1 已使用官方译名，也会进入“待我处理”供人工确认；确实译错或疑似未知人名时才调用 Round 2，避免为正确人名重复付费。已有任务的不可变风险快照不会被自动重写，需要重新创建任务才能应用新规则。</p><button type="button" data-help-action="glossary">打开术语表</button></div>
+              <div><p>先在术语表添加官方英文与中文，再补充常见 ASR 错拼。新任务中，只要所有有效英文证据命中已知人物名或可靠别名，即使 Round 1 已使用官方译名，也会进入“待我处理”供人工确认；确实译错或疑似未知人名时保留风险，可按需调用 Round 2 提供建议；自动阶段不再请求模型复核。引号里的普通对白不应仅因被引用而算成虚构专名，未经确认的音译仍须核对；韩语把已登记专名的部分读音与另一个名词组合，或日语片假名近似读音再组合“门”时，会提示“专名组合未确认”，它不代表已确认别名，也不会自动写入词库。普通窗户和战斗“输出窗口期”也要按当前句子的语境区分。已有任务的不可变风险快照不会被自动重写，需要重新创建任务才能应用新规则。英语近似拼写只作为建议，不再仅凭编辑距离把main one改成Minion；已登记纠错、大小写及字母完全一致的分词拼写恢复仍保留。既有缺首字母和粘连启发式仍存在，不能据此保证全部源文正确。付费任务的源输入已冻结：升级后若准备缓存、源文件或付费记录缺失、损坏或无法核对，系统会先停止并保留产物，不自动重建源文或重新付费。请用原代码快照续跑，或另建新任务；旧日/韩重构后的缓存也可能无法复用，这不是全部旧任务无缝迁移。</p><p>新建英语任务可能保留原文中的未知名字片段，其他内容仍正常翻译，避免为消除英文而擅造中文名。保留原文不代表名字已确认，仍须核对来源并保留相关风险；普通英文漏译仍须处理，不属于这一名字例外。新提示只用于新的配置快照，不自动重翻已付费批次。</p><p>抽卡“没抽到”与“没有尝试抽”不同；开门、关门等动作要求不能改成事实描述；省略未知主体时，原文明确的“我的、你的”等人物关系仍要保留。韩语 동생 不单独指定性别，当前句子没有性别依据却译成“弟弟/妹妹”时，会提示“亲属称谓性别未确认”；请结合上下文人工核对，不自动猜性别。这两类未确认提示即使模型很有把握，也会保留供人工处理。看到这类错句，在风险审校中逐条改译；没有风险提示也不等于语义已通过人工验收。新提示词只影响新配置快照，不会重写旧任务的已付费批次。</p><button type="button" data-help-action="glossary">打开术语表</button></div>
+            </details>
+            <details class="faq-item" data-faq-keywords="抽卡 尝试 获得 指令 祈使 请求 所有格 人物关系 原文证据 人工确认">
+              <summary><span>Q</span>为什么抽卡、指令或人物关系还需要人工核对？</summary>
+              <div><p><b>现象：</b>风险审校提示抽卡结果、指令语气、关系所有格、句中问句丢失、说话人不确定语气丢失（覆盖英/日/韩）、built into 嵌入关系或泛指宾语 them 误限，以及无来源角色名补入（覆盖英/日/韩），并显示“原文证据片段”。<br><b>原因：</b>部分译文可能把尝试写得像已获得、把动作要求写成事实、删掉“我的/你的”等明确关系、把复合句前半句的疑问改写成陈述、漏掉 I don't know / わからない / 모르겠어 等不确定语气、把 built into 弱化成表面贴靠或把泛指 them 擅自译成“打人”，或把无依据语境/残缺听写碎片擅自补成角色名。检测只覆盖有限句式；口语改写也可能触发提示，没有提示不代表语义全部正确。<br><b>操作步骤：</b>对照当前句的规范原文和证据片段，保留尝试/结果、动作要求、疑问语气、不确定语气、空间嵌入关系、人物主语与对应所有格，确认或改译后保存。即使模型高置信 keep，仍需人工确认；这些提示不会单独触发额外的模型复核，也不会自动写入术语或翻译记忆。新规则和教学提示仅影响新任务的配置快照，旧任务已付费批次与风险快照不自动重写。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="辅助英文 次英文 whisper youtube 人名 没有进入 审校 漏审">
               <summary><span>Q</span>为什么辅助英文已经识别出人名，却没有进入人工审校？</summary>
@@ -1006,43 +1099,66 @@
             </details>
             <details class="faq-item" data-faq-keywords="所有人名 人物名 必须 人工确认 round 2 费用">
               <summary><span>Q</span>为什么译对的人名也出现在人工审校里？</summary>
-              <div><p>人物名属于强制人工确认项，因为 ASR 可能把一个名字识别成另一个真实名字，中文译文看起来正确也不代表人物身份正确。正确译名只进入人工列表，不会单独触发 Round 2；出现漏译、错译或疑似未知人名时才让 Round 2 提供修正建议。确认无误后使用“用 Round 1 译文”或直接保存即可。</p></div>
+              <div><p>人物名属于强制人工确认项，因为 ASR 可能把一个名字识别成另一个真实名字，中文译文看起来正确也不代表人物身份正确。正确译名只进入人工列表，不会单独触发 Round 2；出现漏译、错译或疑似未知人名时可按需生成修正建议；原文未确认时先补依据。确认无误后使用“用 Round 1 译文”或直接保存即可。</p></div>
+            </details>
+            <details class="faq-item" data-faq-keywords="未知名字 英文残留 记忆 缓存 原文疑点 定位 q24">
+              <summary><span>Q</span>为什么保留英文名字、如何查看原文疑点？</summary>
+              <p>英语原文检查使用与选中字幕同一轨的JSON3：手工en只配en，自动en-orig只配en-orig。缺少同轨时间证据时不拿另一轨替代，会明确提示未验证词级覆盖。JSON3可能只有整句片段时间，不保证逐词精确；同轨真实内容或时间冲突仍需核对。</p>
+              <div><p><b>现象：</b>同一个未知名字以前反复补译，普通大写短语也可能提示人名。<br><b>原因：</b>没有可信中文依据时，重复请求无法确认名字。<br><b>操作步骤：</b>新任务中，未知名字没有新依据时不重复补译，仍保留英文残留和待核风险；模型新增名字、普通英文未译及缺官方译名仍检查。普通表达排除保留本句证据，身份语境仍待核。任务过程文件中的“原文疑点定位”JSON和HTML在首译前生成，链接使用原视频时间，片段时间另列；定位线索不代表听辨或语义已通过。翻译记忆的直接沿用要求完整单条原文一致，不跨字幕拼接命中；相似例句仅供参考。旧任务缺策略字段沿用原行为，未知策略停止。只有已封存的q23到q24发行对可以验证后复用旧准备缓存；输入、数据、代码或记录变化仍停止，不重建付费原文。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="键盘 风险 审校 tab enter 上下箭头 快捷键">
               <summary><span>Q</span>键盘怎样更快审校风险？</summary>
-              <div><p><b>现象：</b>使用键盘切换到风险审校页后，焦点以前会停留在侧栏，风险卡也不便连续浏览。<br><b>原因：</b>审校页原先主要按鼠标点击设计，缺少进入新页面后的焦点引导与卡片级键盘路径。<br><b>操作步骤：</b>点击导航后焦点会进入当前页面标题；在风险卡上按 <kbd>Enter</kbd> 或空格进入译文编辑，按上、下方向键切换相邻风险。编辑时保留原有快捷键：<kbd>1</kbd> 用 Round 1，<kbd>2</kbd> 用 Round 2，<kbd>Enter</kbd> 保存。</p></div>
+              <div><p><b>现象：</b>使用键盘切换到风险审校页后，焦点以前会停留在侧栏，风险卡也不便连续浏览，保存一条后焦点直接落进文本框也会挡住下一条的快捷键；同一人物误译散落在多条待审卡里时逐条改字也很费时。<br><b>原因：</b>审校页原先主要按鼠标点击设计，缺少卡片级连续导航、快速进入/退出编辑切换以及同类误译的一键替换。<br><b>操作步骤：</b>点击导航后焦点会进入当前页面标题；在风险卡上按 <kbd>1</kbd> 采用 Round 1、<kbd>2</kbd> 采用 Round 2，保存后焦点自动落到下一张待审卡片，可连续按键快速放行；遇到同一译名在多条待审卡里反复写错（如把“伦”改成“琳奈”）时，可直接在工具栏“批量改译”输入查找词与目标译名，输入框旁会实时显示当前待审命中条数，确认精确条数与字幕编号后一键修正全部匹配待审项（仅作用于当前任务，不修改全局术语表或翻译记忆，切换任务时自动清空）；顶部搜索框支持按原文、译文、风险原因或 #字幕编号实时筛选风险卡；按 <kbd>P</kbd>（或点“▶ 听原声”）在卡片内直接播放带原声的 480p 源片段，仅内存流式提取且不写临时文件，系统会在后台静默预加载当前与下一张卡片片段以减少等待，播放器内置 0.75× 慢速、单句循环与实时译文叠显，再次按 <kbd>P</kbd> 暂停或重播；按 <kbd>J</kbd>/<kbd>K</kbd> 或上下方向键切换卡片；需要改字时按 <kbd>E</kbd>（或卡片上按 <kbd>Enter</kbd>/空格）进入译文框，编辑完成按 <kbd>Enter</kbd> 保存，按 <kbd>Esc</kbd> 退回卡片导航不丢失草稿。</p></div>
             </details>
           </section>
 
           <section class="faq-group" id="faq-export">
+            <details class="faq-item" data-faq-keywords="字幕 切词 于是 意想不到 音乐 标签 Barrel 普通词">
+              <summary><span>Q</span>中文词组被切开、音乐标签残留或普通词误报怎么办？</summary>
+              <div><p><b>现象：</b>“于是”被拆开，或对白里残留明确的音乐标签，动作词、句首常见英文普通词或“叫什么来着”等正常口语被误报成专名。<br><b>原因：</b>按字符切分、有限标签匹配、句首大写识别与命名动词提取都有边界。<br><b>操作步骤：</b>后续生成优先在附近标点切分，保护有限连接词；补充明确声音标签，保留谈论音乐的对白及未知括号内容。新任务在明确的Barrel/Plow through enemies或obstacles动作短语、常见英文口语/节日/功能词（如 Cuz、Christmas、Speaking、Unless、Whatever、For、With、While）、否定缩写词干（如 Won't / Didn't 不再误拆出 Won / Didn）、已收录官方术语复数（如 Sentinels / Tacet Discords）、句首情态词前缀（如 Could Imperator 自动剥离 Could 暴露真实专名）及含疑问/代词的中文句式（如“叫什么来着”）中减少实体误报，并将 Wua/Weathering Wave/Weathering Race 纳入《鸣潮》标题依据，同时将 Discord 纳入常见外部平台白名单（Tacet Discord 仍优先按术语库解析为残象），并在易错词表中补齐鸣潮 2.2/2.6/3.0 核心专名与常见自动字幕误听（如 Imperator → 英白拉多、Tyrvine/Turvin → 提尔芬、Primus Fenrico → 主座芬莱克、Montelli → 莫塔里、Lenai/Lunate → 琳奈、Cartia/Kartithia/Cartithea → 卡提希娅、Asterits → 星声、Vesalia/Thesalia/Phasalia → 翡萨烈、Thranodian → 鸣式、Galbra → 嘉贝莉娜、Arsenosa/Aosa → 阿西诺萨；而 Luke/Len 等普通人名保持不强制映射），且硬易错词已准确译出对应中文时不再触发未知实体误报，同一字幕的多重风险也会合并到单张审校卡中避免重复审校；官方词、命名语境、真实音译幻觉及同句其他名字仍核对。普通词排除不代表译文正确，旧任务及其必审风险不会自动清除。</p></div>
+            </details>
             <div class="faq-group-title"><span>04</span><h3>审校与导出</h3></div>
-            <details class="faq-item" data-faq-keywords="任务详情 tabs overview pipeline log files risk 键盘 左右 home end">
+            <details class="faq-item" data-faq-keywords="任务详情 tabs overview pipeline log files risk 键盘 左右 home end 最近任务 悬停 放大 上浮">
               <summary><span>Q</span>任务详情里的五个标签怎样切换？</summary>
-              <div><p><b>现象：</b>选中任务后，原来连续显示的进度、日志、文件和风险被分到 Overview、Pipeline、Log、Files、Risk 五个标签。<br><b>原因：</b>详情按用途分区，技术日志可以独立滚动，刷新或实时更新时仍停留在当前标签。<br><b>操作步骤：</b>点击标签切换；键盘焦点位于标签时，按左、右方向键切换相邻标签，按 <kbd>Home</kbd> 跳到 Overview，按 <kbd>End</kbd> 跳到 Risk。选择另一条任务时会回到 Overview。任务列表先显示摘要，文件大小和视频有效性在打开当前任务详情时检查。</p></div>
+              <div><p><b>现象：</b>选中任务后，原来连续显示的进度、日志、文件和风险被分到 Overview、Pipeline、Log、Files、Risk 五个标签。<br><b>原因：</b>详情按用途分区，技术日志可以独立滚动，刷新或实时更新时仍停留在当前标签。<br><b>操作步骤：</b>点击标签切换；键盘焦点位于标签时，按左、右方向键切换相邻标签，按 <kbd>Home</kbd> 跳到 Overview，按 <kbd>End</kbd> 跳到 Risk。选择另一条任务时会回到 Overview。最近任务区域在悬停、点击和聚焦时保持原尺寸与位置，选中提示只改变底色和边框。如果仍看到旧的上浮效果，先等任务结束，正常关闭旧服务后从根入口重新启动，使用自动打开的新页面加载最新样式。任务列表先显示摘要，文件大小和视频有效性在打开当前任务详情时检查。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="人工审核 太多 风险 待处理 弱风险">
               <summary><span>Q</span>为什么人工审核条目看起来很多？</summary>
-              <div><p>“需要我处理”只显示必须人工确认且尚未完成的强风险；普通双源差异和阅读速度属于参考项，不阻塞最终字幕。顶部会显示待处理数量；其他状态仍可在筛选中查看，不需要逐条处理全部参考项。</p><button type="button" data-help-action="review">打开风险审校</button></div>
+              <div><p>“待我处理”只显示会影响交付的强风险；普通双源差异和阅读速度属于参考项，不阻塞最终字幕。可以在风险页切换筛选，不需要逐条处理全部参考项。</p><button type="button" data-help-action="review">打开风险审校</button></div>
             </details>
             <details class="faq-item" data-faq-keywords="人工修改 翻译记忆 以后沿用 防止污染 相同英文 修改类型">
               <summary><span>Q</span>人工修改会不会自动影响以后的字幕？</summary>
-              <div><p><b>现象：</b>保存人工译文后，希望系统逐渐记住习惯，但又担心一次误改污染所有任务。<br><b>原因：</b>普通修改现在只进入本机翻译记忆档案，默认不发送给模型。只有你勾选“以后遇到完全相同的英文时，优先沿用这版”，该记录才会被批准；新任务也只在英文证据完全一致且游戏相同时注入，不会按相似句猜测。<br><b>操作步骤：</b>在风险卡填写最终译文和修改类型；一般修改直接保存。确认这条译法可重复使用时再勾选“以后沿用”。已完成任务不会被反向重写。</p><button type="button" data-help-action="review">打开风险审校</button></div>
+              <div><p><b>现象：</b>保存人工译文后，希望系统逐渐记住习惯，但又担心一次误改污染所有任务。<br><b>原因：</b>普通修改现在只进入本机翻译记忆档案，默认不发送给模型。只有你勾选允许作为后续参考示例发送给模型，该记录才会被批准。相同游戏、相同语言对的新任务可能把原文和已确认译文作为相关句子的参考示例发送给你配置的模型；并不限于完全相同的句子，也不保证逐字沿用。<br><b>操作步骤：</b>在风险卡填写最终译文和修改类型；一般修改直接保存。确认这条译法可重复使用且接受后续外发时再勾选；不要批准含有不愿再次发送的私人信息。已完成任务不会被反向重写。</p><button type="button" data-help-action="review">打开风险审校</button></div>
             </details>
-            <details class="faq-item" data-faq-keywords="下载 文件很多 整理 过程文件 final reviewed srt 视频 封面">
-              <summary><span>Q</span>怎么把下载目录整理得更清爽？</summary>
-              <div><p><b>现象：</b>一个任务目录里同时出现英文来源、Whisper、Round 1/2、manifest、风险 JSON、配置和证据，找字幕、视频和封面时很碍眼。<br><b>原因：</b>这些都是用于恢复翻译和人工审校的过程文件，不能直接删除，否则审校记录和排查证据会丢失。<br><b>操作步骤：</b>任务完成后，在“下载与存储”点击“整理过程文件”。当前目录只保留 <code>final.zh.srt</code>、已审校时的 <code>final.reviewed.zh.srt</code>、视频和封面；其余文件统一移进“过程文件”子文件夹，文件不会被删除，工作台仍可继续审校和下载。</p></div>
+            <details class="faq-item" data-faq-keywords="下载 文件很多 整理 过程文件 final reviewed srt 视频 封面" data-faq-code="disk_budget_exceeded">
+              <summary><span>Q</span>怎么整理下载目录，或处理 disk_budget_exceeded？</summary>
+              <div><p><b>现象：</b>一个任务目录里同时出现英文来源、Whisper、Round 1/2、manifest、风险 JSON、配置和证据，找字幕、视频和封面时很碍眼。<br><b>原因：</b>这些都是用于恢复翻译和人工审校的过程文件，不能直接删除，否则审校记录和排查证据会丢失。<br><b>操作步骤：</b>若出现 <code>disk_budget_exceeded</code>，任务目录已超过本机空间上限，当前下载、翻译或视频导出会停止。已付费批次、下载分片和视频临时产物会保留，不会自动删除旧任务或共享翻译记忆。默认空间上限统计整个 download 目录；指定任务根后统计该任务根中的全部任务。开始下载和视频烧录前会分别检查所在磁盘可用空间与任务目录总配额。disk_budget_insufficient 表示预计峰值超过配额，disk_space_insufficient 表示磁盘余量不足，disk_space_unknown 表示无法读取余量。素材体积未知会明确显示未知，并继续运行时监测；预估基于所选音视频流、合并复制和编码输出，不能保证最终体积。长视频合并时会同时保留音视频分片并生成完整视频，合并峰值可能接近素材大小的两倍；单个长视频也可能触发默认 10 GiB 上限。先核对磁盘剩余空间，再确认哪些旧任务可删除；若需要保留长视频，可在启动前通过 <code>SUBTITLE_MAX_JOB_DISK_BYTES</code> 设置有界的字节上限，正常关闭工作台后重新启动才生效。本机根目录 start_workbench.bat 在未指定该变量时使用 20 GiB，其他入口的产品默认仍是 10 GiB。可在启动前设置 SUBTITLE_TASK_ROOT 为绝对路径的专用空文件夹，例如 D:\字幕任务，再从根入口启动；目录需为空或已有本工作台标记，不能使用磁盘根目录、项目代码目录或联接。此设置不会自动迁移旧任务。下载与存储页会显示实际任务目录、磁盘余量、总配额和最近空间预检。运行时每 0.5 秒同时检查配额和磁盘余量，停止写入后保留恢复文件。保留分片，从原任务继续失败批次；不要为腾空间删除未合并完成的原始分片。导出超限不会把已经完成的字幕任务改成失败。快照也会分块检查，超限留下的部分目录不是可用快照。任务完成后，在“下载与存储”点击“整理过程文件”。当前目录只保留 <code>final.zh.srt</code>、已审校时的 <code>final.reviewed.zh.srt</code>、视频和封面；其余文件统一移进“过程文件”子文件夹，文件不会被删除，工作台仍可继续审校和下载。下载通过工作台按钮获取短期单次凭据；过期或连接中断时，请回到已连接页面重新点击下载，不要复制下载地址。若提示任务文件路径不安全，请恢复任务目录中的原文件，不要使用指向其他目录的联接或符号链接。</p></div>
+            </details>
+                        <details class="faq-item"><summary>如何调整速度、分P和存储目录？</summary><div><p><b>现象：</b>长视频生成慢或单个成片过大。<br><b>原因：</b>下载、翻译、风险审校和编码各自占用时间；并发与编码预设受机器和供应商限制。<br><b>操作步骤：</b>在速度与分段设置中选择翻译并发、下载片段并发、每段时长和单P体积上限；开启分段后仅可下载当前版本已完成的分P，必审项通过后才生成，全部分P完成后才停止交付计时。均衡为默认预设，更快可能增大文件；硬件解码失败会回退。存储页填写空的专用绝对目录并保存，下次启动生效，不移动旧文件；启动环境指定目录优先。空间预算范围1至2048GiB，需留出实际磁盘余量。原始英语字幕先检查词级轨道；词级轨道缺失时继续用现有字幕并注明覆盖未验证，实际内容冲突需上传已确认主字幕再继续。候选片段仅供内部编码，最终审校和版本核对通过后才发布分P。改译后只重做字幕确实改变的段。新建的YouTube片段成片任务使用Cookie文件时，也会在快速片段下载可用时优先保留原压缩片段，最后与字幕烧录一起编码；不支持时使用原有下载方式。重复片段通知不会重置正在编码的进度或替换其字幕。若分P完成后登记失败，直接重试生成视频；工作台会核对完成收据、输入文件、体积上限和各分P文件状态，一致时复用已有分P；损坏、缺失或旧版收据无法核实时保留旧文件并重新分P。复用仍须通过当前字幕、必审项和下载许可检查。重新生成视频时，若只调整单P体积上限，核验通过后复用完整视频，仅重新分P；字幕、视频、编码预设或分段边界变化时重新核验，必要时重新生成。完整视频核验通过时，不再读取或修复中间编码段；只有完整视频缺失或核验失败时，才核对并重建所需片段。新版在 NVIDIA GPU 上默认使用 NVENC p3 均衡预设，多段模式自动启用并发硬编并省去中间分片多余的 faststart 重写，单分P直通优先使用同卷硬链接零拷贝（不支持时自动回退复制）；默认翻译准入与有状态任务并发上限均已放开至 8 路、复用短生命周期 HTTP Keep-Alive 连接池，并在常规非分段首译与二审中启用最长批次优先（LPT）调度压缩长尾等待。这些设置不代表总耗时已达到五分之一。</p></div></details>
+            <details class="faq-item" data-faq-keywords="首次成片 耗时 诊断 等待 编码 分P 重叠 计时">
+              <summary><span>Q</span>怎么看首次成片各步骤耗时？</summary>
+              <div><p><b>现象：</b>字幕完成很快，但视频仍在等待，或旧任务没有详细耗时。<br><b>原因：</b>源视频准备、字幕流水线、媒体资源等待、实际编码、缓存校验、拼接和分P可能重叠执行。<br><b>操作步骤：</b>任务的带字幕视频区域展开“查看分阶段耗时”。当前轮次保存实际执行区间，同阶段同进程重叠只算一次；各行不可相加为交付总时间，最长步骤也不等于已证明关键路径。首份字幕到本次成片请求间隔可能包含审校、素材、中途修改和人工操作，不是纯审校耗时。旧任务未记录、进程中断未结束时保持未知；试运行不记录真实执行区间。已复用的成片只显示校验，不伪造实际编码时间。达到记录容量上限会注明记录不完整。记录只做诊断，不解除必审项、当前输入版本或下载许可检查。完整总耗时仍以完整视频及全部请求分P首次通过实际下载许可观测为准；不能据此宣称五倍提速。此次本地5分钟同源对照只显示fast编码子阶段约快1.62倍、文件约大5.4%，含首次探测缓存差和有限画质检查，balanced默认保留。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="api key 密钥 隐私 保存 浏览器 刷新 session storage 代理 密码">
               <summary><span>Q</span>API Key 和代理凭据会保存在哪里？</summary>
-              <div><p><b>现象：</b>填写新 API Key 时可以选择“仅本次程序会话”或“安全保存到此 Windows 用户”，页面不会回显原文。<br><b>原因：</b>会话方式只保存在工作台进程内，关闭后失效；安全保存方式写入 Windows Credential Manager 的 <code>PhoebeSubtitleLab/APIKey</code>。普通配置仍写入 <code>%LOCALAPPDATA%\PhoebeSubtitleLab\settings.json</code>，但其中没有 Key。<br><b>操作步骤：</b>填写新 Key 并选择保存方式；留空会沿用当前 Key。若以前已有安全保存的 Key，选会话方式不会删除旧 Key，需要删除时点击“忘记已保存 API Key”。安全存储不可用时自动退回本次会话并显示提示。</p></div>
+
+              <div><p><b>现象：</b>填写密钥后关闭并重开工作台，页面只显示“已安全保存”，不再回显原文。<br><b>原因：</b>普通配置原子写入当前 Windows 用户的 <code>%LOCALAPPDATA%\PhoebeSubtitleLab\settings.json</code>；API Key 与完整接口地址绑定后，单独保存到 Windows Credential Manager 的 <code>PhoebeSubtitleLab/APIKey/v2</code>。旧版无地址绑定的凭据不会自动用于请求，也不会自动删除；升级后需确认接口地址并重新输入 Key。API、设置 JSON、浏览器存储、任务文件和日志都不会得到 Key 原文。<br><b>操作步骤：</b>需要更换时在设置页粘贴新 Key 并保存；需要删除时点击“忘记已保存 API Key”。若系统安全存储不可用，页面会提示 Key 仅本次程序会话有效，绝不会退回明文文件。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="工作台 会话无效 401 随机端口 8765 启动脚本 书签">
               <summary><span>Q</span>为什么旧书签打不开，或者页面提示工作台会话无效？</summary>
-              <div><p><b>现象：</b>手动打开旧的 <code>127.0.0.1:8765</code> 地址、复制以前的页面地址，或服务重启后继续使用旧标签页时，工作台无法读取任务。<br><b>原因：</b>新版每次启动都会先独占一个随机本机端口，并建立只在当前浏览器会话有效的安全凭据；这样其他本机程序不能仅凭固定端口操作任务或读取字幕。凭据不会写入书签、浏览器存储、日志或任务文件。<br><b>操作步骤：</b>关闭旧页面和旧启动窗口，再双击“启动翻译工作台”；只使用本次自动打开的新页面，不要保存本机地址为书签。</p></div>
+              <div><p><b>现象：</b>手动打开旧的 <code>127.0.0.1:8765</code> 地址、复制以前的页面地址，或服务重启后继续使用旧标签页时，工作台无法读取任务。<br><b>原因：</b>新版每次启动都会先独占一个随机本机端口，并建立页面内存中的独立连接凭据；Cookie 单独不足以操作任务或读取字幕。刷新或关闭页面会失去连接凭据，任务在后台继续运行。凭据不会写入书签、浏览器存储、日志或任务文件。<br><b>操作步骤：</b>先等待任务完成，或从仍可用的页面暂停任务，再关闭旧页面和旧启动窗口，双击“启动翻译工作台”；只使用本次自动打开的新页面，不要保存本机地址为书签。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="自动字幕 已生成 不能交付 下载 必审风险 人工确认">
-              <summary><span>Q</span>翻译完成后在哪里预览和下载中文字幕？</summary>
-              <div><p><b>现象：</b>任务完成后，在工作台选择该任务，顶部交付区会显示中文字幕前八条预览与下载入口；有必审风险时主按钮仍要求先审校。<br><b>原因：</b>人物名、漏译、数字或术语等强风险未确认时，自动字幕还不能作为可交付版本。<br><b>操作步骤：</b>先看预览，再点击“处理必审风险”逐条确认或保存；必审项清零后点击“下载可交付中文字幕”。如需先查看模型自动结果，可下载“自动版字幕”，但它尚未完成审校。</p><button type="button" data-help-action="review">打开风险审校</button></div>
+              <summary><span>Q</span>为什么自动字幕已生成，主按钮却要求先审校？</summary>
+              <p>词库命中不代表当前句一定在说游戏术语。新任务中的普通 Sword 按“剑”理解，原文明示武器类别才用“迅刀”；stun locked、locked in 须整句理解，不能只因游戏主题译成眩晕或动不了。未绑定原文的当前剧情摘要不再加入新任务提示；旧任务续跑保留已付费提示版本。</p>
+              <p><b>普通词义仍不准确：</b>普通 blade 可以表达刀、剑或刃，不能把普通近义词强制写成同一个术语；只有对应原文明示类别才使用“长刃”。“命运之潮”等完整短语需按当前原文理解，不能仅因游戏主题补成“黑潮”。新任务增加逐句证据提醒，不据此改写旧任务的付费译文。</p>
+              <p><b>主语和动作方向需要核对：</b>新任务对有限句式提示见闻主语、堂表亲称谓和“让人进入/放入”的动作方向。日语入れないで与入らないで含义不同；韩语“那位的姐姐”也不能改成“那位姐姐”。提示只定位原文疑点，不代表已确认错误，不额外请求整批模型二审；AI批修仍保留原译文和修改记录。</p>
+              <p><b>漏掉关系或补入细节：</b>工作台会把部分所属关系、下方方向、姿态和残句疑点列入审校，例如“那位的朋友”缩成“那位朋友”、beneath的下方方向丢失。日语只说人在某处时，不补站、坐、躺等姿态；のは 后半未完时，不猜成原因或目的。风险审校会显示对应原文片段；“车站”不按站姿处理，原文已有的原因或目的也不能仅因出现相关词就算新增解释。这些是有限规则，未出现提示也不代表语义正确。先核对当前原文，再由已授权的AI批修作最小改动；模型高置信 keep 不能解除这些待核项，旧任务续跑仍沿用已付费提示。提示词对照发现退步时继续使用原默认方案，不因增加提醒就认定译文更好。</p>
+              <p><b>音频复核慢或GPU依赖缺失：</b>短音频GPU依赖预检会先检查本机已安装的识别库，并仅为当前进程加载。缺少兼容库时先停止识别并显示原因；修好依赖后重启工作台，再复核需要证据的短片段。重新识别仍是机器候选，不能直接当作已确认原文。</p>
+              <p><b>字幕超过视频结尾：</b>有本地媒体时，字幕按实际视频结束时间限制末尾，跨尾字幕保留文字并缩短结束时间；原文起点已超出视频时停止交付，请核对字幕是否来自同一范围的视频。没有可信媒体时长时不凭标题或估算盲剪。</p>
+              <p>风险页没有标出某句时，仍可委托AI批量修正。该入口仅供已授权AI调用，保留原自动译文和逐项修改记录，先核对原文及当前译文版本；版本已变需重新读取，整批不会部分保存。AI批量修正不写翻译记忆、不冒充真人确认，也不解除其他未解决风险。首次导出与AI批修保留问号、感叹号和省略号；识别到的http(s)及www.网址逐字保留，切分不截断网址，长网址可能整条显示。AI批修与首次导出使用相同的标点规范和长句拆分，减少未改字幕因显示规则不同而触发的无关重编码。后续实际修正使用统一显示规则，已完成视频不会自动重编码。字幕变化后旧视频过期，仅重做实际变化段；修正保存或字幕重建异常时，旧视频不能作为当前版本下载。</p>
+              <p><b>AI逐条复查仍需反复整理：</b>已授权Codex可使用离线批量审校工具，分批取得完整原文、当前译文和相邻上下文，覆盖未标风险的字幕。风险页可点击“整理AI批量复核与待来源项”，优先选少量语义风险句并抽取未报警字幕，默认按首译墙钟时间的15%估算复核预算；文件整理后会回读任务已保存的首译墙钟，缺少耗时记录时不猜预算。按钮只整理复核包，尚未执行复核，未选字幕没有获得质量确认。已处理风险不重新加入待办，提示项不占用复核预算。同字面名字集中归组只为补来源，仍逐句绑定原文和时间，不自动确认译名。每条记录保留、最小修正或待补来源证据；修改项再由独立AI复核，Codex明确批准后才准备提交。审校期间原文或当前译文变化需重新读取并复查，不能只改版本号续用旧结论。工具本身不调用模型、不提交修正、不解除风险；覆盖完整也不代表译文全部正确。</p>
+              <div><p><b>现象：</b>任务显示已完成，也能看到自动字幕，但主按钮显示“处理必审风险”。<br><b>原因：</b>还有人物名、漏译、数字或术语等会影响交付的强风险没有人工确认；自动流程完成不等于可以安全交付。<br><b>操作步骤：</b>点击“处理必审风险”，在风险页逐条确认或保存。翻译与风险分析完成后，已打开的审校页会自动更新；源视频仍在下载时也可以开始审校。必审项清零后，页面会显示“下载可交付中文字幕”。需要画面或声音核对的条目请等素材就绪后再确认。如需先查看模型自动结果，可下载“自动版字幕”，但它尚未完成审校。</p><button type="button" data-help-action="review">打开风险审校</button></div>
             </details>
             <details class="faq-item" data-faq-keywords="审核包 隐私 姓名 reviewer 指标 已停用">
               <summary><span>Q</span>为什么不再生成浏览器真人审核包和指标？</summary>
@@ -1056,13 +1172,17 @@
               <summary><span>Q</span>怎样在风险审校页切换任务？</summary>
               <div><p><b>现象：</b>打开风险审校后，不确定正在审哪个任务，或想审另一条已完成任务。<br><b>原因：</b>审校结果会写入当前任务自己的人工状态，必须持续显示任务身份，避免把修改保存到错误任务。<br><b>操作步骤：</b>查看页面顶部的封面、标题、频道、完成时间和必审数量；在“切换已完成任务”下拉框选择目标任务。已归档但已完成的任务也可以在这里继续审校，不必回到工作台。</p><button type="button" data-help-action="review">打开风险审校</button></div>
             </details>
+            <details class="faq-item" data-faq-code="subtitle_media_end_invalid" data-faq-keywords="subtitle_media_end_invalid media_duration_unknown 字幕 超尾 末条 视频 时长 起点越界">
+              <summary><span>Q</span>为什么末条字幕超出视频时长，或提示无法确认实际时长？</summary>
+              <div><p><b>原因：</b>来源字幕的末端可能长于实际视频。系统只按本地视频的实际探测时长约束显示字幕，不能按标题或网站估值剪短。跨过结尾的字幕保留文字并收短结束时间；整条字幕的起点已越界时会拒绝保存，要求核对来源与时轴。短尾可能不足 0.3 秒，不会为延长显示再次超尾。<br><b>操作步骤：</b>先确认源视频可用，再重新保存字幕并生成视频。若起点越界，请核对对应原文和媒体；若实际时长无法确认，请检查源视频后重试。原自动字幕保留。只有字幕文件且没有本地视频时可生成字幕，但不能把网站估值作为媒体交付通过的依据。</p></div>
+            </details>
             <details class="faq-item" data-faq-keywords="颜色 深蓝 黄色 提示 错误 待确认 删除">
               <summary><span>Q</span>为什么有些提示是深蓝色并带黄色边框？</summary>
               <div><p><b>现象：</b>页面上的完成、待确认、错误和永久删除操作使用了不同的蓝黄组合与符号。<br><b>原因：</b>字幕交付和删除属于高影响操作，不能只依赖颜色区分。蓝色对勾表示已完成，黄色感叹号表示还需确认，深蓝色配黄色双边框和叉号表示错误或永久操作。<br><b>操作步骤：</b>先阅读提示标题和具体说明；遇到黄色感叹号，先完成风险审校；遇到叉号提示，按提示修复或重试；点击带叉号的删除按钮前，确认任务或术语确实不再需要。</p></div>
             </details>
             <details class="faq-item" data-faq-keywords="暂停 删除 运行中 任务 视频 保留字幕">
               <summary><span>Q</span>任务可以暂停、删除或只清理视频吗？</summary>
-              <div><p>可以。任务详情提供暂停、继续和删除；完成后还能“清理源媒体但保留字幕”或“清理技术文件”。暂停、取消或强制停止会立即丢弃尚未使用的 Cookie；已经交给下载进程的临时文件会在进程退出路径统一删除。为避免重用旧登录凭据，继续需要认证的下载时请重新粘贴 Cookie。</p></div>
+              <div><p>可以。翻译暂停后即使需要补充 API Key，补充 API Key 后仍从已完成批次恢复；只有明确选择“从头重跑”才重新开始。删除只移除该任务目录；全局翻译记忆、其他任务快照及外部备份不会随任务删除。已另存到任务目录外的视频和封面不会随任务删除；清理前先确认要保留的成品，额外的审校目录、备份和样片需要单独清理。迁移或清理前，可在源码目录运行 <code>python -I tools/privacy_inventory.py</code> 只读盘点。该工具只列相对路径、类别和大小，不读取字幕/密钥内容、不删除文件，也不扫描系统凭据或项目外 Cookie 目录，普通人工修改也可能已归档在全局记忆中。分享或迁移项目时需另行检查这些位置。任务详情提供暂停、继续和删除；完成后还能“清理源媒体但保留字幕”或“清理技术文件”。清理前先显示具体删除文件、保留文件和预计释放空间；确认后若文件发生变化，会拒绝删除并要求重新预览。最终字幕视频即使使用别名登记也会保留；清理技术文件后无法复用被删除的断点或继续相关审校，请先核对预览。暂停、取消或强制停止会立即丢弃尚未使用的 Cookie；已经交给下载进程的临时文件会在进程退出路径统一删除。为避免重用旧登录凭据，继续需要认证的下载时请重新粘贴 Cookie。</p></div>
             </details>
           </section>
 
@@ -1093,7 +1213,7 @@
   <a class="deerflow" href="https://deerflow.tech" target="_blank" rel="noopener noreferrer" title="Created By Deerflow">Created By Deerflow</a>
   <script src="/static/pet.js?v=20260729-pets4"></script>
   <script src="/static/workbench-formatters.js?v=20260911-format1"></script>
-  <script src="/static/workbench-core.js?v=20260921-core4"></script>
-  <script src="/static/app.js?v=20260923-three-ux-v33"></script>
+  <script src="/static/workbench-core.js?v=20260930-possession-core6"></script>
+  <script src="/static/app.js?v=20261028-followup-q32"></script>
 </body>
 </html>

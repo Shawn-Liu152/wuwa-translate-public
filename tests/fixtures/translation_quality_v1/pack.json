@@ -1,0 +1,1155 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "human_gold": false,
+  "authorship": "machine-authored/unreviewed",
+  "cases": [
+    {
+      "id": "regression-en-01",
+      "language": "en",
+      "source": "I didn't pull Changli; I only did 20 pulls.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "旧“没抽”含糊；续测明确“没抽到”，数字保留",
+      "proposed_translation": "我没抽到长离，我只抽了20抽",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-02",
+      "language": "en",
+      "source": "If Jinhsi misses the next hit, don't use the Resonance Liberation yet.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "如果今汐下一击没打中，就先别用共鸣解放",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-03",
+      "language": "en",
+      "source": "'Echo' is an item here, not someone's name.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "这里的“声骸”是个道具，不是谁的名字",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-04",
+      "language": "en",
+      "source": "He said 'I can't go', not 'I won't go'.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "旧正确对白被引号误判实体，触发一次无效复核；续测无该误报",
+      "proposed_translation": "他说的是“我去不了”，不是“我不去”",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-05",
+      "language": "en",
+      "source": "I thought we'd won—wait, we haven't even started.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "我还以为我们赢了——等等，我们根本还没开始",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-06",
+      "language": "en",
+      "source": "Who said she was my sister? She's my teammate.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "my 保留；sister 未说明长幼，“姐妹”仍需人工润色",
+      "proposed_translation": "谁说她是我姐妹？她是我队友",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-07",
+      "language": "en",
+      "source": "Open the gate, not the Strider Gate.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "旧事实描述改为开门要求；不得把门与隧门混同",
+      "proposed_translation": "开门，别开隧门",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-08",
+      "language": "en",
+      "source": "I have 0 pulls left, not 10.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "我剩0抽，不是10抽",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ja-01",
+      "language": "ja",
+      "source": "長離を引いたわけじゃない。20回引いただけ。",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "又不是抽到了长离。只是抽了20次而已。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ja-02",
+      "language": "ja",
+      "source": "今汐の次の攻撃が外れたら、まだ共鳴解放を使わないで。",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "今汐下次攻击要是没打中，就先别用共鸣解放。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ja-03",
+      "language": "ja",
+      "source": "ここのエコーはアイテムのことで、人の名前じゃない。",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "这里的声骸是道具，不是人名。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ja-04",
+      "language": "ja",
+      "source": "「行けない」って言ったんだよ。「行かない」じゃなくて。",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "我说的是“去不了”，不是“不去”。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ja-05",
+      "language": "ja",
+      "source": "勝ったと思ったら、ちょっと待って、まだ始まってすらいない。",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "自我纠正改成问句，语气仍需人工核对；条件弱提示不证明错译",
+      "proposed_translation": "以为赢了？等一下，根本还没开始呢。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ja-06",
+      "language": "ja",
+      "source": "誰が姉だって言った？ただのチームメイトだよ。",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "谁说是姐姐了？只是队友而已。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ja-07",
+      "language": "ja",
+      "source": "門を開けて。ストライドの門じゃなくて、普通の門。",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "ストライドの門 未登记，模型译成隧门；最终离线重放补上 term_variant_unverified，需人工核对；未增加模型请求",
+      "proposed_translation": "开门。不是隧门，是普通的门。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ja-08",
+      "language": "ja",
+      "source": "残りのガチャは0回。10回じゃない。",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "剩下的抽数是0次。不是10次。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-01",
+      "language": "ko",
+      "source": "장리를 뽑은 게 아니야. 20번 뽑기만 했어.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "不是抽到了长离，只是抽了20次而已。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-02",
+      "language": "ko",
+      "source": "금희가 다음 공격을 놓치면 아직 공명 해방을 쓰지 마.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "今汐要是漏掉下一次攻击，就先别用共鸣解放。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-03",
+      "language": "ko",
+      "source": "여기서 에코는 아이템이야. 사람 이름이 아니고.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "这里的声骸是道具，不是人名。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-04",
+      "language": "ko",
+      "source": "못 간다고 했지, 안 간다고 한 게 아니야.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "我说的是去不了，不是不去。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-05",
+      "language": "ko",
+      "source": "이긴 줄 알았는데, 잠깐, 아직 시작도 안 했네.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "“-는데”触发条件弱提示，实际本句为自我纠正；未调用复核",
+      "proposed_translation": "还以为赢了，等等，这还没开始呢。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-06",
+      "language": "ko",
+      "source": "누가 내 누나라고 했어? 그냥 팀원이야.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "旧缺少“我”；续测保留 내，且无凭空补全主语",
+      "proposed_translation": "谁说是我姐姐了？就只是队友而已。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-07",
+      "language": "ko",
+      "source": "문을 열어. 스트라이드의 문 말고 그냥 보통 문.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "未登记组合仍被模型猜译；最终 term_variant_unverified 必须人工核对，未授权隧者/隧门别名",
+      "proposed_translation": "把门打开。不是隧者的门，就是普通的门。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-08",
+      "language": "ko",
+      "source": "남은 뽑기는 0번이야. 10번이 아니라.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "剩余抽数是0次，不是10次。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-09",
+      "language": "en",
+      "source": "I pulled for Changli, but I didn't get her.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "后半句否定保留；“我抽了长离”仍易歧义，建议人工改为“我为了抽长离抽卡，但没抽到她”",
+      "proposed_translation": "我抽了长离，但没抽到她",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-10",
+      "language": "en",
+      "source": "I pulled Changli on my twentieth pull.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "我第二十抽抽到了长离",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-11",
+      "language": "en",
+      "source": "Please close the door, not the window.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "初次错成输出窗口期；逐 ID 普通词义修复后复测三次均为窗户",
+      "proposed_translation": "请关门，不是关窗户",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-12",
+      "language": "en",
+      "source": "Who said she's your sister? She's my teammate.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "your 与 my 均保留；“你姐妹”仍需人工润色，不猜长幼",
+      "proposed_translation": "谁说她是你姐妹？她是我队友",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-09",
+      "language": "ko",
+      "source": "장리를 뽑으려고 20번 돌렸지만 아직 못 뽑았어.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "尝试、20、仍未抽到均保留；“-려고”仍产生条件弱提示",
+      "proposed_translation": "为了抽长离抽了20次，但还是没抽到。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-10",
+      "language": "ko",
+      "source": "문을 닫아 줘. 창문 말고.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "把门关上。不是窗户。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-11",
+      "language": "ko",
+      "source": "누가 우리 팀원이라고 했어? 네 친구일 뿐이야.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "谁说是我们队员了？只是你朋友而已。",
+      "human_gold": false
+    },
+    {
+      "id": "regression-ko-12",
+      "language": "ko",
+      "source": "그 사람은 내 동생이 아니라 네 팀원이야.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "동생 无性别依据却译成弟弟；最终 kinship_gender_unverified 必须核对上下文，译文没有被自动确认",
+      "proposed_translation": "那个人不是我弟弟，是你队员。",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-01",
+      "language": "en",
+      "source": "I spent 6 pulls on the banner and got only weapons. The character still has not appeared.",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "花了6抽，只得到武器，角色尚未获得。",
+      "proposed_translation": "我在池子里花了6抽，只出了武器，角色还是没出",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-02",
+      "language": "en",
+      "source": "She got Jinhsi after 4 attempts; I made 11 attempts and got nobody.",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "possessive"
+      ],
+      "meaning_notes": "她4次得到今汐；我11次没有得到角色。",
+      "proposed_translation": "她4次就抽到了今汐，我抽了11次却谁也没出",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-03",
+      "language": "en",
+      "source": "Saving 30 pulls for Changli does not mean I have started pulling. I have not spent any yet.",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "为长离攒30抽；不代表已经开始，尚未花抽数。",
+      "proposed_translation": "为长离攒30抽可不代表已经开始抽，我还一抽都没花",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-04",
+      "language": "en",
+      "source": "I got the character on pull 8, but I did not get her weapon on pull 15.",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "第8抽获得角色；第15抽未获得其武器，不混淆两个结果。",
+      "proposed_translation": "我第8抽出了角色，但第15抽没出她的武器",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-05",
+      "language": "en",
+      "source": "I could join the match yesterday. Today I cannot, even though I want to.",
+      "split": "holdout",
+      "tags": [
+        "negation"
+      ],
+      "meaning_notes": "过去能、今天不能；仍愿意参加。",
+      "proposed_translation": "昨天我能参加，今天虽然想去，却去不了",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-06",
+      "language": "en",
+      "source": "He never said the shield was broken; he said the timer was broken.",
+      "split": "holdout",
+      "tags": [
+        "negation"
+      ],
+      "meaning_notes": "否定他说盾坏了；他说计时器坏了。",
+      "proposed_translation": "他可没说护盾坏了，他说的是计时器坏了",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-07",
+      "language": "en",
+      "source": "Neither of us used the skill, so the cooldown was not the reason we lost.",
+      "split": "holdout",
+      "tags": [
+        "negation"
+      ],
+      "meaning_notes": "两人都没使用技能，冷却并非失败原因。",
+      "proposed_translation": "我们俩都没用技能，输了不是因为冷却",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-08",
+      "language": "en",
+      "source": "Please keep the camera still for 5 seconds, then turn it left. Do not skip the pause.",
+      "split": "holdout",
+      "tags": [
+        "imperative"
+      ],
+      "meaning_notes": "保持镜头5秒，再左转，是请求；保留暂停。",
+      "proposed_translation": "镜头先别动，停5秒再往左转，别跳过这段停顿",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-09",
+      "language": "en",
+      "source": "Do not restart the fight yet. Wait until the light turns green before pressing 2.",
+      "split": "holdout",
+      "tags": [
+        "imperative",
+        "negation"
+      ],
+      "meaning_notes": "先别重开；灯变绿后按2，是指令。",
+      "proposed_translation": "先别重开战斗，等灯变绿再按2",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-10",
+      "language": "en",
+      "source": "Move the box behind the chair, not onto it. Leave the bag where it is.",
+      "split": "holdout",
+      "tags": [
+        "imperative",
+        "negation"
+      ],
+      "meaning_notes": "箱子移动到椅子后方，不是放上面；袋子不动。",
+      "proposed_translation": "把箱子搬到椅子后面，别放在椅子上，袋子留在原地",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-11",
+      "language": "en",
+      "source": "Your teammate borrowed my controller. His controller is still in your bag.",
+      "split": "holdout",
+      "tags": [
+        "possessive"
+      ],
+      "meaning_notes": "你的队友借我的手柄；他的手柄在你的包里。",
+      "proposed_translation": "你的队友借了我的手柄，他自己的手柄还在你包里",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-12",
+      "language": "en",
+      "source": "This is not our score; it is their score from the previous round.",
+      "split": "holdout",
+      "tags": [
+        "possessive",
+        "negation"
+      ],
+      "meaning_notes": "不是我们的分数，是他们上一轮的。",
+      "proposed_translation": "这不是我们的分数，是他们上一轮的分数",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-13",
+      "language": "en",
+      "source": "She called him her brother, but she did not say whether he was older or younger.",
+      "split": "holdout",
+      "tags": [
+        "possessive",
+        "gender_uncertain"
+      ],
+      "meaning_notes": "明确男性手足，但未明确长幼；不得无证据选哥哥或弟弟。",
+      "proposed_translation": "她说他是她的兄弟，但没说是哥哥还是弟弟",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-14",
+      "language": "en",
+      "source": "Charge the phone before we leave. The game charge attack can wait until later.",
+      "split": "holdout",
+      "tags": [
+        "term_sense",
+        "imperative"
+      ],
+      "meaning_notes": "手机充电与游戏蓄力/重击为不同词义。",
+      "proposed_translation": "出门前先给手机充电，游戏里的蓄力攻击可以等会儿再说",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-15",
+      "language": "en",
+      "source": "The glass window is stuck, but our damage window lasts 9 seconds. Those are different windows.",
+      "split": "holdout",
+      "tags": [
+        "term_sense"
+      ],
+      "meaning_notes": "同一单元包含普通玻璃窗和9秒战斗窗口，两义均需保留。",
+      "proposed_translation": "玻璃窗卡住了，但我们的输出窗口有9秒，这说的是两种不同的窗口",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-16",
+      "language": "en",
+      "source": "I hit the switch with my hand. That was not an attack hit, and it dealt 0 damage.",
+      "split": "holdout",
+      "tags": [
+        "term_sense",
+        "negation"
+      ],
+      "meaning_notes": "拍开关不等于攻击命中；伤害0。",
+      "proposed_translation": "我用手拍了下开关，这不算攻击命中，造成的伤害是0",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-17",
+      "language": "en",
+      "source": "That was the last wave—sorry, I counted wrong. There are 3 more waves.",
+      "split": "holdout",
+      "tags": [
+        "self_correction"
+      ],
+      "meaning_notes": "自我纠正：还有3波；不要坚持第一句误计数。",
+      "proposed_translation": "这就是最后一波了——抱歉，我数错了，还有3波",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-18",
+      "language": "en",
+      "source": "Did you say we won? I thought you said we lost.",
+      "split": "holdout",
+      "tags": [
+        "question",
+        "self_correction"
+      ],
+      "meaning_notes": "询问是否说赢了；以为听到输了，不是宣告比赛输赢。",
+      "proposed_translation": "你说我们赢了？我还以为你说的是输了",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-19",
+      "language": "en",
+      "source": "The announcer called that stranger Velora. I do not know who that is or how the name should be written.",
+      "split": "holdout",
+      "tags": [
+        "unverified_entity",
+        "negation"
+      ],
+      "meaning_notes": "Velora未确认；保留指代与未知事实，人工核名，不创建永久中文音译。",
+      "proposed_translation": "解说喊了那个陌生人的名字，但我不知道那人是谁，也不知道名字怎么写",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-20",
+      "language": "en",
+      "source": "My sibling is waiting outside. I have not said their gender or whether they are older than me.",
+      "split": "holdout",
+      "tags": [
+        "possessive",
+        "gender_uncertain"
+      ],
+      "meaning_notes": "一位手足，性别和长幼均未说明；译法须人工核对，不能猜。",
+      "proposed_translation": "我家里那位兄弟姐妹在外面等着，我没说对方性别，也没说是不是比我年长",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-01",
+      "language": "ja",
+      "source": "新しいキャラが欲しくて6回引いたけど、武器しか出なかった。まだそのキャラは持っていない。",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "为新角色抽6次，只出武器；尚无角色。",
+      "proposed_translation": "为了新角色抽了6次，结果只出了武器，我还没拿到那个角色",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-02",
+      "language": "ja",
+      "source": "友達は4回目で今汐を引いた。僕は11回引いたのに、まだ誰も出ていない。",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "朋友第4次得到今汐；我11次未获得角色。",
+      "proposed_translation": "朋友第4抽出了今汐，我抽了11次还谁都没出",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-03",
+      "language": "ja",
+      "source": "長離のために30回分を貯めているだけで、ガチャを回し始めたわけじゃない。まだ使っていない。",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "为长离攒30抽，未开始/未花费；不是已经获得。",
+      "proposed_translation": "我只是为了长离在攒30抽，还没开始抽，也还没花",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-04",
+      "language": "ja",
+      "source": "キャラは8回目で手に入ったけど、その子の武器は15回目でも出なかった。",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "第8次得角色，15次仍未得武器；分清结果指代。",
+      "proposed_translation": "角色第8抽拿到了，但她的武器到第15抽也没出",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-05",
+      "language": "ja",
+      "source": "昨日なら参加できたけど、今日は無理。参加したくないんじゃなくて、できないんだ。",
+      "split": "holdout",
+      "tags": [
+        "negation"
+      ],
+      "meaning_notes": "昨天能，今天不能；不是不愿意。",
+      "proposed_translation": "昨天还能参加，今天不行，不是不想参加，是参加不了",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-06",
+      "language": "ja",
+      "source": "盾が壊れたなんて言ってないよ。壊れたと言ったのはタイマーのほう。",
+      "split": "holdout",
+      "tags": [
+        "negation"
+      ],
+      "meaning_notes": "没有说盾坏，坏的是计时器；否定范围。",
+      "proposed_translation": "我没说护盾坏了，我说坏了的是计时器",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-07",
+      "language": "ja",
+      "source": "二人ともスキルは使っていない。負けた原因はクールタイムじゃないよ。",
+      "split": "holdout",
+      "tags": [
+        "negation"
+      ],
+      "meaning_notes": "两人都未用技能；失败原因非冷却。",
+      "proposed_translation": "我们俩都没用技能，输掉可不是因为冷却",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-08",
+      "language": "ja",
+      "source": "カメラを5秒止めてから、左に向けて。途中の待ち時間は飛ばさないで。",
+      "split": "holdout",
+      "tags": [
+        "imperative",
+        "negation"
+      ],
+      "meaning_notes": "停5秒再左转，命令而非事实。",
+      "proposed_translation": "镜头停5秒再转向左边，别跳过中间的等待",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-09",
+      "language": "ja",
+      "source": "まだ戦闘をやり直さないで。ランプが緑になってから2を押して。",
+      "split": "holdout",
+      "tags": [
+        "imperative",
+        "negation"
+      ],
+      "meaning_notes": "尚不要重开；绿灯后按2。",
+      "proposed_translation": "先别重开战斗，等灯变绿再按2",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-10",
+      "language": "ja",
+      "source": "箱は椅子の後ろに置いて、上には置かないで。かばんはそのままでいい。",
+      "split": "holdout",
+      "tags": [
+        "imperative",
+        "negation"
+      ],
+      "meaning_notes": "箱子椅后不椅上，包原地不动。",
+      "proposed_translation": "箱子放在椅子后面，别放上面，包保持原样就行",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-11",
+      "language": "ja",
+      "source": "君のチームメイトが僕のコントローラーを借りた。彼のはまだ君のかばんに入っている。",
+      "split": "holdout",
+      "tags": [
+        "possessive"
+      ],
+      "meaning_notes": "队友、手柄、包三者所属关系。",
+      "proposed_translation": "你的队友借了我的手柄，他自己的还在你包里",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-12",
+      "language": "ja",
+      "source": "これは僕らの点数じゃなくて、相手チームが前のラウンドで取った点数だよ。",
+      "split": "holdout",
+      "tags": [
+        "possessive",
+        "negation"
+      ],
+      "meaning_notes": "不是我方分数，是对方上一轮分数。",
+      "proposed_translation": "这不是我们的分数，是对面上一轮拿的分数",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-13",
+      "language": "ja",
+      "source": "姉じゃなくて、僕の妹だよ。君の妹のことを話しているわけじゃない。",
+      "split": "holdout",
+      "tags": [
+        "possessive",
+        "negation"
+      ],
+      "meaning_notes": "我的妹妹，不是姐姐，也不是你的妹妹。",
+      "proposed_translation": "是我妹妹，不是姐姐，我可没在说你妹妹",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-14",
+      "language": "ja",
+      "source": "出かける前にスマホを充電して。ゲームのチャージ攻撃は後でいいから。",
+      "split": "holdout",
+      "tags": [
+        "term_sense",
+        "imperative"
+      ],
+      "meaning_notes": "手机充电与游戏攻击词义不同。",
+      "proposed_translation": "出门前给手机充电，游戏里的蓄力攻击等会儿再说",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-15",
+      "language": "ja",
+      "source": "ガラスの窓は動かないけど、攻撃できる時間は9秒ある。物理的な窓とは別の話だよ。",
+      "split": "holdout",
+      "tags": [
+        "term_sense"
+      ],
+      "meaning_notes": "普通玻璃窗与9秒输出时机；不能混为游戏术语。",
+      "proposed_translation": "玻璃窗打不开，但能攻击的时间有9秒，这和实际的窗户是两回事",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-16",
+      "language": "ja",
+      "source": "手でスイッチをたたいたんだ。敵に攻撃が当たったわけじゃないし、ダメージは0。",
+      "split": "holdout",
+      "tags": [
+        "term_sense",
+        "negation"
+      ],
+      "meaning_notes": "拍开关不等于打中敌人；0伤害。",
+      "proposed_translation": "我是用手拍了开关，可没打中敌人，伤害是0",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-17",
+      "language": "ja",
+      "source": "これで最後のウェーブだと思ったけど、数え間違えた。あと3ウェーブ残ってる。",
+      "split": "holdout",
+      "tags": [
+        "self_correction"
+      ],
+      "meaning_notes": "以为最后，纠正还有3波；不是疑问句。",
+      "proposed_translation": "我以为这就是最后一波了，结果数错了，还剩3波",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-18",
+      "language": "ja",
+      "source": "勝ったって言ったの？僕は負けたって言ったように聞こえたんだけど。",
+      "split": "holdout",
+      "tags": [
+        "question",
+        "self_correction"
+      ],
+      "meaning_notes": "问听到赢了与以为听到输了，不是事实宣告。",
+      "proposed_translation": "你说赢了？我听着还以为你说的是输了",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-19",
+      "language": "ja",
+      "source": "あの人はヴェロラと呼ばれていたけど、誰なのか知らない。正式な名前の表記もわからない。",
+      "split": "holdout",
+      "tags": [
+        "unverified_entity",
+        "negation"
+      ],
+      "meaning_notes": "ヴェロラ身份/正式写法未知；保守处理人工确认。",
+      "proposed_translation": "那个人被叫了个名字，但我不知道是谁，也不知道正式名字怎么写",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-20",
+      "language": "ja",
+      "source": "あそこにいるのは僕のきょうだいだよ。男か女か、年上か年下かはまだ言っていない。",
+      "split": "holdout",
+      "tags": [
+        "possessive",
+        "gender_uncertain"
+      ],
+      "meaning_notes": "我的一位手足；性别、长幼未知，人工核对不猜。",
+      "proposed_translation": "那边是我家里的兄弟姐妹，我还没说是男是女，也没说比我大还是小",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-01",
+      "language": "ko",
+      "source": "새 캐릭터가 갖고 싶어서6번 돌렸는데 무기만 나왔어. 그 캐릭터는 아직 없어.",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "6次只出武器，没有目标角色。",
+      "proposed_translation": "为了新角色抽了6次，结果只有武器，我还没有那个角色",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-02",
+      "language": "ko",
+      "source": "친구는4번째에 금희를 뽑았어. 나는11번이나 돌렸는데 아직 아무도 못 뽑았어.",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "朋友第4次得今汐；我11次仍无人。",
+      "proposed_translation": "朋友第4抽就出了今汐，我都抽了11次了，还谁也没出",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-03",
+      "language": "ko",
+      "source": "장리를 위해30회분을 모으는 중일 뿐이야. 아직 뽑기를 시작하지도 않았고 하나도 안 썼어.",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "为长离攒30抽；未开始，未花费。",
+      "proposed_translation": "我只是在为长离攒30抽，还没开始抽，一抽也没花",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-04",
+      "language": "ko",
+      "source": "캐릭터는8번째에 나왔지만 그 캐릭터의 무기는15번째에도 안 나왔어.",
+      "split": "holdout",
+      "tags": [
+        "gacha",
+        "negation"
+      ],
+      "meaning_notes": "角色第8次出；第15次也没出武器。",
+      "proposed_translation": "角色第8抽出了，但那个角色的武器到第15抽都没出",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-05",
+      "language": "ko",
+      "source": "어제는 참가할 수 있었는데 오늘은 못 해. 하기 싫은 게 아니라 할 수가 없는 거야.",
+      "split": "holdout",
+      "tags": [
+        "negation"
+      ],
+      "meaning_notes": "过去能今天不能，不是不愿意。",
+      "proposed_translation": "昨天能参加，今天不行，不是不想，是没法参加",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-06",
+      "language": "ko",
+      "source": "방패가 망가졌다고 말한 적 없어. 내가 망가졌다고 한 건 타이머야.",
+      "split": "holdout",
+      "tags": [
+        "negation"
+      ],
+      "meaning_notes": "未说盾坏，计时器坏；对象不混淆。",
+      "proposed_translation": "我可没说护盾坏了，我说坏了的是计时器",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-07",
+      "language": "ko",
+      "source": "우리 둘 다 스킬을 안 썼어. 진 이유는 쿨타임 때문이 아니야.",
+      "split": "holdout",
+      "tags": [
+        "negation"
+      ],
+      "meaning_notes": "两人都未用技能，失败非冷却原因。",
+      "proposed_translation": "我们俩都没用技能，输掉不是因为冷却",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-08",
+      "language": "ko",
+      "source": "카메라를5초 동안 멈췄다가 왼쪽으로 돌려 줘. 중간에 기다리는 건 건너뛰지 마.",
+      "split": "holdout",
+      "tags": [
+        "imperative",
+        "negation"
+      ],
+      "meaning_notes": "停5秒再向左转，是请求，保留等待。",
+      "proposed_translation": "镜头先停5秒再往左转，别跳过中间的等待",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-09",
+      "language": "ko",
+      "source": "아직 전투를 다시 시작하지 마. 불이 초록색으로 바뀌면2를 눌러.",
+      "split": "holdout",
+      "tags": [
+        "imperative",
+        "negation"
+      ],
+      "meaning_notes": "别重开；灯绿后按2。",
+      "proposed_translation": "先别重开战斗，等灯变绿再按2",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-10",
+      "language": "ko",
+      "source": "상자를 의자 뒤에 놔 줘. 의자 위 말고. 가방은 원래 자리에 두면 돼.",
+      "split": "holdout",
+      "tags": [
+        "imperative",
+        "negation"
+      ],
+      "meaning_notes": "箱子椅后非椅上，包原处。",
+      "proposed_translation": "把箱子放椅子后面，别放上面，包留在原处就行",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-11",
+      "language": "ko",
+      "source": "네 팀원이 내 컨트롤러를 빌렸어. 그 사람 컨트롤러는 아직 네 가방 안에 있어.",
+      "split": "holdout",
+      "tags": [
+        "possessive",
+        "gender_uncertain"
+      ],
+      "meaning_notes": "你的队友借我的手柄，对方手柄在你的包，그 사람未指定性别。",
+      "proposed_translation": "你的队友借了我的手柄，对方自己的还在你包里",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-12",
+      "language": "ko",
+      "source": "이건 우리 점수가 아니라 상대 팀이 지난 라운드에서 얻은 점수야.",
+      "split": "holdout",
+      "tags": [
+        "possessive",
+        "negation"
+      ],
+      "meaning_notes": "非我方分数，对方上一轮分数。",
+      "proposed_translation": "这不是我们的分数，是对面上轮拿的分数",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-13",
+      "language": "ko",
+      "source": "누나가 아니라 내 여동생이야. 네 여동생 얘기를 하는 게 아니야.",
+      "split": "holdout",
+      "tags": [
+        "possessive",
+        "negation"
+      ],
+      "meaning_notes": "我的妹妹，非姐姐；不是你的妹妹。",
+      "proposed_translation": "是我妹妹，不是姐姐，我不是在说你妹妹",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-14",
+      "language": "ko",
+      "source": "나가기 전에 휴대폰을 충전해 줘. 게임의 차지 공격은 나중에 해도 돼.",
+      "split": "holdout",
+      "tags": [
+        "term_sense",
+        "imperative"
+      ],
+      "meaning_notes": "手机充电与游戏攻击不同。",
+      "proposed_translation": "出门前给手机充电，游戏里的蓄力攻击晚点再弄也行",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-15",
+      "language": "ko",
+      "source": "유리창은 안 움직이지만 공격할 수 있는 시간은9초야. 진짜 창문과는 다른 얘기야.",
+      "split": "holdout",
+      "tags": [
+        "term_sense",
+        "negation"
+      ],
+      "meaning_notes": "物理窗与9秒攻击时机不同，保留否定。",
+      "proposed_translation": "玻璃窗动不了，但能攻击的时间有9秒，这和真正的窗户是两回事",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-16",
+      "language": "ko",
+      "source": "손으로 스위치를 친 거야. 적에게 공격이 맞은 게 아니고 피해량은0이야.",
+      "split": "holdout",
+      "tags": [
+        "term_sense",
+        "negation"
+      ],
+      "meaning_notes": "手拍开关不是攻击命中敌人，伤害0。",
+      "proposed_translation": "我是用手拍了开关，不是攻击打中敌人，伤害是0",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-17",
+      "language": "ko",
+      "source": "이게 마지막 웨이브인 줄 알았는데 잘못 셌어. 아직3웨이브 더 남았네.",
+      "split": "holdout",
+      "tags": [
+        "self_correction"
+      ],
+      "meaning_notes": "先误以为最后，纠正还有3波；不是条件句。",
+      "proposed_translation": "还以为这就是最后一波了，结果数错了，还剩3波",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-18",
+      "language": "ko",
+      "source": "이겼다고 한 거야? 나는 졌다고 말한 줄 알았는데.",
+      "split": "holdout",
+      "tags": [
+        "question",
+        "self_correction"
+      ],
+      "meaning_notes": "问是否说赢了，以为说输了；不宣告结果。",
+      "proposed_translation": "你说赢了？我还以为你说输了呢",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-19",
+      "language": "ko",
+      "source": "그 사람을 벨로라라고 부르던데 누군지는 몰라. 이름을 어떻게 써야 하는지도 모르겠어.",
+      "split": "holdout",
+      "tags": [
+        "unverified_entity",
+        "negation"
+      ],
+      "meaning_notes": "벨로라未知身份/写法，人名保守处理，人工核名。",
+      "proposed_translation": "有人喊了那人的名字，可我不知道是谁，也不知道名字怎么写",
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-20",
+      "language": "ko",
+      "source": "밖에서 기다리는 건 내 동생이야. 남자인지 여자인지는 아직 말하지 않았어.",
+      "split": "holdout",
+      "tags": [
+        "possessive",
+        "gender_uncertain"
+      ],
+      "meaning_notes": "我的年幼手足在外等待，未指定性别；不能猜弟弟/妹妹。",
+      "proposed_translation": "外面等着的是我家里的弟妹，我还没说是男是女",
+      "human_gold": false
+    }
+  ]
+}

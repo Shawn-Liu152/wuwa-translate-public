@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "human_gold": false,
+  "cases": [
+    {
+      "id": "regression-en-01",
+      "language": "en",
+      "source": "I didn't pull Changli; I only did 20 pulls.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "旧“没抽”含糊；续测明确“没抽到”，数字保留",
+      "proposed_translation": "我没抽到长离，我只抽了20抽",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-02",
+      "language": "en",
+      "source": "If Jinhsi misses the next hit, don't use the Resonance Liberation yet.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "如果今汐下一击没打中，就先别用共鸣解放",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-03",
+      "language": "en",
+      "source": "'Echo' is an item here, not someone's name.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "这里的“声骸”是个道具，不是谁的名字",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-04",
+      "language": "en",
+      "source": "He said 'I can't go', not 'I won't go'.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "旧正确对白被引号误判实体，触发一次无效复核；续测无该误报",
+      "proposed_translation": "他说的是“我去不了”，不是“我不去”",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-05",
+      "language": "en",
+      "source": "I thought we'd won—wait, we haven't even started.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "我还以为我们赢了——等等，我们根本还没开始",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-06",
+      "language": "en",
+      "source": "Who said she was my sister? She's my teammate.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "my 保留；sister 未说明长幼，“姐妹”仍需人工润色",
+      "proposed_translation": "谁说她是我姐妹？她是我队友",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-07",
+      "language": "en",
+      "source": "Open the gate, not the Strider Gate.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "旧事实描述改为开门要求；不得把门与隧门混同",
+      "proposed_translation": "开门，别开隧门",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-08",
+      "language": "en",
+      "source": "I have 0 pulls left, not 10.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "我剩0抽，不是10抽",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-09",
+      "language": "en",
+      "source": "I pulled for Changli, but I didn't get her.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "后半句否定保留；“我抽了长离”仍易歧义，建议人工改为“我为了抽长离抽卡，但没抽到她”",
+      "proposed_translation": "我抽了长离，但没抽到她",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-10",
+      "language": "en",
+      "source": "I pulled Changli on my twentieth pull.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "仅检查本样例的否定/条件/数字/术语/关系；无人工通过标签",
+      "proposed_translation": "我第二十抽抽到了长离",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-11",
+      "language": "en",
+      "source": "Please close the door, not the window.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "初次错成输出窗口期；逐 ID 普通词义修复后复测三次均为窗户",
+      "proposed_translation": "请关门，不是关窗户",
+      "human_gold": false
+    },
+    {
+      "id": "regression-en-12",
+      "language": "en",
+      "source": "Who said she's your sister? She's my teammate.",
+      "split": "regression",
+      "tags": [
+        "previous_regression"
+      ],
+      "meaning_notes": "your 与 my 均保留；“你姐妹”仍需人工润色，不猜长幼",
+      "proposed_translation": "谁说她是你姐妹？她是我队友",
+      "human_gold": false
+    }
+  ]
+}

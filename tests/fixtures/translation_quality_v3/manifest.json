@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "human_gold": false,
+  "synthetic_only": true,
+  "frozen_before_teaching_and_observations": true,
+  "files_sha256": {
+    "regression.json": "1f26dc81a56f7063412fb22a5cb4ac7347f0cf30e63bdf3bc8c83ffa1d20ff45",
+    "holdout.json": "24f69462c4d9f7857b21f581fbf620ed2926edf74ede31813f2a9e782594efbc",
+    "pack.json": "47f71d9d5625dbd3c190cbad80127046e5f4e1f2ac2df38411c1f55fcd3314f2"
+  }
+}

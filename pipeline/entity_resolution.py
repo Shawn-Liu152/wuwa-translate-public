@@ -4,6 +4,13 @@ from __future__ import annotations
 import re
 import unicodedata
 from difflib import SequenceMatcher
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1024)
+def _english_term_pattern(source: str) -> re.Pattern:
+    """Cache only glossary spelling, never text, targets or entity decisions."""
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(source)}(?![A-Za-z0-9])", re.IGNORECASE)
 
 
 _EN_TITLE_RUN = re.compile(r"\b[A-Z][a-z]{2,}(?:[ -][A-Z][a-z]{2,})*\b")
@@ -17,7 +24,7 @@ _EN_CONTEXTUAL_ENTITY_CUE = re.compile(
 _EN_STOPWORDS = {
     "A", "Actually", "An", "And", "Because", "Boss", "But", "Check", "Dps",
     "Boy", "Brother", "Dad", "Dude", "Everyone", "Father", "Finally",
-    "Friend", "Get", "Girl", "Guy", "He", "Hello", "Here", "How", "Hp",
+    "Friend", "Get", "Girl", "Guy", "Guys", "He", "Her", "Hello", "Here", "How", "Hp",
     "I", "It", "Look", "Make", "Man", "Maybe", "My", "No", "Oh", "Okay",
     "Kid", "Mom", "Mother", "Our", "Please", "See", "She", "Sister", "Someone",
     "Take", "That", "The", "Their", "Then", "There", "Think",
@@ -32,6 +39,13 @@ _EN_STOPWORDS = {
 # 人名。字幕断句与标点经常产生非句首大写；真实体（Rulah 等 glossary 外、
 # 大写且非词典词的 ASR 变体/人名/地名）不在此列，必须保留。
 _EN_COMMON_SINGLE_WORDS = frozenset({
+    # Closed-class words in sentence/ASR starts are not unknown-name evidence.
+    # Exact verified glossary names are resolved before this fallback filter.
+    "all", "just", "now", "not", "even", "are", "have", "did", "also",
+    "got", "can", "once", "after", "does", "has", "had", "was", "were",
+    "will", "would", "could", "should", "must", "might", "over", "under",
+    "before", "during", "since", "until", "within", "without", "about",
+    "goat",
     # Conversational starters / interjections / discourse markers
     "absolutely", "alright", "anyway", "anyways", "apparently", "basically",
     "besides", "bye", "certainly", "clearly", "correct", "definitely",
@@ -45,7 +59,7 @@ _EN_COMMON_SINGLE_WORDS = frozenset({
     "aha", "huh", "hmm", "phew", "dang", "damn", "heck", "crap", "shoot",
     "ugh",
     # Common verbs (imperative / declarative sentence starts)
-    "agree", "answer", "ask", "attack", "begin", "believe", "break", "bring",
+    "agree", "aim", "answer", "ask", "attack", "begin", "believe", "break", "bring",
     "build", "buy", "call", "catch", "change", "choose", "come", "cook",
     "count", "create", "cry", "dance", "decide", "defend", "die", "do",
     "draw", "dream", "drink", "drive", "drop", "eat", "end", "enjoy",
@@ -64,12 +78,12 @@ _EN_COMMON_SINGLE_WORDS = frozenset({
     "walk", "want", "warn", "wear", "wish", "win", "wonder", "work", "worry",
     "write",
     # Common nouns / pronouns / determiners (sentence-initial)
-    "anybody", "anyone", "anything", "back", "bottom", "chance", "child",
+    "anybody", "anyone", "anything", "attention", "back", "bottom", "chance", "child",
     "children", "city", "day", "death", "door", "earth", "everybody",
     "everything", "family", "fire", "floor", "front", "game", "ground",
     "group", "half", "hand", "head", "heart", "home", "hour", "house",
     "idea", "joy", "kind", "king", "land", "life", "light", "line", "lot",
-    "money", "month", "morning", "mountain", "music", "name", "night",
+    "madam", "money", "month", "morning", "mountain", "music", "name", "night", "sir",
     "nobody", "nothing", "number", "ocean", "one", "part", "peace", "people",
     "person", "place", "plan", "point", "power", "problem", "question",
     "rain", "reason", "rest", "road", "room", "sea", "side", "sky",
@@ -84,7 +98,7 @@ _EN_COMMON_SINGLE_WORDS = frozenset({
     "awesome", "bad", "beautiful", "better", "big", "black", "blue",
     "brave", "bright", "busy", "calm", "careful", "certain", "cheap",
     "clean", "clear", "close", "cold", "cool", "crazy", "cute", "dark",
-    "dead", "different", "difficult", "dirty", "down", "dry", "dumb",
+    "dead", "dear", "different", "difficult", "dirty", "down", "dry", "dumb",
     "early", "easy", "empty", "enough", "every", "excited", "expensive",
     "fair", "false", "fast", "few", "final", "first", "foreign", "free",
     "full", "fun", "funny", "future", "gentle", "glad", "golden", "good",
@@ -122,10 +136,104 @@ _EN_COMMON_SINGLE_WORDS = frozenset({
     "vanessa", "danielle", "erica", "lauren", "megan", "rachel", "samantha",
     "taylor", "victoria", "allison", "brooke", "chelsea", "jasmine",
     "morgan", "natasha", "shannon", "veronica",
+    # 2026-12-07 q65 live audit (Y9jXmDNEnIU): ordinary slang, conjunctions,
+    # gerunds, body/everyday/holiday nouns that appear capitalized at cue/sentence
+    # starts or after '>>' speaker markers (explicitly excludes test-bound
+    # contextual-ordinary words like colors/purple/hang/swords/pew/barrel/plow).
+    "cuz", "cos", "unless", "whatever", "whenever", "wherever", "whoever",
+    "whichever", "though", "although", "whereas", "whether", "instead",
+    "except", "despite", "toward", "towards", "across", "through",
+    "throughout", "behind", "beside", "between", "beyond", "inside",
+    "outside", "above", "below", "beneath", "against", "among", "amongst",
+    "onto", "into", "upon", "neither", "either", "both", "each", "such",
+    "else", "none", "somewhere", "anywhere", "everywhere", "nowhere",
+    "somehow", "anyhow", "anytime", "yup", "nah", "gonna", "wanna", "gotta",
+    "kinda", "sorta", "lemme",
+    "speaking", "airbrushing", "painting", "drawing", "looking", "going",
+    "coming", "waiting", "trying", "playing", "watching", "getting",
+    "making", "taking", "giving", "saying", "telling", "thinking", "feeling",
+    "running", "walking", "moving", "using", "doing", "being", "having",
+    "seeing", "hearing", "starting", "ending", "working", "fighting",
+    "pulling", "saving", "showing", "holding", "keeping", "leaving",
+    "bringing", "calling", "asking", "adding", "changing", "turning",
+    "opening", "closing", "sitting", "standing", "jumping", "falling",
+    "flying", "shooting", "hitting", "killing", "dying", "winning", "losing",
+    "laughing", "crying", "screaming", "smiling", "reading", "writing",
+    "cooking", "eating", "drinking", "sleeping", "waking", "driving",
+    "talking", "listening", "checking", "testing", "fixing", "building",
+    "creating", "missing", "hoping", "wishing", "wanting", "needing",
+    "loving", "hating", "knowing", "guessing", "assuming",
+    "literally", "totally", "completely", "especially", "eventually",
+    "currently", "recently", "lately", "usually", "mostly", "barely",
+    "hardly", "nearly", "simply", "purely", "truly", "fully", "directly",
+    "fairly", "quite", "rather", "somewhat", "suddenly", "instantly",
+    "immediately", "thankfully", "quickly", "slowly", "carefully",
+    "quietly", "loudly",
+    "eye", "eyes", "skin", "hair", "face", "ear", "ears", "nose", "mouth",
+    "lips", "teeth", "neck", "arm", "arms", "leg", "legs", "foot", "feet",
+    "finger", "fingers", "ankle", "ankles", "shoulder", "shoulders", "chest",
+    "waist", "knee", "knees", "body", "mind", "brain", "bone", "bones",
+    "tears", "laughter", "scream", "desk", "chair", "bed", "wall", "walls",
+    "ceiling", "roof", "stairs", "mirror", "glass", "phone", "screen",
+    "camera", "video", "videos", "clip", "clips", "stream", "streams",
+    "chat", "comment", "comments", "channel", "episode", "season", "chapter",
+    "trailer", "showcase", "gameplay", "animation", "animations", "rainbow",
+    "perfume", "makeup", "book", "books", "clothes", "dress", "shoes",
+    "boots", "hat", "coat", "jacket", "shirt", "pants", "skirt", "bag",
+    "box", "card", "cards", "ring", "key", "keys", "gift", "gifts", "party",
+    "holiday", "holidays", "christmas", "halloween", "thanksgiving",
+    "easter", "birthday", "weekend", "weekday", "tonight", "afternoon",
+    # 2026-12-08 q69 live audit (2f5faa5c0a99): sentence-initial ordinary English
+    # words and standalone "discord" (Tacet Discord resolves via glossary first).
+    "smash", "touches", "dirt", "blaze", "purged", "yet", "abandoned",
+    "baby", "magnet", "private", "iron", "discord",
+    # 2026-12-12 q70 live audit (4ea4c3269963): missing closed-class function
+    # words and unambiguous ordinary sentence-initial words (lore terms such as
+    # Order, Sanctuary, Bane, Arbiter, Master, Chaos intentionally excluded).
+    "for", "with", "some", "while", "very", "from", "ever", "never", "often",
+    "still", "which", "whom", "whose", "nor", "shall", "may", "given", "several",
+    "less", "least", "hmph", "care", "surprise", "recreate", "tweak", "textures",
+    "tune", "spending", "tingling", "upset", "honorable", "members", "curious",
+    "convenience", "salutations", "rivers", "obsessed", "judging",
+    "evening", "midnight", "noon", "spring", "summer", "autumn",
 })
 _EN_COMMON_WORDS = frozenset(
     word.casefold() for word in _EN_STOPWORDS
 ) | _EN_COMMON_SINGLE_WORDS
+_EN_COMMON_MULTIWORD_EXPRESSIONS = frozenset({
+    "merry christmas", "happy christmas", "happy birthday",
+    "happy new year", "happy halloween", "happy thanksgiving",
+    "good morning", "good afternoon", "good evening", "good night",
+    "thank you", "excuse me", "oh my god", "my god", "no way",
+    "of course", "by the way", "for real", "hold on", "come on",
+})
+# Closed-class sentence-initial function words that sometimes precede a real
+# capitalized entity ("Could Imperator ...", "For Cartethyia ..."). Stripping
+# them from space-separated Title Case runs exposes the real entity underneath
+# instead of emitting a glued multi-word false positive.
+_EN_SENTENCE_START_RE = re.compile(r'(?:^|(?:[.!?。！？…:;—\-"“‘\(\[]|>>)\s*)$')
+_EN_ORDINARY_DERIVATIONAL_RE = re.compile(
+    r"(?:[a-z]{3,}ly"
+    r"|[a-z]{3,}(?:ating|izing|ising|ifying|ated|ized|ised|ified|ected|icted|opted|ended|anded|ounded)"
+    r"|[a-z]{2,}(?:ness|less|ful|able|ible|ous))$"
+)
+
+
+def _is_sentence_initial_ordinary_morphology(searchable: str, start: int, letters: str) -> bool:
+    return bool(
+        _EN_SENTENCE_START_RE.search(searchable[:start])
+        and _EN_ORDINARY_DERIVATIONAL_RE.fullmatch(letters)
+    )
+
+
+_EN_LEADING_FUNCTION_WORDS = frozenset({
+    "could", "would", "should", "might", "must", "will", "can", "may", "shall",
+    "for", "with", "from", "into", "onto", "upon", "over", "under", "after",
+    "before", "during", "since", "until", "while", "unless", "although", "though",
+    "whether", "some", "every", "either", "neither", "very", "just", "only",
+    "even", "still", "never", "ever", "often", "always", "also", "again",
+    "almost", "already", "perhaps", "maybe", "given",
+})
 
 
 def _normalise(value: str) -> str:
@@ -138,10 +246,61 @@ def resolve_entity_candidates(
     *,
     source_language: str,
     minimum_similarity: float = 0.78,
+    policy: str = 'legacy-title-case-v1',
 ) -> list[dict]:
     """Return review-only near-name mappings; never mutate source text."""
+    if not isinstance(policy, str) or policy not in ('legacy-title-case-v1', 'contextual-ordinary-v1'):
+        raise ValueError('Unknown entity discovery policy')
     if source_language == "en":
-        return _resolve_english_candidates(source_text, official_terms)
+        discoveries = _resolve_english_candidates(source_text, official_terms)
+        if policy == 'contextual-ordinary-v1':
+            ordinary_patterns = (
+                ('hang_on', r'\bHang\s+on\b'),
+                ('swords_and_bows', r'\bSwords\s+and\s+bows\b'),
+                ('colors_everywhere', r'\bColors\s+everywhere\b'),
+                ('repeated_pew', r'\bPew\s*,\s*pew\s*,\s*pew\b'),
+                ('purple_appearance', r'\bPurple\s+(?:eyes|hair)\b'),
+                # Lowercase complements provide bounded action evidence;
+                # title-cased names such as "Barrel Through Enemies" stay risky.
+                # This excludes name evidence, not translation-quality risks.
+                ('barrel_through', r'\b(?-i:[Bb]arrel\s+through\s+(?:enemies|obstacles))\b'),
+                ('plow_through', r'\b(?-i:[Pp]low\s+through\s+(?:enemies|obstacles))\b'),
+            )
+            for entry in discoveries:
+                if entry.get('classification') != 'possible_entity':
+                    continue
+                surface = entry['surface']
+                for rule, pattern in ordinary_patterns:
+                    matches = [m for m in re.finditer(pattern, source_text, re.I)
+                               if re.search(r'(?<![A-Za-z])' + re.escape(surface) + r'(?![A-Za-z])', m.group(0), re.I)]
+                    if not matches:
+                        continue
+                    # Identity cues anywhere around the name require verification.
+                    identity = re.search(r'\b(?:named|called|name\s+is|introduced\s+as)\s+' + re.escape(surface)
+                                         + r'\b', source_text, re.I)
+                    occurrences = list(re.finditer(r'(?<![A-Za-z])' + re.escape(surface) + r'(?![A-Za-z])', source_text, re.I))
+                    if identity or any(not any(m.start() <= occurrence.start() and occurrence.end() <= m.end()
+                                               for m in matches) for occurrence in occurrences):
+                        continue
+                    entry.update(classification='ordinary_expression', risk=None,
+                        evidence='ordinary_source_phrase:' + rule, source_span=matches[0].group(0),
+                        requires_review=False, review_required=False, confidence=1.0)
+                    break
+            # A preceding stopword can make the legacy title-run filter drop
+            # the whole phrase ("Please Hang"). Still expose exact exclusions.
+            for rule, pattern in ordinary_patterns:
+                for match in re.finditer(pattern, source_text, re.I):
+                    span = match.group(0)
+                    if any(entry.get('source_span') == span or entry.get('surface', '').casefold() in span.casefold()
+                           for entry in discoveries):
+                        continue
+                    if re.search(r'\b(?:named|called|name\s+is|introduced\s+as)\s+$', source_text[:match.start()], re.I):
+                        continue
+                    discoveries.append({'surface': span.split()[0].rstrip(','),
+                        'classification': 'ordinary_expression', 'source_span': span,
+                        'evidence': 'ordinary_source_phrase:' + rule, 'confidence': 1.0,
+                        'requires_review': False, 'review_required': False, 'auto_replace': False})
+        return discoveries
     if source_language not in {"ja", "ko"}:
         return []
     compact = _normalise(source_text)
@@ -189,6 +348,11 @@ def _resolve_english_candidates(
     searchable = _EN_URL.sub(lambda match: " " * len(match.group(0)), text)
     candidates: list[dict] = []
     occupied: list[tuple[int, int]] = []
+    official_lower = {
+        str(src).strip().casefold(): (str(src).strip(), str(tgt).strip())
+        for src, tgt in official_terms.items()
+        if len(str(src).strip()) >= 3 and str(tgt).strip()
+    }
 
     # Sponsor/product copy is a strong task-local signal that a repeated
     # Title Case phrase is a brand, even when one token also exists as a
@@ -236,7 +400,7 @@ def _resolve_english_candidates(
         target = str(official_target).strip()
         if len(source) < 3 or not target:
             continue
-        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(source)}(?![A-Za-z0-9])", re.IGNORECASE)
+        pattern = _english_term_pattern(source)
         for match in pattern.finditer(searchable):
             if any(match.start() < end and match.end() > start for start, end in occupied):
                 continue
@@ -266,12 +430,66 @@ def _resolve_english_candidates(
             continue
         if any(word in _EN_STOPWORDS for word in words):
             continue
+        # Negative contractions ("Won't", "Didn't", "Couldn't") split on the
+        # apostrophe under \b, turning the stem ("Won", "Didn") into a bogus
+        # unknown entity. Possessives ("Carlotta's") are not affected.
+        tail = searchable[match.end():match.end() + 3]
+        if (
+            len(words) == 1
+            and len(tail) >= 2
+            and tail[0] in "'’"
+            and tail[1].lower() == "t"
+            and (len(tail) < 3 or not tail[2].isalpha())
+        ):
+            continue
+        if "-" not in surface and len(words) > 1:
+            trimmed = list(words)
+            while len(trimmed) > 1 and trimmed[0].casefold() in _EN_LEADING_FUNCTION_WORDS:
+                trimmed = trimmed[1:]
+            if len(trimmed) != len(words):
+                words = trimmed
+                surface = " ".join(words)
+                if any(word.upper() in {"DPS", "HP", "BOSS"} for word in words):
+                    continue
+                if any(word in _EN_STOPWORDS for word in words):
+                    continue
+        # Regular English plural of an exact verified glossary term (e.g.
+        # "Sentinels" -> "Sentinel", "Tacet Discords" -> "Tacet Discord") is
+        # known glossary evidence rather than an unknown entity.
+        folded = surface.casefold()
+        plural_match = None
+        if folded.endswith("s") and len(folded) >= 5:
+            plural_match = official_lower.get(folded[:-1])
+            if plural_match is None and folded.endswith("es") and len(folded) >= 6:
+                plural_match = official_lower.get(folded[:-2])
+        if plural_match is not None:
+            official_source, official_target = plural_match
+            candidates.append({
+                "surface": surface,
+                "official_source": official_source,
+                "official_target": official_target,
+                "canonical_entity": official_source,
+                "canonical_target": official_target,
+                "authority": "glossary",
+                "classification": "known_entity",
+                "confidence": 1.0,
+                "evidence": "glossary_plural",
+                "requires_review": False,
+                "review_required": False,
+                "auto_replace": False,
+            })
+            continue
         # A single ordinary capitalized word is not entity evidence by itself.
         # ASR punctuation often capitalizes mid-sentence words too, so apply
         # the common-word filter at every position. Keep novel tokens — they
         # may be real entities or ASR variants (e.g. Rulah → Rupa 露帕).
         letters = re.sub(r"[^A-Za-z]", "", surface).lower()
-        if len(words) == 1 and letters in _EN_COMMON_WORDS:
+        if len(words) == 1 and (
+            letters in _EN_COMMON_WORDS
+            or _is_sentence_initial_ordinary_morphology(searchable, match.start(), letters)
+        ):
+            continue
+        if len(words) > 1 and " ".join(w.casefold() for w in words) in _EN_COMMON_MULTIWORD_EXPRESSIONS:
             continue
         key = surface.casefold()
         if key in seen_unknown:

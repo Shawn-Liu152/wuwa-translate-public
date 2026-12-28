@@ -15,17 +15,45 @@ _NON_CONTENT_SYMBOLS = "\u266a\u266b\u266c\u2669\U0001f3b5\U0001f3b6-_~\u2014\u2
 # Wrapped labels can safely be removed inside a spoken sentence. Bare labels
 # are removed only when they occupy the complete subtitle.
 _CUE_LABEL = (
-    r"(?:music(?:\s+(?:is\s+)?playing)?|bgm|instrumental|"
+    r"(?:music(?:\s+(?:(?:is\s+)?playing|intensifies|ends))?|bgm|instrumental|"
     r"background\s+music|intro\s+music|outro\s+music|"
     r"upbeat\s+music|dramatic\s+music|music\s+and\s+singing|"
+    r"spirited\s+drum\s+music|"
     r"singing\s+and\s+music|singing|song|lyrics|chorus|verse|"
     r"applause|sound\s+effects?|"
     r"\u97f3\u4e50|\u914d\u4e50|\u97f3\u6548|\u638c\u58f0|\u6b4c\u58f0|"
+    r"音乐结束|激昂的鼓点音乐|"
     r"\u97f3\u697d|\u62cd\u624b|\u7b11|\u7b11\u3044|\u53eb\u3073\u58f0|"
     r"음악|배경\s*음악|박수|웃음|노래|효과음|한숨|헉\s*소리|숨소리|기침|탄성|비명|환호|함성|콧방귀|비웃음|울음|신음|고함|외침|중얼거림|휘파람)"
 )
+_STAGE_MUSIC_MODIFIER = (
+    r"(?:piano|violin|guitar|cello|flute|drum|drums|harp|choir|choral|vocal|"
+    r"orchestral|instrumental|acoustic|classical|electronic|synth|rock|ambient|"
+    r"background|intro|outro|opening|closing|theme|action|battle|"
+    r"soft|gentle|calm|quiet|loud|slow|fast|light|heavy|"
+    r"sad|happy|upbeat|dramatic|tense|suspenseful|eerie|mysterious|epic|"
+    r"intense|emotional|somber|ominous|cheerful|melancholic|soothing|peaceful|"
+    r"haunting|triumphant|heroic|romantic|playful|spirited)"
+)
+_STAGE_MUSIC_VERB = (
+    r"(?:plays|is\s+playing|playing|begins|starts|continues|"
+    r"intensifies|swells|builds|rises|fades(?:\s+(?:in|out))?|stops|ends)"
+)
+_STAGE_MUSIC_ADVERB = (
+    r"(?:\s+(?:softly|gently|quietly|loudly|slowly|faintly|"
+    r"in\s+the\s+background|throughout))?"
+)
+# Wrapped stage cues may omit the verb (e.g. "[Piano music]"), while bare
+# unbracketed cues require a stage-direction verb and complete-subtitle match
+# so spoken dialogue such as "I love piano music." or "Music itself holds no
+# emotion." is never stripped.
+_WRAPPED_STAGE_MUSIC = (
+    rf"(?:(?:{_STAGE_MUSIC_MODIFIER}\s+){{1,2}}music"
+    rf"(?:\s+{_STAGE_MUSIC_VERB}{_STAGE_MUSIC_ADVERB})?|"
+    rf"music\s+{_STAGE_MUSIC_VERB}{_STAGE_MUSIC_ADVERB})"
+)
 _INLINE_CUE_RE = re.compile(
-    rf"[\[\(\{{\uff08\u3010]\s*{_CUE_LABEL}\s*"
+    rf"[\[\(\{{\uff08\u3010]\s*(?:{_CUE_LABEL}|{_WRAPPED_STAGE_MUSIC})\s*"
     rf"[\]\)\}}\uff09\u3011]",
     re.IGNORECASE,
 )
@@ -34,6 +62,23 @@ _BARE_CUE_RE = re.compile(
     rf"^\s*{_CUE_LABEL}\s*[.!?,;:\u3002\uff01\uff1f]*\s*$",
     re.IGNORECASE,
 )
+_BARE_STAGE_MUSIC_RE = re.compile(
+    rf"^\s*(?:{_STAGE_MUSIC_MODIFIER}\s+){{0,2}}music\s+"
+    rf"{_STAGE_MUSIC_VERB}{_STAGE_MUSIC_ADVERB}"
+    r"\s*[.!?,;:\u3002\uff01\uff1f]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_bare_music_cue(text: str) -> bool:
+    """Return True only when the entire remaining cue is a bare music label."""
+    stripped = text.strip(_NON_CONTENT_SYMBOLS + " \t\r\n")
+    if not stripped:
+        return False
+    return bool(
+        _BARE_CUE_RE.fullmatch(stripped)
+        or _BARE_STAGE_MUSIC_RE.fullmatch(stripped)
+    )
 
 
 def _normalise_exact(text: str) -> str:
@@ -61,7 +106,7 @@ def strip_music_annotations(text: str) -> str:
         return ""
     cleaned = _INLINE_CUE_RE.sub(" ", text)
     cleaned = _MUSIC_SYMBOL_RE.sub(" ", cleaned)
-    if _BARE_CUE_RE.fullmatch(cleaned):
+    if _is_bare_music_cue(cleaned):
         return ""
     return _tidy_after_removal(cleaned)
 

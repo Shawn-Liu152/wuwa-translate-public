@@ -24,6 +24,7 @@ function harness() {
     riskSaving: false, riskDirty: false, risksRequestVersion: 0, jobsRequestVersion: 0,
     deliveryRequests: new Set(), subtitleBurnCapability: {available: true},
     $: element, elements, escapeHtml: value => String(value), metricNumber: String,
+    formatDuration: seconds => `${seconds}秒`,
     CSS: {escape: String}, showToast() {}, setBusy() {}, renderDetail() {},
     loadJobs() {}, renderReviewTaskContext() {}, renderDetailRiskTab() {},
     renderRiskPage() {context.renderReviewDelivery();},
@@ -42,43 +43,51 @@ function harness() {
     assert.ok(match, `production function ${name} exists`);
     vm.runInContext(match[0], context);
   };
-  for (const name of ['unresolvedReviewRequiredCount', 'renderBurnedVideoExport',
+  for (const name of ['deliveryTimingLabel', 'unresolvedReviewRequiredCount', 'renderSegmentProgress', 'renderVideoParts', 'renderPerformanceBreakdown', 'renderBurnedVideoExport',
     'renderDeliveryFiles', 'bindDeliveryInteractions', 'renderReviewDelivery',
     'requestBurnedVideo', 'cancelBurnedVideo', 'openJobFolder', 'saveRiskCard',
     'loadRisks', 'jobsPollIntervalMs']) context.install(name);
   return context;
 }
 
-test('default risk view lists only unfinished required human review', () => {
+test('a source review shows a required upload while legacy waiting stays optional', () => {
   const c = harness();
-  c.install('currentRiskFilter');
-  c.install('applyRiskFilter');
-  const items = [
-    {key: 'required', review_required: true, state: 'review'},
-    {key: 'advisory-pending', review_required: false, state: 'pending'},
-    {key: 'done', review_required: true, state: 'verified'},
-  ];
-  assert.deepEqual(Array.from(c.applyRiskFilter(items), item => item.key), ['required']);
-  c.elements.get('#risk-filter').value = '';
-  assert.equal(c.applyRiskFilter(items).length, 3);
+  c.sourceLanguageLabel = () => '英语';
+  c.install('renderOptionalCapcutSource');
+  c.install('taskPresentation');
+  const job = {id: 'source-A', url: 'fixture', status: 'waiting_capcut',
+    source_preflight: {status: 'review_required'}};
+  assert.equal(c.taskPresentation(job).title, '原文待确认');
+  const required = c.renderOptionalCapcutSource(job);
+  assert.match(required, /请上传已核对的英语主字幕/);
+  assert.doesNotMatch(required, /optional-capcut-toggle|controls" hidden/);
+  delete job.source_preflight;
+  assert.match(c.taskPresentation(job).message, /可直接使用自动字幕继续/);
+  assert.match(c.renderOptionalCapcutSource(job), /optional-capcut-toggle/);
 });
 
-test('subtitle preview displays an excerpt and reuses the same response', async () => {
+test('delivery shows total to video availability and never substitutes subtitle time', () => {
   const c = harness();
-  c.install('loadSubtitlePreview');
-  c.subtitlePreviewCache = new Map();
-  let calls = 0;
-  c.api = async () => {
-    calls++;
-    return {total: 10, cues: [{start: '00:00:01,000', text: '你好'}]};
-  };
-  const slot = {dataset: {}, isConnected: true, innerHTML: ''};
-  const job = {id: 'review-A', updated_at: '2026-09-23T00:00:00Z'};
-  await c.loadSubtitlePreview(slot, job, 'final.zh.srt');
-  assert.match(slot.innerHTML, /你好/);
-  assert.match(slot.innerHTML, /预览前 1 \/ 10 条/);
-  await c.loadSubtitlePreview(slot, job, 'final.zh.srt');
-  assert.equal(calls, 1);
+  c.selectedJob.elapsed_seconds = 600;
+  c.selectedJob.delivery_metrics = {video_ready: true, end_to_end_seconds: 1200};
+  assert.equal(c.deliveryTimingLabel(c.selectedJob), '成片总耗时 1200秒');
+  c.selectedJob.delivery_metrics = {video_ready: false, end_to_end_seconds: null,
+    elapsed_to_now_seconds: 1300};
+  assert.equal(c.deliveryTimingLabel(c.selectedJob), '成片尚未就绪 · 已用 1300秒');
+  c.selectedJob.delivery_metrics = {video_ready: true, end_to_end_seconds: null};
+  assert.equal(c.deliveryTimingLabel(c.selectedJob), '成片总耗时未记录');
+});
+
+test('delivery includes observed stage diagnostics without replacing total time', () => {
+  const c = harness();
+  c.selectedJob.delivery_metrics = {video_ready: false, end_to_end_seconds: null};
+  c.selectedJob.performance_breakdown = {stages: {encode: {label: '实际字幕编码',
+    active_seconds: 3.125, unfinished_count: 0, failed_count: 0}}};
+  c.renderReviewDelivery();
+  const html = c.elements.get('#review-delivery').innerHTML;
+  assert.match(html, /查看分阶段耗时/);
+  assert.match(html, /3.13 秒/);
+  assert.doesNotMatch(html, /成片总耗时 3/);
 });
 
 test('last saved required risk shows completion and current-task delivery CTA', async () => {
@@ -176,6 +185,8 @@ test('duplicate clicks coalesce while request is in flight', async () => {
 
 test('polling recovers selected export; active export sets fast interval', async () => {
   const c = harness();
+  c.localSessionExpired = false;
+  c.install('applySelectedJobRefresh');
   c.install('loadJobs');
   const fresh = {...c.selectedJob, exports: {burned_video: {status: 'running'}}};
   const urls = [];
@@ -191,6 +202,7 @@ test('polling recovers selected export; active export sets fast interval', async
 
 test('SSE refresh updates selected export even if task is filtered out', () => {
   const c = harness();
+  c.install('applySelectedJobRefresh');
   c.install('replaceJobCard');
   c.allJobs = [c.selectedJob];
   c.document.querySelector = () => null;

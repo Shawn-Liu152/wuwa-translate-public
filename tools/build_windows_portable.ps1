@@ -47,9 +47,11 @@ $sourceStageRoot = Get-CheckedChildPath `
 
 $trackedBuildInputs = @(
   "CHANGELOG.md",
-  "LICENSE",
   "README.md",
   "THIRD-PARTY-NOTICES.md",
+  "ASSET-RIGHTS.json",
+  "licenses",
+  "tools/assert_public_asset_rights.ps1",
   "VERSION",
   "WINDOWS-PORTABLE.md",
   "docs/assets/demo-workbench.png",
@@ -119,12 +121,14 @@ try {
 
   $runtimeRoots = @(
     "CHANGELOG.md",
-    "LICENSE",
     "README.md",
     "THIRD-PARTY-NOTICES.md",
+    "ASSET-RIGHTS.json",
+    "licenses",
     "VERSION",
     "WINDOWS-PORTABLE.md",
     "data",
+    "docs",
     "pipeline",
     "stop_web.bat",
     "web"
@@ -223,14 +227,9 @@ if errorlevel 1 pause
     $startScript,
     [System.Text.UTF8Encoding]::new($false)
   )
-  # Keep this script ASCII-only for Windows PowerShell 5.1.  Build the two
-  # Chinese convenience names from Unicode code points at runtime.
-  $startAliasName = (-join ([char[]]@(
-    21551, 21160, 32763, 35793, 24037, 20316, 21488
-  ))) + ".bat"
-  $stopAliasName = (-join ([char[]]@(
-    20572, 27490, 32763, 35793, 24037, 20316, 21488
-  ))) + ".bat"
+  # Keep portable entry points ASCII-only for every Windows code page.
+  $startAliasName = "start_translation_workbench.bat"
+  $stopAliasName = "stop_translation_workbench.bat"
   Copy-Item -LiteralPath (Join-Path $target "start_web.bat") `
     -Destination (Join-Path $target $startAliasName) -Force
   Copy-Item -LiteralPath (Join-Path $target "stop_web.bat") `
@@ -333,6 +332,10 @@ if errorlevel 1 pause
         sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
       }
     }
+  $nonAsciiPaths = @($manifestEntries | Where-Object { $_.path -match '[^\x00-\x7F]' })
+  if ($nonAsciiPaths.Count) {
+    throw "Non-ASCII path entered portable package: $($nonAsciiPaths.path -join ', ')"
+  }
   [PSCustomObject]@{
     package = "subtitle-pipeline-windows-x64-portable-core"
     version = $version

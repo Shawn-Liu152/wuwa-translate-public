@@ -2,7 +2,15 @@ import sys
 import types
 import os
 
+import pytest
+
 from pipeline.tools import whisper_transcribe
+
+
+@pytest.fixture(autouse=True)
+def isolated_vad_runtime(monkeypatch):
+    """Test the model's VAD retries independently of native DLLs on the host."""
+    monkeypatch.setattr(whisper_transcribe, "_vad_import_safe", lambda: True)
 
 
 def test_nvidia_dll_directories_are_added_to_process_path(tmp_path, monkeypatch):
@@ -37,6 +45,7 @@ def test_nvidia_dll_discovery_skips_protected_optional_paths(monkeypatch):
 
 def test_transcribe_retries_without_vad_when_onnxruntime_is_unavailable(
         monkeypatch):
+    monkeypatch.setattr(whisper_transcribe, "_preflight_cuda_runtime", lambda: None)
     calls = []
 
     class Info:
@@ -77,6 +86,7 @@ def test_transcribe_retries_without_vad_when_onnxruntime_is_unavailable(
 
 
 def test_transcribe_retries_when_vad_fails_during_the_api_call(monkeypatch):
+    monkeypatch.setattr(whisper_transcribe, "_preflight_cuda_runtime", lambda: None)
     calls = []
 
     class Info:
@@ -114,6 +124,7 @@ def test_transcribe_retries_when_vad_fails_during_the_api_call(monkeypatch):
 
 
 def test_transcribe_retries_low_coverage_with_relaxed_vad(monkeypatch):
+    monkeypatch.setattr(whisper_transcribe, "_preflight_cuda_runtime", lambda: None)
     calls = []
 
     class Info:
@@ -155,6 +166,7 @@ def test_transcribe_retries_low_coverage_with_relaxed_vad(monkeypatch):
 
 def test_japanese_transcription_uses_japanese_prompt_and_keeps_words_together(
         monkeypatch):
+    monkeypatch.setattr(whisper_transcribe, "_preflight_cuda_runtime", lambda: None)
     observed = {}
 
     class Info:
@@ -198,6 +210,7 @@ def test_japanese_transcription_uses_japanese_prompt_and_keeps_words_together(
 
 def test_korean_transcription_uses_korean_prompt_and_keeps_words_together(
         monkeypatch):
+    monkeypatch.setattr(whisper_transcribe, "_preflight_cuda_runtime", lambda: None)
     observed = {}
 
     class Info:

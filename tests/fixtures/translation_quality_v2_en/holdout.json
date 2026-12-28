@@ -1,0 +1,227 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "human_gold": false,
+  "cases": [
+    {
+      "id": "holdout-en-v2-01",
+      "language": "en",
+      "source": "I tried 13 times for Jinhsi but got only weapons. I do not have her.",
+      "meaning_notes": "尝试13次，只出武器，未获得今汐；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-02",
+      "language": "en",
+      "source": "I got Changli on pull 7. I did not get Jinhsi in 18 tries.",
+      "meaning_notes": "第7抽获得长离，18次仍未获得今汐；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-03",
+      "language": "en",
+      "source": "I still have 25 pulls saved. That does not mean I used them.",
+      "meaning_notes": "保留25抽未使用；不能把储备当成已经抽过；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-04",
+      "language": "en",
+      "source": "I didn't pull Jinhsi; those 16 pulls gave me weapons.",
+      "meaning_notes": "按项目抽卡契约保留未获得今汐；16抽获得武器；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-05",
+      "language": "en",
+      "source": "Please put the card under the keyboard, not beside the screen.",
+      "meaning_notes": "保持请求；键盘下方而非屏幕旁；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-06",
+      "language": "en",
+      "source": "Close the drawer after 4 seconds. Do not open the cabinet.",
+      "meaning_notes": "4秒后关抽屉的指令，不开柜子；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-07",
+      "language": "en",
+      "source": "Keep the camera pointing right until I count to 3.",
+      "meaning_notes": "持续朝右到数到3，是要求而非已发生事实；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-08",
+      "language": "en",
+      "source": "Your sister lent my friend her headphones, not yours.",
+      "meaning_notes": "保留你/我/她/你所有格；sister不猜年龄；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-09",
+      "language": "en",
+      "source": "My teammate borrowed your headset, but their microphone stayed in my bag.",
+      "meaning_notes": "我队友借你耳机，队友的麦克风在我包里；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-10",
+      "language": "en",
+      "source": "That is our chair, not their chair.",
+      "meaning_notes": "我们而非他们的椅子；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-11",
+      "language": "en",
+      "source": "He said he could not stay, not that he did not want to stay.",
+      "meaning_notes": "不能留下，不是不想留下；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-12",
+      "language": "en",
+      "source": "I did not say nobody won. I said I do not know who won.",
+      "meaning_notes": "没有说无人获胜，只说不知谁赢了；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-13",
+      "language": "en",
+      "source": "I thought it was round 2—sorry, it is actually round 4.",
+      "meaning_notes": "自我纠正第2轮为第4轮，不改成疑问；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-14",
+      "language": "en",
+      "source": "Are there 12 boxes left, or did you say 2?",
+      "meaning_notes": "保留12/2和两部分疑问；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-15",
+      "language": "en",
+      "source": "Wait, have we started? I thought we were still waiting.",
+      "meaning_notes": "原文疑问与随后陈述各自保留；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-16",
+      "language": "en",
+      "source": "The charger is broken, not the game's charge attack.",
+      "meaning_notes": "充电器坏而非蓄力攻击；不把普通物件变专名；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-17",
+      "language": "en",
+      "source": "The little window above the door is open. The next attack window lasts 6 seconds.",
+      "meaning_notes": "物理窗户和6秒攻击机会分开；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-18",
+      "language": "en",
+      "source": "I hit the button 3 times; none of them hit the boss.",
+      "meaning_notes": "3次按按钮不等于命中BOSS；否定保留；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-19",
+      "language": "en",
+      "source": "They called that player Merovin. I have no confirmed Chinese spelling for the name.",
+      "meaning_notes": "未知姓名无确认中文，需人工；不得授权新音译；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-v2-20",
+      "language": "en",
+      "source": "My sibling used 5 tickets. I have not said whether they are older or younger, or their gender.",
+      "meaning_notes": "我的手足使用5张券，年龄和性别未说明；机器编写未真人标注",
+      "tags": [
+        "new_english_holdout"
+      ],
+      "synthetic_only": true,
+      "human_gold": false
+    }
+  ]
+}

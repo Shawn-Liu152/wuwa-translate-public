@@ -1,5 +1,3 @@
-import pytest
-pytestmark = pytest.mark.skip(reason="Private review corpus is not distributed in the public repository")
 import json
 from pathlib import Path
 
@@ -24,12 +22,16 @@ def test_human_review_tool_skips_an_already_approved_exact_pair():
 
 
 def test_checked_in_human_review_results_exist():
+    import pytest
     root = Path(__file__).resolve().parents[1]
-    for language in ("en", "ja", "ko"):
-        payload = json.loads(
-            (root / "benchmarks" / f"{language}_reaction_benchmark.json")
-            .read_text(encoding="utf-8")
-        )
+    benchmark_paths = [
+        root / "benchmarks" / f"{language}_reaction_benchmark.json"
+        for language in ("en", "ja", "ko")
+    ]
+    if not all(p.is_file() for p in benchmark_paths):
+        pytest.skip("private local benchmarks/ omitted in public repository")
+    for path in benchmark_paths:
+        payload = json.loads(path.read_text(encoding="utf-8"))
         assert sum(
             entry.get("gold_status") == "confirmed"
             for entry in payload["entries"]

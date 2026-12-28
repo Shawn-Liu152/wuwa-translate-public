@@ -24,12 +24,17 @@ def build_windows(risk_items: Iterable[dict], padding_ms: int = 1500, merge_gap_
     for item in risk_items:
         start = max(0, timestamp_to_ms(item["start"]) - padding_ms)
         end = timestamp_to_ms(item["end"]) + padding_ms
+        while end - start > 60_000:
+            raw.append((start, start + 60_000, item["key"]))
+            start += 60_000
         raw.append((start, end, item["key"]))
     raw.sort()
 
     windows: List[AudioWindow] = []
     for start, end, key in raw:
-        if windows and start <= windows[-1].end_ms + merge_gap_ms:
+        # Limit merged context without truncating an individual risk cue.
+        if (windows and start <= windows[-1].end_ms + merge_gap_ms
+                and max(windows[-1].end_ms, end) - windows[-1].start_ms <= 60_000):
             previous = windows[-1]
             windows[-1] = AudioWindow(previous.start_ms, max(previous.end_ms, end), previous.keys + (key,))
         else:
@@ -48,3 +53,14 @@ def remap_local_subtitles(subtitles: Iterable[Subtitle], offset_ms: int) -> List
             text=subtitle.text,
         ))
     return remapped
+
+
+def window_evidence(rows, items, keys):
+    """Separate unpadded evidence from nearby speech in a shared window."""
+    timed = [(timestamp_to_ms(row.start), timestamp_to_ms(row.end), row) for row in rows
+             if row.text.strip()]
+    for key in keys:
+        start = timestamp_to_ms(items[key]["start"])
+        end = timestamp_to_ms(items[key]["end"])
+        matched = [row for a, b, row in timed if a < end and b > start and a < b]
+        yield key, matched

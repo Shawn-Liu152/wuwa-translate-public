@@ -85,29 +85,39 @@ def _load_json(path: Path | None) -> dict[str, Any]:
     if path is None:
         return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        if path.name.endswith(".manifest.json"):
+            from pipeline.pipeline_manifest import read_manifest_snapshot
+            payload = read_manifest_snapshot(path)
+        else:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, KeyError, TypeError):
         return {}
     return payload if isinstance(payload, dict) else {}
 
 
-def _count_term(text: str, term: str, source_language: str) -> int:
-    normalized_text = unicodedata.normalize("NFKC", text)
-    normalized_term = unicodedata.normalize("NFKC", term)
-    if not normalized_term:
-        return 0
+def _reference_digest(path: Path) -> str:
+    sha = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(65536), b''):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def _term_counter(term: str, source_language: str):
+    term = unicodedata.normalize("NFKC", term)
+    if not term:
+        return lambda text: 0
     if source_language == "ja":
-        return normalized_text.count(normalized_term)
+        return lambda text: text.count(term)
     if source_language == "ko":
-        return len(re.findall(
-            rf"(?<![\uac00-\ud7af]){re.escape(normalized_term)}",
-            normalized_text,
-        ))
-    return len(re.findall(
-        rf"(?<![A-Za-z0-9]){re.escape(normalized_term)}(?![A-Za-z0-9])",
-        normalized_text,
-        re.IGNORECASE,
-    ))
+        pattern = re.compile(rf"(?<![\uac00-\ud7af]){re.escape(term)}")
+    else:
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", re.I)
+    return lambda text: len(pattern.findall(text))
+
+
+def _count_term(text: str, term: str, source_language: str) -> int:
+    return _term_counter(term, source_language)(unicodedata.normalize("NFKC", text))
 
 
 def _backfill_glossary_usage(
@@ -137,6 +147,7 @@ def _backfill_glossary_usage(
         ):
             continue
         selected_terms.append(term)
+    counters = [_term_counter(t, source_language) for t in selected_terms]
     hit_units = 0
     occurrences = 0
     translatable_units = 0
@@ -145,9 +156,8 @@ def _backfill_glossary_usage(
             continue
         text = str(entry.get("original") or "")
         translatable_units += 1
-        unit_occurrences = sum(
-            _count_term(text, term, source_language) for term in selected_terms
-        )
+        normalized = unicodedata.normalize("NFKC", text)
+        unit_occurrences = sum(count(normalized) for count in counters)
         if unit_occurrences:
             hit_units += 1
             occurrences += unit_occurrences
@@ -156,9 +166,7 @@ def _backfill_glossary_usage(
         "glossary_hit_units": hit_units,
         "glossary_match_occurrences": occurrences,
         "glossary_metrics_basis": "current_glossary_read_only_backfill",
-        "glossary_reference_sha256": hashlib.sha256(
-            glossary_db.read_bytes()
-        ).hexdigest(),
+        "glossary_reference_sha256": _reference_digest(glossary_db),
     }
 
 

@@ -126,6 +126,31 @@ def test_reconstruct_sources_unresolved_when_llm_refuses():
     assert results["1"]["text"] == ""
 
 
+def test_reconstruction_does_not_swallow_cancellation():
+    from pipeline.pipeline_manifest import PipelineCancelled
+
+    class CancelledTranslator:
+        def _request_api(self, *args, **kwargs):
+            raise PipelineCancelled("Synthetic cancellation")
+
+    with pytest.raises(PipelineCancelled):
+        reconstruct_sources(
+            {"1": _unit()}, [], source_language="ko",
+            data_dir=DATA_DIR, translator=CancelledTranslator(),
+        )
+
+
+def test_reconstruction_checks_cancel_before_model_call():
+    from pipeline.pipeline_manifest import PipelineCancelled
+    translator = FakeTranslator("unresolved")
+    with pytest.raises(PipelineCancelled):
+        reconstruct_sources(
+            {"1": _unit()}, [], source_language="ko", data_dir=DATA_DIR,
+            translator=translator, cancel_check=lambda: True,
+        )
+    assert translator.calls == 0
+
+
 @pytest.mark.parametrize(
     ("primary", "secondary", "rebuilt", "reason"),
     [

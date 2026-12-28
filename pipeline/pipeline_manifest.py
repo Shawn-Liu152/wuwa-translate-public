@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import stat
 import os
+import re
 import tempfile
 import threading
 import time
@@ -14,8 +17,11 @@ from typing import Any, Dict, Iterable
 
 from pipeline.languages import normalize_language_pair
 from pipeline.safe_errors import public_error_fields
+from pipeline.translation_diagnostics import sanitize_translation_diagnostic
 
 SCHEMA_VERSION = 1
+B8_FORMAT = "b8-journal-v1"
+MANIFEST_STORAGE_CHOICES = ("legacy", B8_FORMAT)
 BATCH_STATES = {"pending", "running", "success", "failed"}
 
 
@@ -54,9 +60,65 @@ def create_manifest(input_path: str, options: Dict[str, Any], entries: Iterable[
     }
 
 
+def _has_journal_segment(target: Path) -> bool:
+    # Brackets in a video title are literal, not glob metacharacters. Enumerate
+    # names only (do not follow links); permission failures must fail closed.
+    pattern = re.compile(re.escape(target.name) + r"\.[0-9a-f]{32}\.wal", re.IGNORECASE)
+    try:
+        with os.scandir(target.parent) as files:
+            return any(pattern.fullmatch(item.name) for item in files)
+    except FileNotFoundError:
+        return False
+
+
+def _reject_orphaned_journal(target, doc):
+    if (not isinstance(doc, dict) or "checkpoint" in doc or "storage_format" in doc
+            or _has_journal_segment(target)):
+        raise ValueError("B8 checkpoint missing or inconsistent; reconcile before recovery")
+
+
+def manifest_storage_for_job(path, requested=None, *, resume=False, fresh=False):
+    """Select once per Round 1 job; neither writer converts another format."""
+    if requested is not None and requested not in MANIFEST_STORAGE_CHOICES:
+        raise ValueError("unknown manifest storage")
+    target = Path(path)
+    if not target.exists():
+        # An orphaned WAL cannot establish that the provider was never called.
+        if target.is_symlink() or _has_journal_segment(target):
+            raise ValueError("B8 checkpoint missing; reconcile before starting a new task")
+        return requested or "legacy"
+    doc = json.loads(target.read_bytes())
+    if not isinstance(doc, dict):
+        raise ValueError("invalid manifest")
+    current = doc.get("storage_format", "legacy")
+    if current == "legacy":
+        _reject_orphaned_journal(target, doc)
+    if current not in MANIFEST_STORAGE_CHOICES or requested not in (None, current):
+        raise ValueError("manifest storage mismatch; use the original mode or a new path")
+    if current == B8_FORMAT and (not resume or fresh):
+        raise ValueError("B8 checkpoint already exists; resume or choose a new path")
+    return current
+
+
+def read_manifest_snapshot(path, *, observed=None, allow_journal=True):
+    """Read one snapshot, binding exactly the checkpoint and WAL bytes replayed."""
+    target = Path(path)
+    raw = target.read_bytes()
+    doc = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(doc, dict):
+        raise ValueError("invalid manifest")
+    if observed is not None:
+        observed[str(target)] = hashlib.sha256(raw).hexdigest()
+    if "storage_format" in doc:
+        if not allow_journal:
+            raise ValueError("B8 is only supported in Round 1")
+        return JournalManifestWriter._replay(target, doc=doc, observed=observed)[0]
+    _reject_orphaned_journal(target, doc)
+    return doc
+
+
 def load_manifest(path: str) -> Dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as source:
-        manifest = json.load(source)
+    manifest = read_manifest_snapshot(path)
     if manifest.get("schema_version") != SCHEMA_VERSION:
         raise ValueError("manifest schema version 不兼容")
     manifest["options"] = {
@@ -87,6 +149,8 @@ def validate_resume(manifest: Dict[str, Any], input_path: str, options: Dict[str
 
 
 def save_manifest(path: str, manifest: Dict[str, Any]) -> None:
+    # The plain writer must never flatten an active journal or stale sidecar.
+    _reject_orphaned_journal(Path(path), manifest)
     _sanitize_manifest_public_fields(manifest)
     manifest["updated_at"] = utc_now()
     target = Path(path)
@@ -94,7 +158,8 @@ def save_manifest(path: str, manifest: Dict[str, Any]) -> None:
     fd, temp_path = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
-            json.dump(manifest, output, ensure_ascii=False, indent=2, sort_keys=True)
+            # Submit one UTF-8 text write, retaining the exact on-disk representation.
+            output.write(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True))
             output.flush()
             os.fsync(output.fileno())
         os.replace(temp_path, target)
@@ -109,8 +174,12 @@ def set_batch(manifest: Dict[str, Any], batch_id: str, state: str, **data: Any) 
         raise ValueError(f"未知批次状态: {state}")
     previous = dict(manifest["batches"].get(batch_id, {}))
     if state in {"running", "success"} and "error" not in data:
-        for key in ("error", "error_code", "upstream_status"):
+        for key in ("error", "error_code", "upstream_status", "diagnostic"):
             previous.pop(key, None)
+    if "diagnostic" in data:
+        diagnostic = sanitize_translation_diagnostic(data.pop("diagnostic"))
+        if diagnostic is not None and state == "failed":
+            data["diagnostic"] = diagnostic
     if "error" in data:
         fields = public_error_fields(
             data.get("error_code"),
@@ -149,7 +218,15 @@ def _sanitize_manifest_public_fields(manifest: Dict[str, Any]) -> None:
     if not isinstance(batches, dict):
         return
     for batch in batches.values():
-        if not isinstance(batch, dict) or "error" not in batch:
+        if not isinstance(batch, dict):
+            continue
+        if "diagnostic" in batch:
+            diagnostic = sanitize_translation_diagnostic(batch.get("diagnostic"))
+            if diagnostic is None or batch.get("state") != "failed":
+                batch.pop("diagnostic", None)
+            else:
+                batch["diagnostic"] = diagnostic
+        if "error" not in batch:
             continue
         fields = public_error_fields(
             batch.get("error_code"),
@@ -305,3 +382,249 @@ def summarize_manifest_metrics(manifest: Dict[str, Any]) -> Dict[str, Any]:
             ),
         })
     return summary
+
+
+# The opt-in B8 envelope is deliberately NOT a schema-1 file. Legacy readers
+# must reject it rather than silently dispatch from a stale checkpoint.
+
+
+def _journal_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def _journal_record(payload: dict) -> bytes:
+    value = _journal_bytes(payload)
+    return hashlib.sha256(value).hexdigest().encode("ascii") + b" " + value + b"\n"
+
+
+def _read_record(line: bytes) -> dict:
+    digest, _, value = line.rstrip(b"\n").partition(b" ")
+    if not line.endswith(b"\n") or hashlib.sha256(value).hexdigest().encode("ascii") != digest:
+        raise ValueError("invalid B8 record")
+    return json.loads(value)
+
+
+def _journal_atomic(path: Path, data: bytes) -> None:
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Same bounded retry policy as web.job_storage.retry_json_replace.
+        # Never retry writes, fsync failures, or non-sharing errors here.
+        for attempt in range(6):
+            try:
+                os.replace(name, path)
+                break
+            except OSError as error:
+                sharing = getattr(error, "winerror", None) in {5, 32, 33}
+                if attempt == 5 or not (sharing or isinstance(error, PermissionError)):
+                    raise
+                time.sleep(0.15 * (attempt + 1))
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+class JournalManifestWriter:
+    """Opt-in Round 1 journal with a single owning process.
+
+    One owner per path, with worker threads sharing the same lock. The checkpoint
+    points to an already-durable, generation-specific WAL. Retire old segments
+    only *after* swapping the checkpoint. On a crash before the swap, replay the
+    old segment; after it, use the new one. No cross-process writer arbitration,
+    reader coordination or power-loss guarantee is implied by these tests.
+    """
+
+    def __init__(self, path: str, manifest: dict, *, lock=None, checkpoint_every: int = 64):
+        self.path = Path(path)
+        self.manifest = manifest
+        self._lock = lock or threading.RLock()
+        self._every = max(1, int(checkpoint_every))
+        self.bytes_written = 0
+        self.syncs = 0
+        self._seq = 0
+        self._wal = None
+        self._poisoned = False
+
+    @classmethod
+    def create(cls, path: str, manifest: dict, **kwargs):
+        self = cls(path, manifest, **kwargs)
+        if self.path.exists() or self.path.is_symlink() or _has_journal_segment(self.path):
+            raise FileExistsError("B8 requires a new path")
+        if manifest.get("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION:
+            raise ValueError("invalid inner manifest version")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _sanitize_manifest_public_fields(manifest)
+        self._rotate()
+        self._remember()
+        return self
+
+    @staticmethod
+    def _segment(path, generation):
+        if (not isinstance(generation, str) or len(generation) != 32
+                or set(generation) - set("0123456789abcdef")):
+            raise ValueError("invalid B8 generation")
+        return path.with_name(path.name + "." + generation + ".wal")
+
+    @classmethod
+    def _replay(cls, path: Path, *, doc=None, observed=None):
+        if doc is None:
+            doc = json.loads(path.read_bytes())
+        if not isinstance(doc, dict) or doc.get("storage_format") != B8_FORMAT:
+            raise ValueError("unknown B8 storage version")
+        blob = doc.get("checkpoint")
+        if (not isinstance(blob, dict) or "schema_version" in doc
+                or doc.get("sha256") != hashlib.sha256(_journal_bytes(blob)).hexdigest()):
+            raise ValueError("invalid B8 checkpoint")
+        state = blob.get("manifest")
+        if (not isinstance(state, dict) or not isinstance(state.get("entries"), list)
+                or not isinstance(state.get("batches"), dict)
+                or state.get("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION):
+            raise ValueError("invalid inner manifest version")
+        generation = blob.get("generation")
+        wal = cls._segment(path, generation)
+        info = wal.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("B8 requires a private regular segment")
+        seq = blob.get("sequence")
+        if type(seq) is not int or seq < 0:
+            raise ValueError("invalid B8 checkpoint sequence")
+        raw = wal.read_bytes()
+        if observed is not None:
+            observed[str(wal)] = hashlib.sha256(raw).hexdigest()
+        with io.BytesIO(raw) as src:
+            header = _read_record(src.readline())
+            if header != {"format": B8_FORMAT, "generation": generation, "sequence": seq}:
+                raise ValueError("B8 segment/checkpoint mismatch")
+            offset = src.tell()
+            for line in src:
+                if not line.endswith(b"\n"):
+                    # Only unfinished EOF fragments may be discarded. A newline-
+                    # terminated checksum failure is never treated as a torn write.
+                    break
+                event = _read_record(line)
+                if (not isinstance(event, dict) or event.get("generation") != generation
+                        or event.get("sequence") != seq + 1
+                        or not isinstance(event.get("meta"), dict)
+                        or event["meta"].get("schema_version") != state.get("schema_version")
+                        or not isinstance(event.get("batches"), dict)
+                        or not isinstance(event.get("deleted"), list)):
+                    raise ValueError("invalid B8 event sequence or version")
+                seq += 1
+                batches = state["batches"]
+                for key in event["deleted"]:
+                    del batches[key]
+                batches.update(event["batches"])
+                state = {**event["meta"], "entries": state["entries"], "batches": batches}
+                offset += len(line)
+        _sanitize_manifest_public_fields(state)
+        return state, seq, generation, wal, offset
+
+    @classmethod
+    def load(cls, path: str) -> dict:
+        return cls._replay(Path(path))[0]
+
+    @classmethod
+    def resume(cls, path: str, *, expected=None, **kwargs):
+        state, seq, generation, wal, offset = cls._replay(Path(path))
+        if expected is not None and state != expected:
+            raise ValueError("B8 state changed before resume")
+        self = cls(path, state, **kwargs)
+        self._seq, self._generation, self._wal = seq, generation, wal
+        if offset != wal.stat().st_size:
+            with wal.open("r+b") as stream:
+                stream.truncate(offset)
+                stream.flush()
+                os.fsync(stream.fileno())
+                self.syncs += 1
+        self._remember()
+        return self
+
+    def _remember(self):
+        from copy import deepcopy
+        self._entries = deepcopy(self.manifest["entries"])
+        self._snapshot = deepcopy(self.manifest["batches"])
+        self._meta = deepcopy(self._metadata())
+
+    def _metadata(self):
+        return {k: v for k, v in self.manifest.items() if k not in ("entries", "batches")}
+
+    def _rotate(self):
+        import uuid
+        generation = uuid.uuid4().hex
+        wal = self._segment(self.path, generation)
+        header = _journal_record({"format": B8_FORMAT, "generation": generation,
+                                  "sequence": self._seq})
+        blob = {"generation": generation, "sequence": self._seq, "manifest": self.manifest}
+        data = _journal_bytes({"storage_format": B8_FORMAT, "checkpoint": blob,
+                               "sha256": hashlib.sha256(_journal_bytes(blob)).hexdigest()})
+        _journal_atomic(wal, header)
+        _journal_atomic(self.path, data)
+        self.bytes_written += len(data) + len(header)
+        self.syncs += 2
+        prior = self._wal
+        self._generation, self._wal = generation, wal
+        if prior is not None:
+            try:
+                prior.unlink()
+            except OSError:
+                pass  # Closed generation left for offline cleanup, never replayed.
+
+    def set_batch(self, batch_id: str, state: str, **data: Any) -> None:
+        # Running, success, pending and failed all durable on return. A failed
+        # flush poisons this owner; reopening is the only safe retry.
+        with self._lock:
+            if self._poisoned:
+                raise RuntimeError("reload B8 writer after failed persistence")
+            set_batch(self.manifest, batch_id, state, **data)
+            self.flush(force=True)
+
+    def flush(self, *, force: bool = False) -> None:
+        from copy import deepcopy
+        with self._lock:
+            if self._poisoned:
+                raise RuntimeError("reload B8 writer after failed persistence")
+            if not force:
+                return  # set_batch is itself synchronous
+            self._poisoned = True
+            data = self.manifest
+            if (data["entries"] != self._entries
+                    or data.get("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION):
+                raise ValueError("B8 input/version changed; explicit rebase required")
+            _sanitize_manifest_public_fields(data)
+            batches = data["batches"]
+            diff = {k: v for k, v in batches.items() if self._snapshot.get(k) != v}
+            deleted = sorted(self._snapshot.keys() - batches.keys())
+            meta = self._metadata()
+            if diff or deleted or meta != self._meta:
+                meta["updated_at"] = data["updated_at"] = utc_now()
+                line = _journal_record({"generation": self._generation,
+                                        "sequence": self._seq + 1, "meta": meta,
+                                        "deleted": deleted, "batches": diff})
+                with self._wal.open("r+b") as stream:
+                    stream.seek(0, os.SEEK_END)
+                    if stream.write(line) != len(line):
+                        raise OSError("incomplete B8 append")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                self._seq += 1
+                self.bytes_written += len(line)
+                self.syncs += 1
+                self._snapshot.update(deepcopy(diff))
+                for key in deleted:
+                    del self._snapshot[key]
+                self._meta = deepcopy(meta)
+                if self._seq % self._every == 0:
+                    self._rotate()
+            self._poisoned = False
+
+    def checkpoint(self):
+        with self._lock:
+            self.flush(force=True)
+            self._poisoned = True
+            self._rotate()
+            self._poisoned = False

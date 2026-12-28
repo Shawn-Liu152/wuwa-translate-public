@@ -35,6 +35,98 @@ KO_SRT = (
 WEB_ROOT = Path(__file__).resolve().parents[1] / "web"
 
 
+def test_q37_unknown_name_faq_preserves_review_and_paid_snapshot_boundaries():
+    page=(WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    section=page.split('人名仍然翻错，应该改哪里？',1)[1].split('</details>',1)[0]
+    for text in ('可能保留原文中的未知名字片段','保留原文不代表名字已确认',
+                 '普通英文漏译仍须处理','不自动重翻已付费批次'):
+        assert text in section
+
+
+def test_recovery_display_faq_q31():
+    html = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    for text in ('更新认证并仅重试视频', '429只表示限流', '停止后旧下载需要退出',
+                 '普通词排除不代表译文正确', '保留谈论音乐的对白及未知括号内容'):
+        assert text in html
+
+
+def test_actual_media_tail_faq_oct11():
+    html = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    assert 'data-faq-code="subtitle_media_end_invalid"' in html
+    assert 'media_duration_unknown' in html
+    assert '不能按标题或网站估值剪短' in html
+    assert '整条字幕的起点已越界时会拒绝保存' in html
+    assert '跨过结尾的字幕保留文字' in html
+
+
+def test_performance_storage_controls_and_faq_oct09():
+    html = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    for field in ('translation_parallelism', 'fragment_concurrency', 'segment_pipeline',
+                  'segment_seconds', 'max_part_gb', 'burn_profile', 'hardware_decode',
+                  'task_root', 'task_disk_limit_gb'):
+        assert f'name="{field}"' in html
+    assert '如何调整速度、分P和存储目录？' in html
+    assert '全部分P完成后才停止交付计时' in html
+    assert '启动环境指定目录优先' in html
+
+
+def test_performance_settings_api_oct09(api_client):
+    client, _, _ = api_client
+    response = client.put('/api/user-settings', json={
+        'translation_parallelism': 2, 'fragment_concurrency': 8,
+        'segment_pipeline': True, 'segment_seconds': 600, 'max_part_gb': 1.5,
+        'burn_profile': 'fast', 'hardware_decode': True, 'task_disk_limit_gb': 128,
+    })
+    assert response.status_code == 200
+    assert response.json()['max_part_gb'] == 1.5
+    for values in ({'translation_parallelism': 9}, {'fragment_concurrency': 0},
+                   {'segment_pipeline': 'yes'}, {'burn_profile': 'turbo'},
+                   {'max_part_gb': 17}, {'task_disk_limit_gb': True},
+                   {'task_root': 'relative-folder'}):
+        assert client.put('/api/user-settings', json=values).status_code == 422
+
+
+def test_url_performance_options_oct09(api_client):
+    client, _, _ = api_client
+    form = {'url': 'https://www.youtube.com/watch?v=abcdefghijk',
+            'reference_strategy': 'youtube', 'translation_parallelism': '1',
+            'fragment_concurrency': '5', 'segment_pipeline': 'true',
+            'segment_seconds': '600', 'max_part_gb': '2', 'burn_profile': 'fast',
+            'hardware_decode': 'true'}
+    response = client.post('/api/jobs/from-url', data=form)
+    assert response.status_code == 200
+    options = response.json()['options']
+    assert options['translation_parallelism'] == 1
+    assert options['fragment_concurrency'] == 5
+    assert options['segment_pipeline'] is True
+    assert options['segment_seconds'] == 600
+    assert options['burn_profile'] == 'fast'
+    assert client.post('/api/jobs/from-url', data={**form, 'max_part_gb': '17'}).status_code == 422
+
+
+def test_single_encode_delivery_choice_and_faq_are_explicit():
+    html = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    assert 'name="burn_after_translation"> 审校后自动生成带字幕视频' in html
+    assert '一次完成精确裁切和硬字幕编码' in html
+    assert '不能当作准确片段下载或预览' in html
+    assert '不代表总耗时已达到五分之一' in html
+
+
+def test_url_delivery_intent_is_explicit_and_requires_video(api_client):
+    client, _, _ = api_client
+    form = {'url': 'https://www.youtube.com/watch?v=abcdefghijk', 'reference_strategy': 'youtube',
+        'burn_after_translation': 'true', 'clip_start': '00:07.370', 'clip_end': '00:13.210'}
+    response = client.post('/api/jobs/from-url', data=form)
+    assert response.status_code == 200
+    assert response.json()['options']['burn_after_translation'] is True
+    assert response.json()['options']['media_preparation'] == 'compressed-range-v1'
+    response = client.post('/api/jobs/from-url', data={**form, 'download_video': 'false'})
+    assert response.status_code == 422
+    response = client.post('/api/jobs/from-url', data={**form, 'burn_after_translation': 'false'})
+    assert response.status_code == 200
+    assert 'media_preparation' not in response.json()['options']
+
+
 class FakeCredentialStore:
     def __init__(self):
         self.secret = ""
@@ -89,6 +181,7 @@ def api_client(tmp_path, monkeypatch):
         assert response.status_code == 200
         assert response.json()["csrf_token"] == csrf_token
         client.headers["X-Subtitle-CSRF"] = csrf_token
+        client.headers["X-Subtitle-Proof"] = response.json()["proof_token"]
         yield client, manager, root
 
 
@@ -102,6 +195,120 @@ def _create_ready_job(client):
     )
     assert response.status_code == 200
     return response.json()
+
+
+def test_flow_storage_preflight_records_failed_peak(api_client, monkeypatch):
+    from web.storage_preflight import StorageEstimate, StoragePreflightError
+    client, manager, root = api_client
+    job = _create_ready_job(client)
+    monkeypatch.setattr(jobs_module, 'MAX_JOB_DISK_BYTES', 1024)
+    monkeypatch.setattr(manager, '_runtime_disk_free', lambda: 1024**3)
+    with pytest.raises(StoragePreflightError):
+        manager._storage_preflight(job['id'], 0, StorageEstimate('download', 600, 1200, 'metadata'))
+    report = manager.get(job['id'])['storage_preflight']
+    assert report['status'] == 'blocked'
+    assert report['error_code'] == 'disk_budget_insufficient'
+    assert report['additional_bytes'] == 1200
+
+
+def test_flow_missing_translation_preserves_actionable_ids(api_client, monkeypatch):
+    import sys
+    import types
+    client, manager, root = api_client
+    job = _create_ready_job(client)
+    stored = manager._load(job['id'])
+    stored.update(status='queued', generation=0)
+    manager._save(stored)
+    monkeypatch.setattr(manager, '_ensure_config_snapshot', lambda *args: root)
+    def run_long_video(**kwargs):
+        kwargs['progress_detail_callback']({'processed': 124, 'successful': 123, 'failed': 1, 'pending': 0, 'total': 124})
+        kwargs['diagnostic_callback']({'stage': 'round1', 'batch_id': '5', 'missing_ids': [159], 'retry_action': 'check_source_then_resume', 'error_code': 'translation_incomplete', 'raw_response': 'private'})
+        return 1
+    monkeypatch.setitem(sys.modules, 'pipeline.long_video', types.SimpleNamespace(run_long_video=run_long_video))
+    manager._run_attempt.__wrapped__(manager, job['id'], '', 0)
+    failed = manager.get(job['id'])
+    assert failed['status'] == 'failed'
+    assert failed['error_code'] == 'translation_incomplete'
+    assert failed['diagnostic']['missing_ids'] == [159]
+    assert failed['progress']['successful'] == 123
+    assert 'raw_response' not in json.dumps(failed)
+
+
+def test_flow_cleanup_preview_api_checks_fingerprint(api_client):
+    client, manager, root = api_client
+    job = _create_ready_job(client)
+    folder = root / job['id']
+    video = folder / 'source.mp4'
+    video.write_bytes(b'original')
+    stored = manager._load(job['id'])
+    stored['artifacts']['video'] = str(video)
+    manager._save(stored)
+    preview = client.get(f"/api/jobs/{job['id']}/cleanup/video/preview")
+    assert preview.status_code == 200
+    video.write_bytes(b'changed')
+    response = client.post(f"/api/jobs/{job['id']}/cleanup/video", json={'preview_fingerprint': preview.json()['fingerprint']})
+    assert response.status_code == 422
+    assert video.read_bytes() == b'changed'
+
+
+def test_flow_current_round1_failure_wins_over_old_round2(tmp_path):
+    output = tmp_path / 'final.zh.srt'
+    for stage, code in [('round1', 'batch_processing_error'), ('round2', 'authentication_error')]:
+        path = tmp_path / f'final.{stage}.zh.srt.manifest.json'
+        path.write_text(json.dumps({'batches': {'0': {'state': 'failed', 'error_code': code}}}), encoding='utf-8')
+    assert jobs_module.JobManager._pipeline_failure_fields(output)['error_code'] == 'batch_processing_error'
+
+
+def test_flow_queue_clears_previous_missing_ids(api_client):
+    client, manager, root = api_client
+    job = _create_ready_job(client)
+    stored = manager._load(job['id'])
+    stored.update(status='failed', diagnostic={'stage': 'round1', 'batch_id': '5', 'missing_ids': [159], 'retry_action': 'check_source_then_resume'})
+    manager._save(stored)
+    manager.start_translation(job['id'], '', translation_options={'dry_run': True, 'model': 'synthetic'})
+    assert manager.get(job['id'])['diagnostic'] is None
+
+
+def test_review_fix_faq_explains_actual_recovery_and_privacy():
+    page = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    for explanation in [
+        '重复启动不会打开旧地址', '页面连接凭据仅保存在页面内存',
+        '旧实例记录未清理', 'Windows 进程查询受限',
+        '启动失败时窗口会保留报错', 'stop_workbench.bat',
+        '补充 API Key 后仍从已完成批次恢复', '视频文件仍在任务目录',
+        '相同游戏、相同语言对', '相关句子的参考示例',
+        '全局翻译记忆、其他任务快照及外部备份不会随任务删除',
+        '已另存到任务目录外的视频和封面不会随任务删除',
+        '额外的审校目录、备份和样片需要单独清理',
+        '重新点击下载', '不代表运行中的硬性磁盘配额',
+        'provider_session_required', 'enable_thinking', 'privacy_inventory.py',
+        'reasoning_effort=none', 'low</code> 仍会推理',
+        '旧兼容缓存不会跳过这个探测', '不把降级成功误报为关闭思考已生效',
+        '本批待译原文与只读上下文分成两个区块',
+        '从提交链接到可下载带字幕视频',
+        '旧任务没有完整记录时显示未记录，不填零',
+        '完整哈希、时间绑定和证据来源仍留在本地',
+        '旧任务续跑沿用原有输出布局', '输出 ID 齐全不代表语义正确',
+        'disk_budget_exceeded', '每 0.5 秒', '视频临时产物会保留',
+        '空间上限统计整个 download 目录', '合并峰值可能接近素材大小的两倍',
+        'SUBTITLE_MAX_JOB_DISK_BYTES', '重新启动才生效', '20 GiB',
+        '不要为腾空间删除未合并完成的原始分片',
+        '百分比按成功批次计算', '失败任务不会显示 100% 完成',
+        'translation_incomplete', '缺失字幕编号', 'source-changes.json',
+        'SUBTITLE_TASK_ROOT', 'disk_budget_insufficient', 'disk_space_insufficient',
+        'disk_space_unknown', '不会自动迁移旧任务', '需核对信号 0',
+        '具体删除文件', '要求重新预览', '缺少 ID 时不会把漏译结果当作成品',
+        '英语缩写的撇号不作为人名候选的起始边界', '受影响的句子会重新翻译',
+        'we can 不会改成 Weapon', 'you do 不会改成 Youhu',
+        '另存修正副本', '以实际画面核对专名',
+        '引号里的普通对白', '专名组合未确认', '普通窗户',
+        '抽卡“没抽到”与“没有尝试抽”不同', '不会重写旧任务的已付费批次',
+        '亲属称谓性别未确认', '不自动猜性别',
+        '日语片假名近似读音', '这两类未确认提示即使模型很有把握',
+    ]:
+        assert explanation in page
+    assert '新任务也只在英文证据完全一致' not in page
+    assert '重复双击启动器会重新打开现有页面' not in page
 
 
 def _create_failed_formal_job(client, *, base_url="https://first.example/v1"):
@@ -290,13 +497,18 @@ def test_local_api_requires_single_use_launcher_session(tmp_path, monkeypatch):
         )
         assert accepted.status_code == 200
         assert accepted.headers["cache-control"] == "no-store"
-        assert accepted.json() == {"ok": True, "csrf_token": csrf_token}
+        assert accepted.json()["csrf_token"] == csrf_token
+        assert len(accepted.json()["proof_token"]) >= 32
         cookie = accepted.headers["set-cookie"]
         assert "HttpOnly" in cookie
         assert "SameSite=strict" in cookie
         assert session_token not in accepted.text
         assert bootstrap_token not in accepted.text
         status = unauthenticated.get("/api/session")
+        assert status.status_code == 401
+        status = unauthenticated.get("/api/session", headers={
+            "X-Subtitle-Proof": accepted.json()["proof_token"],
+        })
         assert status.status_code == 200
         assert status.json()["csrf_token"] == csrf_token
 
@@ -401,18 +613,6 @@ def test_url_view_is_allowlisted_before_navigation_dom_lookup():
     assert 'document.querySelector(`.nav[data-view="${view}"]`)' not in app_script
 
 
-def test_three_ux_controls_keep_delivery_gate_and_quality_flow():
-    page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
-    script = (WEB_ROOT / "static" / "app.js").read_text(encoding="utf-8")
-    assert page.count('name="api_key_storage"') == 2
-    assert "仅本次程序会话" in page
-    assert "安全保存到此 Windows 用户" in page
-    assert "中文字幕预览与下载" in script
-    assert "item.review_required" in script
-    assert "处理 ${metricNumber(unresolvedReviewCount)} 条必审风险" in script
-    assert "下载自动版字幕（尚未完成审校）" in script
-
-
 def test_api_key_uses_backend_secure_storage_without_browser_persistence():
     page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
     app_script = (WEB_ROOT / "static" / "app.js").read_text(encoding="utf-8")
@@ -446,7 +646,7 @@ def test_workbench_documents_person_name_review_and_whisper_permissions():
     assert "为什么辅助英文已经识别出人名，却没有进入人工审校？" in page
     assert "所有有效英文证据" in page
     assert "WinError 5：拒绝访问" in page
-    assert "确实译错或疑似未知人名时才调用 Round 2" in page
+    assert "确实译错或疑似未知人名时保留风险，可按需调用 Round 2 提供建议" in page
 
 
 def test_workbench_keeps_source_language_copy_and_upload_validation_in_sync():
@@ -481,10 +681,8 @@ def test_workbench_blocks_primary_delivery_until_required_review_is_clear():
     page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
     app_script = (WEB_ROOT / "static" / "app.js").read_text(encoding="utf-8")
 
-    assert "翻译完成后在哪里预览和下载中文字幕？" in page
-    assert "自动字幕还不能作为可交付版本" in page
-    assert "必审项清零后交付" in page
-    assert "有必审风险时先确认或修正" in page
+    assert "为什么自动字幕已生成，主按钮却要求先审校？" in page
+    assert "自动流程完成不等于可以安全交付" in page
     assert "处理必审风险" in app_script
     assert "下载自动版字幕（尚未完成审校）" in app_script
     assert "下载可交付中文字幕" in app_script
@@ -538,30 +736,42 @@ def test_workbench_preserves_visual_identity_without_template_motion():
     page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
     styles = (WEB_ROOT / "static" / "app.css").read_text(encoding="utf-8")
 
-    assert "app.css?v=20260923-three-ux-css27" in page
+    assert "app.css?v=20261015-timing-v49" in page
     assert "--ease-authored: cubic-bezier(.16, 1, .3, 1)" in styles
     assert "animation: phoebe-float 7s ease-in-out infinite" in styles
     assert "animation: toast-in .22s var(--ease-authored)" in styles
     assert "Calm operating refinement" not in styles
+    assert "最近任务区域在悬停、点击和聚焦时保持原尺寸与位置" in page
 
 
 def test_workbench_explains_context_memory_and_requires_explicit_reuse():
     page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
     app_script = (WEB_ROOT / "static" / "app.js").read_text(encoding="utf-8")
 
-    assert "app.js?v=20260923-three-ux-v33" in page
+    assert "app.js?v=20261028-followup-q32" in page
     assert "生成交付文件" in page
     assert 'id="session-recovery"' in page
     assert '会话已失效' in page
     assert '不会自动重放' in page
-    assert 'workbench-core.js?v=20260921-core4' in page
+    assert 'workbench-core.js?v=20260930-possession-core6' in page
     assert "打开当前任务目录" in page
     assert "为什么跨好几条字幕的半句话更容易译顺了？" in page
     assert "前后六条局部证据、最近十二条对话记忆" in page
     assert "人工修改会不会自动影响以后的字幕？" in page
-    assert "以后遇到完全相同的英文时，优先沿用这版" in page
+    assert "相关句子的参考示例" in page
     assert "data-memory-approve" in app_script
     assert "remember_for_future" in app_script
+
+
+def test_workbench_explains_source_backed_semantic_manual_hints():
+    page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
+    app_script = (WEB_ROOT / "static" / "app.js").read_text(encoding="utf-8")
+    assert '为什么抽卡、指令或人物关系还需要人工核对？' in page
+    assert '原文证据片段' in page
+    assert '即使模型高置信 keep，仍需人工确认' in page
+    assert '没有提示不代表语义全部正确' in page
+    for reason in ('gacha_attempt_ambiguous','imperative_mood_changed','possessive_relation_unverified'):
+        assert reason in app_script
 
 
 def test_workbench_explains_technical_file_organization_without_deletion():
@@ -572,7 +782,7 @@ def test_workbench_explains_technical_file_organization_without_deletion():
     assert "只保留最终字幕、已审校字幕、视频和封面" in app_script
     assert "英文来源、Whisper、Round 1/2、断点、风险记录、配置和证据目录" in app_script
     assert "过程文件" in app_script
-    assert "怎么把下载目录整理得更清爽？" in page
+    assert "怎么整理下载目录，或处理 disk_budget_exceeded？" in page
     assert "final.reviewed.zh.srt" in page
     assert "视频和封面" in page
 
@@ -631,6 +841,8 @@ def test_workbench_documents_model_pricing_scope_without_recommendations():
     assert "页面上的模型费用是怎样估算的？" in page
     assert "按未命中缓存保守计算" in page
     assert "实际扣费仍以接口供应商账单为准" in page
+    assert "未知不等于零费用" in page
+    assert "并非供应商当前报价" in page
     assert "deepseek-v4" not in page
     assert "官方价估算" in app_script
     assert "暂不估算" in app_script
@@ -696,6 +908,60 @@ def test_workbench_exposes_youtube_cookie_authentication():
     assert "form?.delete('youtube_cookies_text')" in app_script
 
 
+def test_partial_response_faq_describes_reuse_boundary():
+    page = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    for text in ('显式编号属于本批、唯一且顺序正确', '补请求前先保存已完成条目',
+                 '格式歧义仍整批重试', '编号正确不代表语义正确'):
+        assert text in page
+    assert '空白编号仍视为未译' in page
+    assert '最后一轮逐条补译' in page
+    assert '本条原文提到Discord或YouTube' in page
+    assert '漏掉couldn’t、can’t、won’t等否定缩写' in page
+
+
+def test_source_term_scope_and_ai_batch_edit_faq():
+    page = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    for text in ('词库命中不代表当前句一定在说游戏术语', '旧任务续跑保留已付费提示版本',
+                 '该入口仅供已授权AI调用', '整批不会部分保存',
+                 'AI批量修正不写翻译记忆', '不解除其他未解决风险',
+                 '仅重做实际变化段', '旧视频不能作为当前版本下载',
+                 'AI批修与首次导出使用相同的标点规范和长句拆分',
+                 '已完成视频不会自动重编码',
+                 '首次导出与AI批修保留问号、感叹号和省略号',
+                 '切分不截断网址', '长网址可能整条显示'):
+        assert text in page
+
+
+def test_offline_ai_review_faq_keeps_actual_approval_and_uncertainty():
+    page = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    for text in ('离线批量审校工具', '覆盖未标风险的字幕', '修改项再由独立AI复核',
+                 'Codex明确批准后才准备提交', '不能只改版本号续用旧结论',
+                 '工具本身不调用模型、不提交修正、不解除风险', '覆盖完整也不代表译文全部正确',
+                 '整理AI批量复核与待来源项', '首译墙钟时间的15%',
+                 '未选字幕没有获得质量确认', '仍逐句绑定原文和时间',
+                 '已处理风险不重新加入待办', '提示项不占用复核预算'):
+        assert text in page
+    assert '文件整理后会回读任务已保存的首译墙钟' in page
+
+
+def test_q30_metadata_signin_faq_preserves_privacy_and_does_not_guess_from_titles():
+    page=(WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    for text in ('范围和空间预检同样保留明确的登录验证原因',
+                 '视频标题不会作为登录验证依据',
+                 '失败诊断不包含下载地址或凭据',
+                 '空间预检已经明确要求登录时会停止，不再重复匿名请求'):
+        assert text in page
+
+
+def test_q29_youtube_signin_help_explains_exact_cause_and_recovery():
+    page=(WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    for text in ('字幕或视频下载明确出现 Sign in to confirm',
+                 '单独的 403 或解签失败不能证明需要登录',
+                 '完成网站要求的验证并确认能播放', '读取前需要您明确选择',
+                 '不需要更换翻译 API Key', '已完成的翻译批次保留'):
+        assert text in page
+
+
 def test_workbench_has_searchable_usage_and_faq_pages():
     page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
     app_script = (WEB_ROOT / "static" / "app.js").read_text(encoding="utf-8")
@@ -714,13 +980,17 @@ def test_workbench_has_searchable_usage_and_faq_pages():
     # source_unreliable / job_state），并把过期的“52 个常见问题”占位改为真实条数
     # 2026-09-04：+3 条下载韧性提示（自动降级 / 会话不匹配匿名重试 / ffmpeg 本地合并）
     # 2026-09-06 P1/P2：+2 条（未翻译英文句说明 / 补充第二源操作）；quota 条目改写覆盖订阅限额（429 GoUsageLimitError）
-    assert page.count('class="faq-item"') == 66
-    assert "66 个常见问题" in page
+    # 2026-10-01：新增语义人工提示的现象、原因和处理步骤。
+    assert page.count('class="faq-item"') == 84
+    assert "系统找不到指定的路径" in page
+    assert "project_files/subtitle_pipeline/start_web.bat" in page
+    assert "PhoebeSubtitleLab/APIKey/v2" in page
+    assert "旧版无地址绑定的凭据不会自动用于请求" in page
+    assert "84 个常见问题" in page
     assert "命令行试运行异常" in page
     assert "UnicodeEncodeError" in page
     assert "跨盘上传失败" in page
     assert "WinError 17" in page
-    assert "仅本次程序会话" in page
     assert "当前清晰度不可用，已自动降级重试" in page
     assert "YouTube 会话不匹配，已改用匿名方式重试" in page
     assert "yt-dlp 合并异常，已改用 ffmpeg 本地合并" in page
@@ -740,11 +1010,10 @@ def test_workbench_has_searchable_usage_and_faq_pages():
     assert "正确名字本身不是付费 Round 2 的理由" in page
     assert "日语字幕里的假名人名或地名没有命中术语库怎么办？" in page
     assert "同一个日语专名会同时收录汉字表记和假名读音" in page
-    assert "低置信中文候选" in page
-    assert "仍会留在“待我处理”" in page
-    assert "不会标成已解决" in page
-    assert "实体风险没有被实际修正" in page
-    assert "相邻字幕会作为只读语境交给 Reviewer" in page
+    assert "未经证实的改写兜底" in page
+    assert "模型 keep 不等于已确认" in page
+    assert "不自动覆盖首轮" in page
+    assert "连读相邻原文和中文" in page
     assert 'id="source-language"' in page
     assert 'id="prompt-source-language"' in page
     assert 'data-help-action="download-options"' in page
@@ -768,8 +1037,8 @@ def test_workbench_has_searchable_usage_and_faq_pages():
     assert 'href="/review/english"' not in page
     assert "review-batch-callout" not in page
     assert ".review-batch-callout" not in styles
-    assert "无关重写" in page
-    assert "旧任务" in page and "重新运行" in page
+    assert "原文片段存在只证明定位正确" in page
+    assert "不会自动改写已有成品" in page
     assert "任务详情里的五个标签怎样切换？" in page
     assert "按左、右方向键切换相邻标签" in page
     assert "按 <kbd>Home</kbd> 跳到 Overview" in page
@@ -1896,43 +2165,13 @@ def test_user_settings_api_persists_non_secrets_without_returning_key(api_client
     assert "workflow_mode" not in raw
 
 
-def test_session_api_key_is_not_persisted_by_settings_or_start(api_client):
-    client, manager, root = api_client
-    response = client.put("/api/user-settings", json={
-        "api_key": "session-secret", "api_key_storage": "session",
-        "base_url": "https://api.example.test/v1", "model": "test-model",
-    })
-    assert response.status_code == 200
-    assert response.json()["api_key_persistence"] == "session"
-    assert client.put("/api/user-settings", json={
-        "api_key": "x", "api_key_storage": "unknown",
-    }).status_code == 422
-    created = _create_ready_job(client)
-    started = client.post(f"/api/jobs/{created['id']}/start", data={})
-    assert started.status_code == 200
-    assert manager.secrets[created["id"]] == "session-secret"
-    assert "session-secret" not in (root.parent / "settings.json").read_text(encoding="utf-8")
-    assert "session-secret" not in (root / created["id"] / "job.json").read_text(encoding="utf-8")
-
-
-def test_start_form_can_use_session_key_without_secure_write(api_client):
-    client, manager, root = api_client
-    created = _create_ready_job(client)
-    response = client.post(f"/api/jobs/{created['id']}/start", data={
-        "model": "test-model", "base_url": "https://api.example.test/v1",
-        "api_key": "form-session-secret", "api_key_storage": "session",
-    })
-    assert response.status_code == 200
-    assert manager.secrets[created["id"]] == "form-session-secret"
-    public = client.get("/api/user-settings").json()
-    assert public["api_key_persistence"] == "session"
-    assert "form-session-secret" not in (root.parent / "settings.json").read_text(encoding="utf-8")
-
-
 def test_user_settings_api_deletes_saved_api_key(api_client):
     client, _, _ = api_client
     saved = client.put(
-        "/api/user-settings", json={"api_key": "saved-api-secret"}
+        "/api/user-settings", json={
+            "base_url": "https://api.example.test/v1",
+            "api_key": "saved-api-secret",
+        }
     )
     assert saved.status_code == 200
     assert saved.json()["api_key_configured"] is True
@@ -1942,27 +2181,6 @@ def test_user_settings_api_deletes_saved_api_key(api_client):
     assert deleted.status_code == 200
     assert deleted.json()["api_key_configured"] is False
     assert "saved-api-secret" not in deleted.text
-
-
-def test_subtitle_preview_returns_eight_cues_from_registered_final_srt(api_client):
-    client, manager, root = api_client
-    created = _create_ready_job(client)
-    job_id = created["id"]
-    path = root / job_id / "final.zh.srt"
-    path.write_text("\n\n".join(
-        f"{index}\n00:00:{index:02d},000 --> 00:00:{index+1:02d},000\n第{index}句"
-        for index in range(1, 11)
-    ), encoding="utf-8")
-    job = manager.get(job_id)
-    job["artifacts"]["final.zh.srt"] = "final.zh.srt"
-    manager._save(job)
-
-    response = client.get(f"/api/jobs/{job_id}/subtitle-preview/final.zh.srt")
-    assert response.status_code == 200
-    assert response.json()["total"] == 10
-    assert len(response.json()["cues"]) == 8
-    assert response.json()["cues"][0]["text"] == "第1句"
-    assert client.get(f"/api/jobs/{job_id}/subtitle-preview/job.json").status_code == 404
 
 
 def test_url_creation_saves_and_snapshots_api_configuration(api_client):
@@ -2001,6 +2219,121 @@ def test_url_creation_saves_and_snapshots_api_configuration(api_client):
     assert public_settings["model"] == "chosen-model"
     assert public_settings["api_key_configured"] is True
     assert "saved-api-secret" not in json.dumps(public_settings)
+
+
+@pytest.mark.parametrize('language', ['en', 'ja', 'ko'])
+def test_url_range_is_saved_as_numeric_original_coordinates(api_client, language):
+    client, manager, _ = api_client
+    response = client.post('/api/jobs/from-url', data={
+        'url':'https://www.youtube.com/watch?v=abcdefghijk',
+        'source_language':language,'reference_strategy':'youtube',
+        'download_video':'false','clip_start':'01:08:00','clip_end':'01:12:00.125',
+    })
+    assert response.status_code == 200
+    options=response.json()['options']
+    assert options['clip_start_ms']==4080000
+    assert options['clip_end_ms']==4320125
+    assert options['clip_enabled'] is True
+    assert 'clip_start' not in options
+    assert manager._download_stage_config(response.json())['range']['clip_start_ms']==4080000
+
+
+@pytest.mark.parametrize('start,end', [('-01:00',''),('01:60:00',''),('00:03','00:02'),('00:01','00:01')])
+def test_url_rejects_invalid_ranges_before_creating_job(api_client,start,end):
+    client,manager,_=api_client
+    response=client.post('/api/jobs/from-url',data={'url':'https://www.youtube.com/watch?v=abcdefghijk',
+        'reference_strategy':'youtube','download_video':'false','clip_start':start,'clip_end':end})
+    assert response.status_code==422
+    assert manager.list()==[]
+
+
+def test_new_url_job_tracks_observed_submission_without_claiming_video_ready(api_client, monkeypatch):
+    client, manager, _ = api_client
+    monkeypatch.setattr(manager, '_submit', lambda *_args: None)
+    response = client.post('/api/jobs/from-url', data={
+        'url': 'https://www.youtube.com/watch?v=abcdefghijk',
+        'reference_strategy': 'youtube', 'download_video': 'false'})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload['delivery_timing']['submitted_at'] == payload['created_at']
+    assert payload['delivery_metrics']['objective'] == 'downloadable_burned_video'
+    assert payload['delivery_metrics']['measurement_status'] == 'pending'
+    assert not payload['delivery_metrics']['video_ready']
+    stored = manager._load(payload['id'])
+    assert stored['delivery_timing'] == payload['delivery_timing']
+    assert 'delivery_metrics' not in stored  # Derived fields must not be persisted.
+
+
+def test_delivery_timing_faq_explains_first_permission_observation():
+    page = (WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    assert '首次实际通过下载许可检查' in page
+    assert '首次观测时间' in page
+    assert '编码结束时间不能代替' in page
+
+
+def test_semantic_faq_explains_false_positives_and_rejected_prompt_default():
+    page = (WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    assert '“车站”不按站姿处理' in page
+    assert '原文已有的原因或目的' in page
+    assert '提示词对照发现退步时继续使用原默认方案' in page
+
+
+def test_range_faq_and_form_explain_export_timeline():
+    page=(WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    assert 'name="clip_start"' in page and 'name="clip_end"' in page
+    assert 'final.reviewed.clip.zh.srt' in page
+    assert '结束留空到结尾' in page and '范围内无字幕' in page
+    assert '原视频时间轴' in page and '精确切点可能需要重编码' in page
+
+
+def test_task_evidence_api_binds_source_without_mutating_it(api_client):
+    client, manager, _ = api_client
+    job = _create_ready_job(client)
+    stored = manager._load(job['id'])
+    path = manager._safe_job_path(job['id'], stored['inputs'].get('primary_srt') or stored['inputs']['capcut_en'])
+    before = path.read_bytes()
+    response = client.put(f"/api/jobs/{job['id']}/task-evidence", json={
+        'schema_version':1,'language':'en','terms':[
+            {'source':'Hello','target':'你好','source_quote':'Hello','confirmed':True,
+             'evidence_quote':'Hello means 你好 in this greeting.','evidence_uri':'https://example.test/proof'},
+            {'source':'Unknown','target':'待核对','confirmed':False}], 'source_patches':[]})
+    assert response.status_code == 200
+    summary = response.json()['task_evidence_summary']
+    assert summary['confirmed_terms'] == 1 and summary['pending_terms'] == 1
+    assert summary['human_gold'] is False
+    assert path.read_bytes() == before
+    assert manager._load(job['id'])['options']['task_evidence_sha256']
+
+
+def test_task_evidence_api_refuses_mismatched_quote_and_running_job(api_client):
+    client, manager, _ = api_client
+    job = _create_ready_job(client)
+    payload={'terms':[{'source':'Missing','target':'错误名字','source_quote':'Missing',
+        'confirmed':True,'evidence_quote':'Missing alias','evidence_uri':'https://example.test/proof'}]}
+    response=client.put(f"/api/jobs/{job['id']}/task-evidence",json=payload)
+    assert response.status_code == 422
+    assert 'task_evidence' not in manager._load(job['id']).get('artifacts',{})
+    stored=manager._load(job['id']);stored['status']='running';manager._save(stored)
+    payload['terms'][0].update(source='Hello',source_quote='Hello')
+    response=client.put(f"/api/jobs/{job['id']}/task-evidence",json=payload)
+    assert response.status_code == 422
+    assert 'task_evidence' not in manager._load(job['id']).get('artifacts',{})
+
+
+def test_task_evidence_faq_and_upload_use_bound_source_and_json_header():
+    page=(WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    script=(WEB_ROOT/'static/app.js').read_text(encoding='utf-8')
+    assert '当前原句' in page and '全局词库或翻译记忆' in page
+    assert '本任务术语与原文证据' in script
+    assert "headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)" in script
+
+
+def test_worker_heartbeat_and_unknown_actual_usage_are_explained():
+    page = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    script = (WEB_ROOT / 'static/app.js').read_text(encoding='utf-8')
+    assert '心跳只表示本机监控活着' in page and '重试视频' in page
+    assert "value == null ? '未报告'" in script
+    assert '等待时间已经包含在请求耗时中' in script
 
 
 def test_uploaded_srt_job_inherits_saved_non_secret_configuration(api_client):
@@ -2050,13 +2383,21 @@ def test_start_and_retry_reuse_secure_api_key_without_resubmission(api_client):
     reset = client.post(f"/api/jobs/{created['id']}/force-reset")
     assert reset.status_code == 200
     assert created["id"] not in manager.secrets
-    retried = client.post(
+    rejected = client.post(
         f"/api/jobs/{created['id']}/retry",
         data={"model": "replacement-model",
               "base_url": "https://replacement.example/v1"},
     )
+    assert rejected.status_code == 422
+    assert created["id"] not in manager.secrets
+    retried = client.post(
+        f"/api/jobs/{created['id']}/retry",
+        data={"model": "replacement-model",
+              "base_url": "https://replacement.example/v1",
+              "api_key": "replacement-key"},
+    )
     assert retried.status_code == 200
-    assert manager.secrets[created["id"]] == "saved-api-secret"
+    assert manager.secrets[created["id"]] == "replacement-key"
     reusable = client.get("/api/user-settings").json()
     assert reusable["model"] == "replacement-model"
     assert reusable["base_url"] == "https://replacement.example/v1"
@@ -2106,6 +2447,86 @@ def test_legacy_waiting_job_can_continue_with_automatic_source(api_client, monke
     assert calls == ["legacy-waiting"]
 
 
+@pytest.mark.parametrize("stale_audit", [False, True])
+def test_clip_boundary_review_requires_verified_source(api_client, monkeypatch, stale_audit):
+    from pipeline.parser.srt_parser import parse_srt
+    from pipeline.video_range import boundary_audit_path, write_range_srt
+
+    client, manager, _ = api_client
+    job = manager.create_from_url("https://www.youtube.com/watch?v=abcdefghijk", {
+        "reference_strategy": "youtube", "download_video": False, "download_thumbnail": False,
+        "clip_enabled": True, "clip_start_ms": 1500, "clip_end_ms": 4000,
+    })
+    workspace = Path(job["workspace"])
+    full = workspace / "full.srt"
+    text = "Who are you? Dude, you get to see more"
+    full.write_text(f"1\n00:00:01,000 --> 00:00:03,000\n{text}\n", encoding="utf-8")
+    bindings = workspace / "words.json"
+    bindings.write_text(json.dumps({"events": [{
+        "start_ms": 1000, "end_ms": 3000, "event_index": 335, "text": text,
+        "words": [{"start_ms": 1000, "end_ms": 1700, "text": "Who are you?"},
+                  {"start_ms": 1700, "end_ms": 3000, "text": " Dude, you get to see more"}],
+    }]}), encoding="utf-8")
+    ranged = write_range_srt(full, workspace / "range.en.srt", job["options"], word_bindings_path=bindings)
+    audit = boundary_audit_path(ranged)
+    if stale_audit:
+        ranged.write_text(ranged.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    monkeypatch.setattr("web.downloads.run_download", lambda *args, **kwargs: {"youtube_source": str(ranged)})
+    manager._run_download(job["id"], "", job["generation"])
+
+    url = f'/api/jobs/{job["id"]}'
+    state = client.get(url).json()
+    assert state["status"] == "waiting_capcut"
+    assert state["artifacts"]["source_boundary_audit"] == audit.name
+    assert state["source_preflight"]["boundary"]["binding_verified"] is not stale_audit
+    assert parse_srt(str(ranged))[0].text == text
+    assert client.get(url + "/artifacts/source_boundary_audit").json()["boundary_cues"][0]["event_index"] == 335
+    assert client.post(url + "/continue-with-automatic-source").status_code == 422
+    assert client.post(url + "/start").status_code == 422
+
+    def upload(srt):
+        return client.post(url + "/capcut", files={"capcut_en": ("reviewed.srt", srt, "application/x-subrip")})
+
+    assert upload(SRT).status_code == 422
+    reviewed = b"1\n00:00:01,700 --> 00:00:03,000\nDude, you get to see more\n"
+    response = upload(reviewed)
+    assert response.status_code == 200, response.text
+    state = response.json()
+    assert state["status"] == "ready_for_translation"
+    assert state["source_preflight"]["boundary"]["status"] == "confirmed"
+    assert state["inputs"]["primary_srt"] == state["inputs"]["secondary_srt"]
+    assert parse_srt(str(workspace / state["inputs"]["primary_srt"]))[0].text == "Dude, you get to see more"
+    assert parse_srt(str(ranged))[0].text == text
+    primary = workspace / state["inputs"]["primary_srt"]
+    selected_bytes = primary.read_bytes()
+    primary.write_bytes(selected_bytes + b"\n")
+    with pytest.raises(ValueError, match="已经核对"):
+        manager.start_translation(job["id"], "")
+    primary.write_bytes(selected_bytes)
+    assert manager.start_translation(job["id"], "", translation_options={
+        "model": "fixture-only", "dry_run": True,
+    })["status"] == "queued"
+
+    primary.write_bytes(selected_bytes + b"\n")
+    queued = manager.get(job["id"])
+    monkeypatch.setattr(manager, "_ensure_config_snapshot",
+                        lambda *args: pytest.fail("Changed cut source reached translation preparation"))
+    manager._run_attempt(job["id"], "", queued["generation"])
+    assert manager.get(job["id"])["error_code"] == "source_unreliable"
+    manifest = workspace / "final.round1.zh.srt.manifest.json"
+    manifest.write_bytes(b'{"frozen":"test-only"}')
+    with pytest.raises(ValueError, match="已经核对"):
+        manager.retry_failed(job["id"], "", restart=True)
+    assert manifest.read_bytes() == b'{"frozen":"test-only"}'
+
+
+def test_clip_boundary_review_faq():
+    page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
+    assert "原文待确认" in page and "裁切边界核对报告" in page
+    assert "原视频时间轴的已核对源语言 SRT" in page
+    assert page.count("首译默认同时翻译 3 批，最多 8 批") == 2
+
+
 def test_landing_page_describes_the_linear_flow_without_modes_or_model_advice():
     landing = (WEB_ROOT / "landing" / "index.html").read_text(encoding="utf-8")
 
@@ -2114,3 +2535,261 @@ def test_landing_page_describes_the_linear_flow_without_modes_or_model_advice():
     assert "快速模式" not in landing
     assert "高质量模式" not in landing
     assert "便宜模型" not in landing
+
+
+def test_saved_key_requires_an_endpoint_before_mutation(api_client):
+    client, _, _ = api_client
+    result = client.put("/api/user-settings", json={"api_key": "fake-key"})
+    assert result.status_code == 422
+    assert app_module.user_settings.credential_store.read() == ""
+
+
+@pytest.mark.parametrize("operation", ["start", "retry", "batch", "round2"])
+def test_old_job_does_not_use_new_provider_key(api_client, monkeypatch, operation):
+    client, manager, _ = api_client
+    job_id = _create_failed_formal_job(client, base_url="https://a.test/v1")
+    manager.secrets.pop(job_id, None)
+    saved = client.put("/api/user-settings", json={
+        "base_url": "https://b.test/v1", "api_key": "fake-b",
+    })
+    assert saved.status_code == 200
+    if operation == "round2":
+        def forbidden(*args, **kwargs):
+            pytest.fail("mismatched key must not reach the Round 2 translator")
+        monkeypatch.setattr(manager, "generate_round2_suggestion", forbidden)
+        response = client.post(f"/api/jobs/{job_id}/risks/synthetic/round2")
+    elif operation == "batch":
+        response = client.post("/api/jobs/batch-retry", json={"ids": [job_id]})
+    else:
+        response = client.post(f"/api/jobs/{job_id}/{operation}")
+    assert response.status_code == 422
+    assert job_id not in manager.secrets
+    assert "fake-b" not in response.text
+
+
+def test_retry_endpoint_change_cannot_reuse_cached_job_key(api_client):
+    client, manager, _ = api_client
+    job_id = _create_failed_formal_job(client, base_url="https://a.test/v1")
+    manager.secrets[job_id] = "original-key"
+    rejected = client.post(f"/api/jobs/{job_id}/retry", data={
+        "base_url": "https://b.test/v1",
+    })
+    assert rejected.status_code == 422
+    assert manager.get(job_id)["options"]["base_url"] == "https://a.test/v1"
+    accepted = client.post(f"/api/jobs/{job_id}/retry", data={
+        "base_url": "https://b.test/v1", "api_key": "fake-b",
+    })
+    assert accepted.status_code == 200
+    assert manager.secrets[job_id] == "fake-b"
+
+
+def test_session_start_does_not_persist_temporary_endpoint(api_client):
+    client, manager, _ = api_client
+    client.put("/api/user-settings", json={
+        "base_url": "https://a.test/v1", "model": "test-model", "api_key": "fake-a",
+    })
+    job = _create_ready_job(client)
+    started = client.post(f"/api/jobs/{job['id']}/start", data={
+        "base_url": "https://b.test/v1", "api_key": "fake-b", "api_key_storage": "session",
+    })
+    assert started.status_code == 200
+    assert manager.secrets[job["id"]] == "fake-b"
+    store = app_module.user_settings
+    restarted = UserSettingsStore(store.path, credential_store=store.credential_store)
+    assert restarted.get_public_settings()["base_url"] == "https://a.test/v1"
+    assert restarted.resolve_api_key() == "fake-a"
+    assert restarted.resolve_api_key(base_url="https://b.test/v1") == ""
+
+
+def test_faq_explains_semantic_review_guards():
+    from pathlib import Path
+    page = (Path(__file__).resolve().parents[1]/"web/index.html").read_text(encoding="utf-8")
+    assert "复核新添重复长片段" in page
+    assert "把单个人说成多人" in page
+    assert "无依据指定亲属性别" in page
+    assert "明确指玻璃窗" in page
+
+
+def test_quality_policy_faq_and_risk_ui_explain_application_authority():
+    page = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    script = (WEB_ROOT / 'static/app.js').read_text(encoding='utf-8')
+    for phrase in ('不再进行整批模型二审', '仅适用于列出的 ID',
+                   '原文片段存在只证明定位正确', '模型 keep 不等于已确认',
+                   '重复二审不能修复缺失依据', '不会自动改写已有成品',
+                   '含万、亿、million等倍率的数字只提示核对',
+                   '防止把1万美元改成10000万美元', '保留原译不等于已确认正确'):
+        assert phrase in page
+    for phrase in ('neighbor_before', 'neighbor_after', 'source_evidence_needed',
+                   '未自动覆盖首轮', '前句', '后句'):
+        assert phrase in script
+
+
+def test_source_unresolved_on_demand_review_returns_actionable_422_without_provider(api_client, monkeypatch):
+    from pipeline.translate import llm
+    client, manager, _ = api_client
+    job = _create_ready_job(client)
+    job['status'] = 'completed'
+    job['options'].update(base_url='https://provider.test/v1', model='test', dry_run=False)
+    manager._save(job)
+    monkeypatch.setattr(manager, 'risks', lambda job_id: [{
+        'key': 'number-risk', 'subtitle_id': 1, 'source_text': 'Unknown source',
+        'translated': '未知内容', 'reasons': ['number_mismatch']}, {
+        'key': 'source-unknown', 'subtitle_id': 1, 'source_text': 'Unknown source',
+        'translated': '未知内容', 'reasons': ['source_unresolved']}])
+    def forbidden(**kwargs):
+        pytest.fail('Source evidence must be requested before constructing a provider')
+    monkeypatch.setattr(llm, 'create_translator', forbidden)
+    response = client.post(f"/api/jobs/{job['id']}/risks/number-risk/round2", data={'api_key': 'test-only'})
+    assert response.status_code == 422
+    assert '原文尚未确认' in response.text and '先补充源字幕证据' in response.text
+
+
+def test_speed_faq_explains_source_conflicts_and_candidate_permissions():
+    page=(WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    for phrase in ('词级轨道缺失时继续用现有字幕','实际内容冲突需上传已确认主字幕',
+                   '候选片段仅供内部编码','最终审校和版本核对通过','字幕确实改变的段',
+                   '使用Cookie文件时','最后与字幕烧录一起编码',
+                   '重复片段通知不会重置正在编码的进度或替换其字幕',
+                   '若分P完成后登记失败','一致时复用已有分P',
+                   '旧版收据无法核实时保留旧文件并重新分P',
+                   '复用仍须通过当前字幕、必审项和下载许可检查',
+                   '若只调整单P体积上限','复用完整视频，仅重新分P',
+                   '分段边界变化时重新核验',
+                   '完整视频核验通过时，不再读取或修复中间编码段',
+                   '只有完整视频缺失或核验失败时'):
+        assert phrase in page
+
+
+def test_quality_repair_faq_explains_gpu_direction_and_media_end():
+    page = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    script = (WEB_ROOT / 'static/app.js').read_text(encoding='utf-8')
+    for phrase in ('短音频GPU依赖预检', '主语和动作方向', '堂表亲', '实际视频结束时间',
+                   '不能把普通近义词强制写成同一个术语', '原文起点已超出视频'):
+        assert phrase in page
+    for reason in ('subject_object_unverified', 'kinship_specificity_unverified', 'action_direction_unverified'):
+        assert reason in script
+
+
+def test_remaining_semantic_faq_preserves_manual_review_and_paid_prompts():
+    page = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    script = (WEB_ROOT / 'static/app.js').read_text(encoding='utf-8')
+    for phrase in ('那位的朋友', 'beneath', '不补站、坐、躺等姿态', '不猜成原因或目的',
+                   '未出现提示也不代表语义正确', 'keep 不能解除这些待核项', '旧任务续跑仍沿用已付费提示'):
+        assert phrase in page
+    for reason in ('spatial_relation_unverified', 'unsupported_detail_unverified', 'unfinished_clause_unverified'):
+        assert reason in script
+
+
+def test_phase_timing_faq_preserves_unknown_overlap_and_delivery_boundaries():
+    page = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    for phrase in ('查看分阶段耗时', '各行不可相加为交付总时间', '不是纯审校耗时',
+                   '试运行不记录真实执行区间', '不伪造实际编码时间',
+                   '记录不完整', '不解除必审项', 'balanced默认保留'):
+        assert phrase in page
+
+
+def test_real_validation_fix_faq_explains_source_and_retry_boundaries():
+    page=(WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    for phrase in ('不因含空格或连字符就当作官方专名','源词与目标词组合',
+                   '独立重试策略','旧任务续跑沿用旧策略','main one改成Minion',
+                   '付费任务的源输入已冻结','请用原代码快照续跑',
+                   '不是全部旧任务无缝迁移','既有缺首字母和粘连启发式仍存在'):
+        assert phrase in page
+
+
+def test_q23_download_recovery_faq_explains_timeouts_redirects_and_preserved_subtitles():
+    page=(WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    for phrase in ('连续90秒没有真实进展', 'FFmpeg输入读取等待上限为30秒',
+                   '重复日志不会延长期限', '子进程会随下载进程退出而结束',
+                   '最多跟随2次HTTPS', '不向跳转目标转发Cookie或Authorization',
+                   '本地中继探针不使用远端代理', '单独点击“重试视频”',
+                   '下载进程保护无法启动'):
+        assert phrase in page
+
+
+def test_q24_faq_explains_unknown_names_exact_memory_and_source_locations():
+    page=(WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    for phrase in ('未知名字没有新依据时不重复补译', '仍保留英文残留和待核风险',
+                   '完整单条原文一致', '不跨字幕拼接命中', '原文疑点定位',
+                   '只有已封存的q23到q24发行对', '旧任务缺策略字段沿用原行为'):
+        assert phrase in page
+
+
+def test_q25_faq_explains_same_track_pairing_and_timing_limits():
+    page=(WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    for phrase in ('与选中字幕同一轨的JSON3','手工en只配en','自动en-orig只配en-orig',
+                   '不拿另一轨替代','不保证逐词精确','同轨真实内容或时间冲突仍需核对'):
+        assert phrase in page
+
+
+def test_q26_faq_explains_probe_causes_and_stage_timing_scope():
+    page=(WEB_ROOT/'index.html').read_text(encoding='utf-8')
+    for phrase in ('先保留中继已报告的具体原因','不会把所有探测失败直接当成范围下载不支持',
+                   '不会保存签名网址或原始探测输出','字幕开始后旧下载计时仍会结束',
+                   '字幕素材准备包含本任务历史尝试','源视频只包含当前下载',
+                   '翻译和编码只包含当前字幕轮次','旧任务缺失的计时不猜测回填'):
+        assert phrase in page
+
+
+def test_source_report_is_registered_even_if_translation_fails(api_client,monkeypatch):
+    import sys,types
+    client,manager,root=api_client
+    job=_create_ready_job(client)
+    stored=manager._load(job['id']);stored.update(status='queued',generation=0,url='https://youtu.be/abcdefghijk')
+    manager._save(stored)
+    monkeypatch.setattr(manager,'_ensure_config_snapshot',lambda *args:root)
+    def run_long_video(**kwargs):
+        locator=kwargs['source_locator']
+        assert locator['source_url']=='https://youtu.be/abcdefghijk' and locator['generation']==0
+        report=Path(kwargs['output']).parent/'source-concerns.json'
+        report.write_text('{}',encoding='utf-8')
+        locator['report_ready_callback']([str(report)])
+        return 1
+    monkeypatch.setitem(sys.modules,'pipeline.long_video',types.SimpleNamespace(run_long_video=run_long_video))
+    manager._run_attempt.__wrapped__(manager,job['id'],'',0)
+    failed=manager.get(job['id'])
+    assert failed['status']=='failed'
+    assert 'source-concerns.json' in failed['artifacts']
+
+
+def test_q62_faq_documents_nvenc_parallel_keyboard_and_semantic_rules():
+    page = (WEB_ROOT / 'index.html').read_text(encoding='utf-8')
+    for phrase in (
+        'NVENC p3',
+        '并发硬编',
+        '句中问句丢失',
+        '说话人不确定语气丢失',
+        '无来源角色名补入',
+        '保存后焦点自动落到下一张待审卡片',
+        '<kbd>Esc</kbd>',
+        'P 听原声',
+        '<kbd>P</kbd>',
+        '480p 源片段',
+        '同卷硬链接零拷贝',
+        'built into 嵌入关系',
+        'Keep-Alive 连接池',
+        '0.75× 慢速',
+        '单句循环与实时译文叠显',
+        '最长批次优先（LPT）调度',
+        'わからない / 모르겠어',
+        'LLM_PROXY_BYPASS_DOMESTIC=off',
+        '叫什么来着',
+        'Wua/Weathering Wave',
+        '批量改译',
+        '不修改全局术语表或翻译记忆',
+        '实时显示当前待审命中条数',
+        '顶部搜索框支持按原文、译文、风险原因或 #字幕编号实时筛选风险卡',
+        'Lenai/Lunate → 琳奈',
+        '合并到单张审校卡',
+        'Piano music plays',
+        'Vesalia/Thesalia',
+        'Discord 纳入常见外部平台白名单',
+        '否定缩写词干',
+        'Imperator → 英白拉多',
+        'Tyrvine/Turvin → 提尔芬',
+        '作为必审项进入风险审校队列而不是直接导致整任务报错失败',
+        '避免跨 4 字切分边界误报',
+        '译成“但/却/而/反而”也不再误报条件丢失',
+    ):
+        assert phrase in page
+

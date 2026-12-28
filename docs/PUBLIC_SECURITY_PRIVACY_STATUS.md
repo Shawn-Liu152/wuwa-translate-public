@@ -1,32 +1,19 @@
 # 公开版安全与隐私状态
 
-> 截至 2026-09-23 的范围说明，不是完整安全审计报告，也不保证不存在未知漏洞。当前源码版本为 `0.2.0-beta.6`；公开可下载版本应以 GitHub Releases 中已核实的标签、资产和校验文件为准。
-
-Beta.6 的 [公开 Release](https://github.com/Shawn-Liu152/wuwa-translate-public/releases/tag/v0.2.0-beta.6) 已核对：标签指向 `17f5c08b083b3976c5f5f699d895ac92979fd156`，main 和标签 CI 均成功；便携 ZIP 及 `.sha256` 已上传，ZIP 的 GitHub 服务端 SHA-256 为 `594ff252ae105a40f85fffd9d3e499d7b54fe119f307ec139b496e1cd370546e`。这些发布核对不等于全面安全或隐私审计通过。
+> 截至 2026-12-28 的范围说明，不是完整安全审计报告，也不保证不存在未知漏洞。当前源码版本为 `0.2.0-beta.7`（对应内部已验收基线 `q79`）；公开可下载资产应以 GitHub Releases 中已核实的标签、资产和校验文件为准。
 
 ## 公开与私有边界
 
 | 项目 | 当前边界 |
 |---|---|
-| 仓库 | `wuwa-translate-public` 是单独创建、无原私有 Git 历史的公开仓库；原 `程序文件/subtitle_pipeline` 仍为私有，不能直接公开或推送其历史。 |
-| 许可 | 项目原创源码和文档使用 MIT；CPython、Deno、Python wheels、图片、游戏内容和商标须按各自权利与声明处理。 |
-| 数据 | 公开快照不含真实任务、个人翻译记忆、内部报告和 benchmark 语料；`data/translation_memory.json` 为供程序使用的空结构，`data/glossary.db` 为脱敏术语副本。历史私有数量见 `DATA_CONTRACT.md`，不代表公开版。 |
-| 运行产物 | 用户上传的 SRT、下载的字幕、翻译结果和任务状态在运行机器的 `download/<任务 ID>/` 下形成；用户应自行决定保留或删除。将 SRT 送往所配置的模型接口会向该服务商传送字幕与必要上下文。 |
-| API Key | 新输入的 Key 可选本次工作台会话或 Windows Credential Manager；会话 Key 关闭程序后失效，选择安全保存的 Key 属于当前 Windows 用户配置。页面不回显 Key 原文；使用远端模型仍需信任自己选择的接口服务商。 |
-| 基础便携包 | 不内置 FFmpeg、Whisper、CUDA、模型、用户任务、Cookie 或 Key；固定哈希依赖与具体资产清单以相应发布包的 manifest、`RUNTIME-COMPONENTS.json` 和 SHA-256 文件为准。 |
+| 仓库 | `wuwa-translate-public` 是单独创建、无原私有 Git 历史的公开仓库；原私有开发仓库继续保持 Private，不推送旧历史。 |
+| 许可 | 项目原创源码和文档采用 MIT（`LICENSE`）；CPython、Deno、Python wheels、UI 图片/桌宠素材、游戏内容和商标须按各自权利与声明处理（见 `THIRD-PARTY-NOTICES.md` 与 `ASSET-RIGHTS.json`）。 |
+| 数据 | 公开快照不含真实任务、个人翻译记忆、内部报告、测试截图和私有 benchmark 语料；`data/translation_memory.json` 为空结构（0 条记录），`data/glossary.db` 为经 `VACUUM` 清理未使用页且通过隐私扫描的脱敏术语副本。 |
+| 运行范围 | 本工具仅限本机 `127.0.0.1` 单用户运行，使用进程内随机临时会话令牌与显式 Origin/Host/CSRF 边界；严禁改绑 `0.0.0.0` 暴露至公网或不受信任局域网。 |
+| API Key | 新输入的 Key 可选仅本次会话或绑定完整 Base URL 后安全保存至 Windows Credential Manager；页面不回显 Key 原文，错误日志与任务文件统一脱敏。 |
+| 第三方组件 | 仓库与便携基础包均不捆绑商业字体、FFmpeg、Whisper、CUDA、模型权重、用户任务、Cookie 或 Key。 |
 
-## 已有证据及其限制
+## 本版公开前核验记录（0.2.0-beta.7）
 
-- 历史 `security_best_practices_report.md` 审的是原私有仓库的旧状态；其中“尚无 LICENSE”“仍为 Private”“没有 Release”不适用于现在的公开仓库。此前修复记录只能作为回归线索。
-- `KNOWN-ISSUES.md` 记录跨盘上传和非 UTF-8 CLI 输出的修复及当时隔离测试；它不是完整系统安全结论。
-- Beta.5 的三项交互调整和 beta.6 的文案校正在 `CHANGELOG.md` 中记录。Beta.6 文案的 96 项 Web API 定向测试在独立 `.git` 副本内通过；这不等于全量安全扫描或真实模型翻译验收。
-
-## 需要独立复查
-
-1. 完整公开 Git 历史、提交元数据、Actions 日志/资产、Releases ZIP 和文档是否泄露凭据、个人路径、真实字幕或私有报告；发现疑点时只在本机脱敏记录证据。
-2. 本机 Web 服务的会话、Origin/Host、CSRF、脚本注入、上传路径、跨盘/符号链接、任务文件访问、日志和异常脱敏边界。
-3. 模型 Base URL、代理与第三方数据流；会话 Key 与已保存 Key 的优先级、注销、进程退出和 Windows 账户隔离。
-4. 依赖锁、二进制来源/签名、便携包组成和第三方许可；审查第三方素材与游戏数据的再分发权。
-5. 在带独立 `.git` 的新隔离副本中运行所需测试，清空 `PYTHONPATH`，把 `--basetemp` 放在副本内。禁止在原私有仓库或真实任务目录运行 pytest；审查不应调用真实模型或使用真实 API Key。
-
-审查结论须按“已验证 / 尚未验证 / 历史记录”区分，并给出可复核的文件位置、影响与最小修复建议；不要把缺少发现写成“安全无漏洞”。
+- 公开树全量扫描：0 API 密钥/私钥、0 Windows/Unix 本机用户路径、0 个人邮箱/本机账号标识、0 私有报告/截图/任务数据、`data/glossary.db` SQLite 扫描 0 命中。
+- 静态与回归验证：JS 语法检查、Python `compileall`、`git diff --check`、前端 Node 契约（69 + 1）及隔离 pytest 全套检查均已纳入 GitHub Actions CI。

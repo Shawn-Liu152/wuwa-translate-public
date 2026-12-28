@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
-from typing import Iterable, List
+from typing import Iterable, List, NamedTuple
 
 from pipeline.languages import normalize_language_pair
 from pipeline.parser.srt_parser import (
-    Subtitle, coverage_ratio, overlap_ms, subtitle_key, timestamp_to_ms,
+    Subtitle, subtitle_key, timestamp_to_ms,
 )
 
 
@@ -31,6 +32,7 @@ class SourceCandidate:
     # （Whisper 时间更准），而不是永远硬选 primary。
     secondary_start: str = ""
     secondary_end: str = ""
+    canonical_source_text: str = ""
 
     # Compatibility accessors for persisted English risk payloads and scripts.
     @property
@@ -102,6 +104,8 @@ def _has_english(text: str) -> bool:
 
 def preferred_source_text(candidate: SourceCandidate) -> str:
     """Choose the declared-language primary evidence without cross-language fallback."""
+    if candidate.canonical_source_text:
+        return candidate.canonical_source_text.strip()
     primary = candidate.primary_evidence.strip()
     secondary = candidate.secondary_evidence.strip()
     if candidate.source_language in {"ja", "ko"}:
@@ -120,36 +124,81 @@ def preferred_english(candidate: SourceCandidate) -> str:
     return preferred_source_text(candidate)
 
 
-def _best_match(target: Subtitle, candidates: Iterable[Subtitle]) -> tuple[Subtitle | None, float]:
-    best = None
-    best_ratio = 0.0
-    for candidate in candidates:
-        ratio = coverage_ratio(target, candidate)
-        if ratio > best_ratio or (
-            ratio == best_ratio and best
-            and overlap_ms(target, candidate) > overlap_ms(target, best)
-        ):
-            best, best_ratio = candidate, ratio
-    return best, best_ratio
+class _TimedCue(NamedTuple):
+    start: int
+    end: int
+    position: int
+    cue: Subtitle
+    key: str
 
 
-def _best_matches(targets: Iterable[Subtitle], candidates: Iterable[Subtitle]) -> dict[str, tuple[Subtitle | None, float]]:
-    ordered_targets = sorted(targets, key=lambda item: (timestamp_to_ms(item.start), timestamp_to_ms(item.end)))
-    ordered_candidates = sorted(candidates, key=lambda item: (timestamp_to_ms(item.start), timestamp_to_ms(item.end)))
-    active: list[Subtitle] = []
-    cursor = 0
-    matches: dict[str, tuple[Subtitle | None, float]] = {}
-    for target in ordered_targets:
-        start_ms = timestamp_to_ms(target.start)
-        end_ms = timestamp_to_ms(target.end)
-        active = [item for item in active if timestamp_to_ms(item.end) > start_ms]
-        while cursor < len(ordered_candidates) and timestamp_to_ms(ordered_candidates[cursor].start) < end_ms:
-            candidate = ordered_candidates[cursor]
-            if timestamp_to_ms(candidate.end) > start_ms:
-                active.append(candidate)
-            cursor += 1
-        matches[subtitle_key(target)] = _best_match(target, active)
-    return matches
+class _OverlapIndex:
+    """Index arbitrary overlapping cues, preserving their original order."""
+
+    def __init__(self, subtitles):
+        self.original = [
+            _TimedCue(timestamp_to_ms(item.start), timestamp_to_ms(item.end),
+                      index, item, subtitle_key(item))
+            for index, item in enumerate(subtitles)
+        ]
+        self.rows = sorted(self.original)
+        self.maximum_end = [0] * max(1, len(self.rows) * 4)
+        if self.rows:
+            self._build(1, 0, len(self.rows))
+
+    def _build(self, node, left, right):
+        if right - left == 1:
+            self.maximum_end[node] = self.rows[left][1]
+        else:
+            middle = (left + right) // 2
+            self._build(node * 2, left, middle)
+            self._build(node * 2 + 1, middle, right)
+            self.maximum_end[node] = max(
+                self.maximum_end[node * 2], self.maximum_end[node * 2 + 1],
+            )
+
+    def query(self, start_ms, end_ms):
+        matches = []
+
+        def visit(node, left, right):
+            if (self.maximum_end[node] <= start_ms
+                    or self.rows[left][0] >= end_ms):
+                return
+            if right - left == 1:
+                matches.append(self.rows[left])
+                return
+            middle = (left + right) // 2
+            visit(node * 2, left, middle)
+            visit(node * 2 + 1, middle, right)
+
+        if self.rows:
+            visit(1, 0, len(self.rows))
+        return matches
+
+    def spans(self, start_ms, end_ms):
+        return [{"start": row.cue.start, "end": row.cue.end}
+                for row in sorted(self.query(start_ms, end_ms), key=lambda row: row.position)]
+
+    def overlaps(self, target):
+        if target.end <= target.start:
+            return []
+        return [row for row in self.query(target.start, target.end) if row.end > row.start]
+
+
+def _coverage(target, row):
+    duration = target.end - target.start
+    overlap = min(target.end, row.end) - max(target.start, row.start)
+    return overlap / duration if duration > 0 and overlap > 0 else 0.0
+
+
+def _best_match(target, overlaps):
+    # Overlaps arrive in stable (start, end, input position) order.
+    best, ratio = None, 0.0
+    for row in overlaps:
+        value = _coverage(target, row)
+        if value > ratio:
+            best, ratio = row, value
+    return best, ratio
 
 
 def _normalise_text(text: str, source_language: str = "en") -> str:
@@ -170,44 +219,25 @@ def _texts_conflict(primary: str, secondary: str, source_language: str) -> bool:
     return SequenceMatcher(None, left, right).ratio() < 0.78
 
 
-def _interval_distance_ms(first: Subtitle, second: Subtitle) -> int:
-    first_start, first_end = timestamp_to_ms(first.start), timestamp_to_ms(first.end)
-    second_start, second_end = timestamp_to_ms(second.start), timestamp_to_ms(second.end)
-    if first_end < second_start:
-        return second_start - first_end
-    if second_end < first_start:
-        return first_start - second_end
-    return 0
-
-
-def _combined_coverage_ratio(target: Subtitle, references: Iterable[Subtitle]) -> float:
-    """Return target coverage by the union of all reference intervals."""
-    target_start = timestamp_to_ms(target.start)
-    target_end = timestamp_to_ms(target.end)
-    duration = target_end - target_start
-    if duration <= 0:
+def _combined_coverage_ratio(target, overlaps):
+    """Union of positive intersections already sorted by reference start."""
+    if target.end <= target.start:
         return 0.0
-    intervals = sorted(
-        (
-            max(target_start, timestamp_to_ms(item.start)),
-            min(target_end, timestamp_to_ms(item.end)),
-        )
-        for item in references
-        if overlap_ms(target, item) > 0
-    )
+    cursor = target.start
     covered = 0
-    cursor_start = cursor_end = None
-    for start, end in intervals:
-        if cursor_start is None:
-            cursor_start, cursor_end = start, end
-        elif start <= cursor_end:
-            cursor_end = max(cursor_end, end)
-        else:
-            covered += cursor_end - cursor_start
-            cursor_start, cursor_end = start, end
-    if cursor_start is not None:
-        covered += cursor_end - cursor_start
-    return covered / duration
+    for row in overlaps:
+        end = min(target.end, row.end)
+        covered += max(0, end - max(cursor, row.start))
+        cursor = max(cursor, end)
+    return covered / (target.end - target.start)
+
+
+def _near_same_text(target, intervals):
+    if not intervals:
+        return False
+    starts, maximum_ends = intervals
+    i = bisect_right(starts, target.end + 2_000)
+    return i > 0 and maximum_ends[i - 1] >= target.start - 2_000
 
 
 def build_source_union(
@@ -221,46 +251,45 @@ def build_source_union(
     })["source_language"]
     union: List[SourceCandidate] = []
     matched_secondary_ids: set[str] = set()
-    secondary_matches = _best_matches(primary_subs, secondary_subs)
-    primary_matches = _best_matches(secondary_subs, primary_subs)
-    primary_by_text: dict[str, list[Subtitle]] = {}
-    for primary in primary_subs:
-        normalised = _normalise_text(primary.text, source_language)
+    primary_index = _OverlapIndex(primary_subs)
+    secondary_index = _OverlapIndex(secondary_subs)
+    primary_by_key = {}
+    primary_by_text = {}
+    for row in primary_index.rows:
+        normalised = _normalise_text(row.cue.text, source_language)
         if normalised:
-            primary_by_text.setdefault(normalised, []).append(primary)
+            starts, ends = primary_by_text.setdefault(normalised, ([], []))
+            starts.append(row.start)
+            ends.append(max(row.end, ends[-1]) if ends else row.end)
 
-    for primary in primary_subs:
-        secondary, ratio = secondary_matches.get(subtitle_key(primary), (None, 0.0))
+    combine = source_language in {"ja", "ko"}
+    for target in primary_index.original:
+        primary = target.cue
+        overlaps = secondary_index.overlaps(target)
+        best, ratio = _best_match(target, overlaps)
+        secondary = best.cue if best else None
         flags: List[str] = []
         secondary_text = ""
         # 2026-08-11 Holdout 修复：排除已被更早 primary 消费的 secondary。
         # Whisper 粗分段长 cue 覆盖多个 primary 短 cue 时，若不加过滤，
         # combined 分支会把同一文本广播给所有重叠 primary → union 出现
         # 多条相同文本 → 翻译重复（holdout-l9NCconvSNA 实证）。
-        overlapping_secondary = [
-            item for item in secondary_subs
-            if subtitle_key(item) not in matched_secondary_ids
-            and overlap_ms(primary, item) > 0
-        ]
-        combined_ratio = _combined_coverage_ratio(primary, overlapping_secondary)
-        if source_language in {"ja", "ko"} and combined_ratio >= min_coverage:
+        ordered = [row for row in overlaps if row.key not in matched_secondary_ids] if combine else []
+        combined_ratio = _combined_coverage_ratio(target, ordered) if combine else 0.0
+        if combine and combined_ratio >= min_coverage:
             joiner = "" if source_language == "ja" else " "
-            ordered = sorted(
-                overlapping_secondary,
-                key=lambda item: (timestamp_to_ms(item.start), timestamp_to_ms(item.end)),
-            )
-            secondary_text = joiner.join(item.text.strip() for item in ordered if item.text.strip())
+            secondary_text = joiner.join(row.cue.text.strip() for row in ordered if row.cue.text.strip())
             ratio = combined_ratio
-            matched_secondary_ids.update(subtitle_key(item) for item in ordered)
+            matched_secondary_ids.update(row.key for row in ordered)
             if _texts_conflict(primary.text, secondary_text, source_language):
                 flags.append("text_conflict")
         elif (
-            secondary is not None
-            and subtitle_key(secondary) not in matched_secondary_ids
+            best is not None
+            and best.key not in matched_secondary_ids
             and ratio >= min_coverage
         ):
             secondary_text = secondary.text
-            matched_secondary_ids.add(subtitle_key(secondary))
+            matched_secondary_ids.add(best.key)
             if _texts_conflict(primary.text, secondary.text, source_language):
                 flags.append("text_conflict")
         else:
@@ -273,9 +302,9 @@ def build_source_union(
         # M-04: secondary 证据时间轴（可能为空——未匹配到 secondary 时
         # 保持空，display timing 继续用 primary）
         if secondary_text:
-            if source_language in {"ja", "ko"} and ordered:
-                sec_start = ordered[0].start
-                sec_end = ordered[-1].end
+            if combine and ordered:
+                sec_start = ordered[0].cue.start
+                sec_end = ordered[-1].cue.end
             elif secondary is not None:
                 sec_start, sec_end = secondary.start, secondary.end
             else:
@@ -283,7 +312,7 @@ def build_source_union(
         else:
             sec_start = sec_end = ""
         union.append(SourceCandidate(
-            key=subtitle_key(primary), start=primary.start, end=primary.end,
+            key=target.key, start=primary.start, end=primary.end,
             primary_evidence=primary.text, secondary_evidence=secondary_text,
             primary_source=primary_source, secondary_source=secondary_source,
             source_language=source_language, primary_coverage=1.0,
@@ -291,41 +320,37 @@ def build_source_union(
             secondary_start=sec_start, secondary_end=sec_end,
         ))
 
-    for secondary in secondary_subs:
-        if subtitle_key(secondary) in matched_secondary_ids:
+        primary_by_key.setdefault(target.key, union[-1])
+
+    for target in secondary_index.original:
+        secondary = target.cue
+        secondary_key = target.key
+        if secondary_key in matched_secondary_ids:
             continue
         # 注意：不再用 primary_matches ratio >= min_coverage 直接丢弃——
         # 双视角阈值不对称（primary 视角 combined_ratio < 阈值未吸收、
         # secondary 视角 ratio >= 阈值）会把未吸收的转写静默丢弃，
         # 导致同一句主播话的完整转写丢失。保留它，交给 _merge_nested_candidates
         # 在时间窗完全包含时并入外层候选。
-        if (
-            source_language in {"ja", "ko"}
-            and _combined_coverage_ratio(secondary, primary_subs) >= min_coverage
-        ):
-            # 阈值不对称兜底：secondary 完全被某个 primary 覆盖（secondary 视角
-            # ratio >= 阈值），但 primary 视角 combined_ratio 可能 < 阈值而未吸收。
-            # 不能丢弃——把文本并入外层候选的证据，保留完整转写；
-            # 未完全覆盖时（如跨两个 primary 的日语证据）也不新增独立候选。
-            for primary in primary_subs:
-                if coverage_ratio(secondary, primary) >= min_coverage:
-                    for cand in union:
-                        if cand.key == subtitle_key(primary):
-                            _merge_evidence(cand, secondary.text)
-                            break
-                    break
+        overlaps = primary_index.overlaps(target)
+        if combine and _combined_coverage_ratio(target, overlaps) >= min_coverage:
+            # The fallback consumes the first qualifying *input* row, not the
+            # first by time. A zero threshold historically accepts disjoint rows.
+            options = primary_index.original if min_coverage <= 0 else overlaps
+            parent = min((row for row in options if _coverage(target, row) >= min_coverage),
+                         key=lambda row: row.position, default=None)
+            if parent is not None:
+                _merge_evidence(primary_by_key[parent.key], secondary.text)
             continue
         normalised = _normalise_text(secondary.text, source_language)
-        if normalised and any(
-            _interval_distance_ms(secondary, primary_item) <= 2_000
-            for primary_item in primary_by_text.get(normalised, [])
-        ):
+        if normalised and _near_same_text(target, primary_by_text.get(normalised)):
             continue
         union.append(SourceCandidate(
-            key=subtitle_key(secondary), start=secondary.start, end=secondary.end,
+            key=secondary_key, start=secondary.start, end=secondary.end,
             primary_evidence="", secondary_evidence=secondary.text,
             primary_source=primary_source, secondary_source=secondary_source,
-            source_language=source_language, primary_coverage=ratio,
+            source_language=source_language,
+            primary_coverage=_best_match(target, overlaps)[1],
             secondary_coverage=1.0,
             flags=[
                 "capcut_missing" if source_language == "en"
@@ -365,19 +390,24 @@ def _merge_nested_candidates(candidates: List[SourceCandidate]) -> List[SourceCa
     用更长更全的转写），外层时间窗保持不变。
     """
     merged: List[SourceCandidate] = []
+    starts, ends, maximum_ends = [], [], []
     for candidate in candidates:
         child_start = timestamp_to_ms(candidate.start)
         child_end = timestamp_to_ms(candidate.end)
-        parent = None
-        for existing in merged:
-            p_start = timestamp_to_ms(existing.start)
-            p_end = timestamp_to_ms(existing.end)
-            if child_start >= p_start and child_end <= p_end:
-                parent = existing
-                break
-        if parent is None:
+        # Skip all prefixes that cannot contain the child. For time-sorted
+        # union rows the first remaining interval is already the first parent.
+        pos = bisect_left(maximum_ends, child_end)
+        while pos < len(merged) and (
+            starts[pos] > child_start or ends[pos] < child_end
+        ):
+            pos += 1
+        if pos == len(merged):
             merged.append(candidate)
+            starts.append(child_start)
+            ends.append(child_end)
+            maximum_ends.append(max(child_end, maximum_ends[-1]) if maximum_ends else child_end)
             continue
+        parent = merged[pos]
         child_text = (
             candidate.primary_evidence or candidate.secondary_evidence
         ).strip()

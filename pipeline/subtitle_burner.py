@@ -7,13 +7,17 @@ through its public errors.
 from __future__ import annotations
 
 import os
+import json
+import math
 import queue
+import re
 import shutil
 import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +34,11 @@ _PUBLIC_MESSAGES = {
     "burn_cancelled": "已取消生成带字幕视频",
     "burn_timeout": "生成带字幕视频超时，可稍后重试",
     "burn_failed": "生成带字幕视频失败，可稍后重试",
+    "media_duration_unknown": "无法确认实际视频时长，请检查源视频后重试",
+    "subtitle_media_end_invalid": "字幕超出实际视频时长，请重新保存字幕；起点越界需核对来源与时轴",
+    "disk_budget_insufficient": "预计生成带字幕视频的峰值超过任务目录总配额，请清理旧任务或提高配额后重试",
+    "disk_space_insufficient": "预计生成带字幕视频的磁盘空间不足，请清理磁盘或选择空间充足的任务目录后重试",
+    "disk_space_unknown": "无法读取输出目录所在磁盘的可用空间，请检查目录权限后重试",
 }
 
 
@@ -66,10 +75,43 @@ class EncoderChoice:
 
 
 @dataclass(frozen=True)
+class EncoderProbe:
+    name: str
+    available: bool
+    error_kind: str | None = None
+    diagnostic: str = ""
+
+
+@dataclass(frozen=True)
+class MediaTrim:
+    start_seconds: float
+    duration_seconds: float
+
+    def __post_init__(self):
+        if (any(isinstance(x, bool) or not isinstance(x, (int, float))
+                or not math.isfinite(x) for x in (self.start_seconds, self.duration_seconds))
+                or self.start_seconds < 0 or self.duration_seconds <= 0
+                or self.start_seconds + self.duration_seconds >= 360000):
+            raise ValueError('Invalid absolute media trim')
+
+
+@dataclass(frozen=True)
 class BurnRequest:
     video_path: Path
     subtitle_path: Path
     output_path: Path
+    trim: MediaTrim | None = None
+    profile: str = "balanced"
+    hardware_decode: bool = False
+    concat_safe: bool = False
+    faststart: bool = True
+
+    def __post_init__(self):
+        if self.profile not in {"balanced", "fast"}:
+            raise ValueError("Unknown burn profile")
+        if (type(self.hardware_decode) is not bool or type(self.concat_safe) is not bool
+                or type(self.faststart) is not bool):
+            raise ValueError("Burn decode/concat options must be boolean")
 
 
 @dataclass(frozen=True)
@@ -77,6 +119,7 @@ class BurnResult:
     output_path: Path
     encoder: str
     duration_seconds: float | None
+    diagnostic_path: Path | None = None
 
 
 class BurnError(RuntimeError):
@@ -84,6 +127,7 @@ class BurnError(RuntimeError):
 
     def __init__(self, error_code: str):
         self.error_code = error_code
+        self.diagnostic_path: Path | None = None
         super().__init__(_PUBLIC_MESSAGES.get(error_code, _PUBLIC_MESSAGES["burn_failed"]))
 
 
@@ -128,10 +172,10 @@ def _ass_text(value: str) -> str:
     )
 
 
-def write_ass(source: Path, output: Path, style: BurnStyle) -> None:
+def write_ass(source: Path, output: Path, style: BurnStyle, *, allow_empty: bool = False) -> None:
     """Convert SRT timing/text to a fixed, injection-safe ASS presentation."""
     subtitles = parse_srt(str(source))
-    if not subtitles:
+    if not subtitles and not allow_empty:
         raise BurnError("burn_input_missing")
     header = (
         "[Script Info]\n"
@@ -195,6 +239,50 @@ def find_chinese_font() -> FontChoice | None:
     return None
 
 
+_FILTER_LOCK = threading.Lock()
+_FILTER_OK: dict[tuple, float] = {}
+
+
+def _filter_key(ffmpeg):
+    try:
+        path = Path(ffmpeg).resolve(strict=True)
+        info = path.stat()
+    except (OSError, RuntimeError):
+        return None
+    return str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _filter_failure(ffmpeg, ffprobe):
+    # Share only a successful libass check, not font selection or GPU state.
+    key = _filter_key(ffmpeg)
+    with _FILTER_LOCK:
+        if key is not None and _FILTER_OK.get(key, 0) > time.monotonic():
+            return None
+        try:
+            result = subprocess.run(
+                [str(ffmpeg), "-hide_banner", "-filters"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return BurnCapability(False, "burn_failed", _PUBLIC_MESSAGES["burn_failed"], str(ffmpeg), str(ffprobe), None)
+        filters = f"{result.stdout}\n{result.stderr}"
+        if result.returncode or not any(
+            line.split()[1:2] in (["subtitles"], ["ass"])
+            for line in filters.splitlines()
+        ):
+            return BurnCapability(False, "libass_missing", _PUBLIC_MESSAGES["libass_missing"], str(ffmpeg), str(ffprobe), None)
+        if key is not None and key == _filter_key(ffmpeg):
+            if len(_FILTER_OK) >= 16:
+                _FILTER_OK.pop(next(iter(_FILTER_OK)))
+            _FILTER_OK[key] = time.monotonic() + 60
+    return None
+
+
 def check_burn_capability(
     ffmpeg_path: str | None = None,
     ffprobe_path: str | None = None,
@@ -206,47 +294,118 @@ def check_burn_capability(
     ffprobe = ffprobe_path or shutil.which("ffprobe")
     if not ffprobe:
         return BurnCapability(False, "ffprobe_missing", _PUBLIC_MESSAGES["ffprobe_missing"], str(ffmpeg), None, None)
-    try:
-        result = subprocess.run(
-            [str(ffmpeg), "-hide_banner", "-filters"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return BurnCapability(False, "burn_failed", _PUBLIC_MESSAGES["burn_failed"], str(ffmpeg), str(ffprobe), None)
-    filters = f"{result.stdout}\n{result.stderr}"
-    if result.returncode or not any(
-        line.split()[1:2] in (["subtitles"], ["ass"])
-        for line in filters.splitlines()
-    ):
-        return BurnCapability(False, "libass_missing", _PUBLIC_MESSAGES["libass_missing"], str(ffmpeg), str(ffprobe), None)
+    failure = _filter_failure(ffmpeg, ffprobe)
+    if failure:
+        return failure
     font = find_chinese_font()
     if font is None:
         return BurnCapability(False, "font_missing", _PUBLIC_MESSAGES["font_missing"], str(ffmpeg), str(ffprobe), None)
     return BurnCapability(True, None, None, str(ffmpeg), str(ffprobe), font)
 
 
-def select_encoder(ffmpeg_path: str) -> EncoderChoice:
-    """Prefer a listed hardware H.264 encoder and always retain CPU fallback."""
+_ENCODER_PROBES: dict[tuple, tuple[float, EncoderProbe]] = {}
+_PROBE_LOCK = threading.RLock()
+
+
+def _safe_diagnostic(value: str) -> str:
+    value = re.sub(r"https?://\S+", "[URL]", value)
+    value = re.sub(r"(?i)(authorization\s*[:=]\s*|api[_-]?key\s*[:=]\s*)\S+", r"\1[redacted]", value)
+    value = re.sub(r"\bsk-[A-Za-z0-9_.-]+", "[redacted]", value)
+    return value[-8192:]
+
+
+def _stop_process(process: subprocess.Popen) -> None:
+    """Reap owned children, including callback failures and cancellation."""
+    if process.poll() is None:
+        process.terminate()
     try:
-        result = subprocess.run(
-            [ffmpeg_path, "-hide_banner", "-encoders"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-        )
-        listed = result.stdout if result.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        listed = ""
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def _probe_key(ffmpeg_path: str, encoder: str) -> tuple:
+    path = Path(ffmpeg_path)
+    try:
+        stat = path.stat()
+        identity = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        identity = (None, None)
+    return (str(path.resolve()), *identity, encoder)
+
+
+def probe_encoder(
+    ffmpeg_path: str,
+    encoder: str,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+    refresh: bool = False,
+) -> EncoderProbe:
+    """Actually encode one synthetic frame; a compiled encoder is insufficient.
+
+    Successful probes last ten minutes, failures one minute. No user material
+    is touched, and no media file or network request is created.
+    """
+    if encoder not in {"h264_nvenc", "h264_qsv", "h264_amf"}:
+        raise ValueError("unsupported hardware encoder")
+    cancelled = cancel_check or (lambda: False)
+    key = _probe_key(ffmpeg_path, encoder)
+    while not _PROBE_LOCK.acquire(timeout=0.1):
+        if cancelled():
+            raise BurnError("burn_cancelled")
+    try:
+        if cancelled():
+            raise BurnError("burn_cancelled")
+        cached = _ENCODER_PROBES.get(key)
+        if not refresh and cached and time.monotonic() < cached[0]:
+            return cached[1]
+        command = [ffmpeg_path, "-hide_banner", "-nostdin", "-loglevel", "error",
+                   "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=30",
+                   "-frames:v", "1", "-pix_fmt", "yuv420p", "-c:v", encoder,
+                   "-f", "null", "-"]
+        process = None
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                encoding="utf-8", errors="replace", shell=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+            deadline = time.monotonic() + 6
+            while True:
+                if cancelled():
+                    raise BurnError("burn_cancelled")
+                if time.monotonic() >= deadline:
+                    result = EncoderProbe(encoder, False, "encoder_probe_timeout")
+                    break
+                try:
+                    _, stderr = process.communicate(timeout=0.2)
+                    result = EncoderProbe(encoder, process.returncode == 0,
+                        None if process.returncode == 0 else "encoder_probe_failed",
+                        _safe_diagnostic(stderr or ""))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except (OSError, subprocess.SubprocessError) as error:
+            result = EncoderProbe(encoder, False, "encoder_probe_unavailable", type(error).__name__)
+        finally:
+            if process is not None:
+                _stop_process(process)
+        if len(_ENCODER_PROBES) >= 128:
+            _ENCODER_PROBES.pop(next(iter(_ENCODER_PROBES)))
+        _ENCODER_PROBES[key] = (time.monotonic() + (600 if result.available else 60), result)
+        return result
+    finally:
+        _PROBE_LOCK.release()
+
+
+def select_encoder(
+    ffmpeg_path: str,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> EncoderChoice:
+    """Prefer hardware only after a real, short, cancellable encode succeeds."""
     for name in ("h264_nvenc", "h264_qsv", "h264_amf"):
-        if name in listed:
+        if probe_encoder(ffmpeg_path, name, cancel_check=cancel_check).available:
             return EncoderChoice(name=name, hardware=True)
     return EncoderChoice(name="libx264", hardware=False)
 
@@ -260,37 +419,62 @@ def build_burn_command(
     copy_audio: bool = True,
 ) -> list[str]:
     """Build an argv-only command using controlled names inside ``work_dir``."""
-    del request, work_dir  # Paths are staged under fixed names by burn_subtitles.
+    del work_dir  # Paths are staged under fixed names by burn_subtitles.
     command = [
         ffmpeg_path,
         "-hide_banner",
         "-nostdin",
         "-y",
-        "-i",
-        "input.mp4",
+    ]
+    if request.trim is not None:
+        # Compressed preparation retains original PTS and keyframe preroll.
+        # Absolute timestamp seeking decodes/discards preroll in this sole
+        # video encoding pass. Audio is also trimmed by decoding, not copying.
+        command.extend(("-seek_timestamp", "1", "-ss", str(request.trim.start_seconds)))
+        copy_audio = False
+    if request.hardware_decode and encoder.name == "h264_nvenc":
+        # CPU ASS accepts system frames. CUDA decoding downloads NV12 explicitly.
+        command.extend(("-hwaccel", "cuda", "-hwaccel_output_format", "cuda"))
+    command.extend(["-i", "input.mp4"])
+    if request.trim is not None:
+        command.extend(("-t", str(request.trim.duration_seconds)))
+    command.extend([
         "-map",
         "0:v:0",
         "-map",
         "0:a?",
         "-vf",
-        "ass=subtitles.ass:fontsdir=fonts",
+        (("hwdownload,format=nv12," if request.hardware_decode and encoder.name == "h264_nvenc" else "")
+         + "ass=subtitles.ass:fontsdir=fonts"),
         "-c:v",
         encoder.name,
-    ]
+    ])
     if encoder.name == "libx264":
-        command.extend(("-preset", "medium", "-crf", "20"))
+        command.extend(("-preset", "veryfast" if request.profile == "fast" else "medium", "-crf", "20"))
     elif encoder.name == "h264_nvenc":
-        command.extend(("-preset", "p4", "-cq", "20"))
+        command.extend(("-preset", "p2" if request.profile == "fast" else "p3", "-tune", "hq", "-rc", "vbr", "-cq", "20", "-b:v", "0"))
+        if request.profile == "fast":
+            # Quality target stays CQ20; bound runaway bitrate on 1080p60 output.
+            command.extend(("-maxrate", "24M", "-bufsize", "48M"))
     elif encoder.name == "h264_qsv":
         command.extend(("-global_quality", "20"))
     elif encoder.name == "h264_amf":
         command.extend(("-quality", "quality", "-qp_i", "20", "-qp_p", "20"))
+    if request.concat_safe:
+        copy_audio = False
+        command.extend(("-pix_fmt", "yuv420p", "-g", "120", "-bf", "2"))
+        if encoder.name == "libx264":
+            command.extend(("-flags", "+cgop", "-sc_threshold", "0"))
+        elif encoder.name == "h264_nvenc":
+            command.extend(("-no-scenecut", "1", "-strict_gop", "1"))
     command.extend(("-c:a", "copy" if copy_audio else "aac"))
     if not copy_audio:
         command.extend(("-b:a", "192k"))
+        if request.concat_safe:
+            command.extend(("-ar", "48000", "-ac", "2"))
+    if request.faststart:
+        command.extend(("-movflags", "+faststart"))
     command.extend((
-        "-movflags",
-        "+faststart",
         "-progress",
         "pipe:1",
         "-nostats",
@@ -324,6 +508,8 @@ def _probe_video(ffprobe_path: str, path: Path) -> tuple[int, int, float | None]
     except (OSError, subprocess.SubprocessError) as error:
         raise BurnError("burn_input_missing") from error
     values = {}
+    if result.returncode:
+        raise BurnError("burn_input_missing")
     for line in result.stdout.splitlines():
         key, separator, value = line.partition("=")
         if separator:
@@ -337,7 +523,7 @@ def _probe_video(ffprobe_path: str, path: Path) -> tuple[int, int, float | None]
         duration = float(values.get("duration", ""))
     except ValueError:
         duration = None
-    return width, height, duration if duration and duration > 0 else None
+    return width, height, duration if duration and math.isfinite(duration) and duration > 0 else None
 
 
 def _stage_input(source: Path, destination: Path) -> None:
@@ -347,6 +533,39 @@ def _stage_input(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
+def _validate_trim_media(ffprobe_path: str, path: Path, trim: MediaTrim,
+                         width: int | None, height: int | None, *, output: bool) -> tuple[int, int]:
+    """Reject truncated preparation or wrong final A/V timeline before publish."""
+    try:
+        result = subprocess.run([ffprobe_path, '-v', 'error', '-show_entries',
+            'stream=codec_type,start_time,duration,width,height,avg_frame_rate',
+            '-of', 'json', str(path)], capture_output=True, text=True,
+            encoding='utf-8', errors='replace', timeout=15, check=False)
+        if result.returncode:
+            raise ValueError
+        streams = json.loads(result.stdout)['streams']
+        video = next(x for x in streams if x.get('codec_type') == 'video')
+        audio = next(x for x in streams if x.get('codec_type') == 'audio')
+        dimensions = (video["width"], video["height"])
+        if not all(type(d) is int and d > 0 for d in dimensions):
+            raise ValueError
+        if (output or width is not None or height is not None) and dimensions != (width, height):
+            raise ValueError
+        for stream in (video, audio):
+            start = float(stream['start_time']); duration = float(stream['duration'])
+            if not all(math.isfinite(x) for x in (start, duration)) or duration <= 0:
+                raise ValueError
+            if output:
+                if abs(start) > .075 or abs(start + duration - trim.duration_seconds) > .15:
+                    raise ValueError
+            elif (start > trim.start_seconds + .05
+                  or start + duration < trim.start_seconds + trim.duration_seconds - .05):
+                raise ValueError
+        return dimensions
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, StopIteration):
+        raise BurnError('burn_input_missing' if not output else 'burn_failed') from None
+
+
 def _run_ffmpeg(
     command: list[str],
     *,
@@ -354,46 +573,75 @@ def _run_ffmpeg(
     duration_seconds: float | None,
     on_progress: Callable[[int], None],
     cancel_check: Callable[[], bool],
+    diagnostics: list[dict] | None = None,
 ) -> int:
     process = subprocess.Popen(
         command,
         cwd=str(cwd),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
         shell=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     lines: queue.Queue[str | None] = queue.Queue()
+    latest_completed_seconds = 0.0
 
     def read_progress() -> None:
+        nonlocal latest_completed_seconds
         assert process.stdout is not None
         for line in process.stdout:
+            if line.startswith("out_time_us="):
+                try:
+                    latest_completed_seconds = max(latest_completed_seconds,
+                        int(line.partition("=")[2]) / 1_000_000)
+                except (TypeError, ValueError):
+                    pass
             lines.put(line.rstrip("\r\n"))
         lines.put(None)
 
     reader = threading.Thread(target=read_progress, name="subtitle-burn-progress", daemon=True)
     reader.start()
+    error_lines: deque[str] = deque(maxlen=80)
+
+    def read_errors() -> None:
+        assert process.stderr is not None
+        for line in process.stderr:
+            error_lines.append(line.rstrip("\r\n"))
+
+    error_reader = threading.Thread(target=read_errors, name="subtitle-burn-errors", daemon=True)
+    error_reader.start()
     timeout_seconds = max(300.0, min(14_400.0, (duration_seconds or 60.0) * 4.0 + 120.0))
     deadline = time.monotonic() + timeout_seconds
     last_progress = -1
+    completed_seconds = 0.0
+    error_code = None
+    last_cancel_check = 0.0
     try:
+        if cancel_check():
+            error_code = "burn_cancelled"
+            raise BurnError("burn_cancelled")
+        last_cancel_check = time.monotonic()
         while process.poll() is None:
-            if cancel_check():
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                raise BurnError("burn_cancelled")
-            if time.monotonic() >= deadline:
-                process.kill()
+            now = time.monotonic()
+            if now - last_cancel_check >= 0.2:
+                last_cancel_check = now
+                if cancel_check():
+                    error_code = "burn_cancelled"
+                    raise BurnError("burn_cancelled")
+            if now >= deadline:
+                error_code = "burn_timeout"
                 raise BurnError("burn_timeout")
             try:
                 line = lines.get(timeout=0.2)
             except queue.Empty:
+                last_cancel_check = time.monotonic()
+                if cancel_check():
+                    error_code = "burn_cancelled"
+                    raise BurnError("burn_cancelled")
                 continue
             if line and line.startswith("out_time_us=") and duration_seconds:
                 try:
@@ -406,9 +654,29 @@ def _run_ffmpeg(
                     on_progress(progress)
         return int(process.returncode or 0)
     finally:
+        _stop_process(process)
+        reader.join(timeout=1)
+        error_reader.join(timeout=1)
+        if diagnostics is not None:
+            diagnostics.append({"returncode": process.returncode,
+                "stderr": _safe_diagnostic("\n".join(error_lines)),
+                "completed_seconds": max(completed_seconds, latest_completed_seconds), "error_code": error_code})
         if process.stdout is not None:
             process.stdout.close()
-        reader.join(timeout=1)
+        if process.stderr is not None:
+            process.stderr.close()
+
+
+def hardware_startup_failure(error: str, completed: float, *, range_clip=False) -> bool:
+    if not completed < 1.0:
+        return False
+    markers = ("nvenc", "nvcuda", "no capable devices", "driver does not support",
+               "error initializing an internal mfx session", "failed to initialise vaapi",
+               "amf", "cannot load", "unsupported device")
+    if range_clip:
+        markers += ("mfx session",)
+    detail = error.lower()
+    return any(marker in detail for marker in markers)
 
 
 def burn_subtitles(
@@ -416,6 +684,8 @@ def burn_subtitles(
     *,
     on_progress: Callable[[int], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    retain_partial_check: Callable[[], bool] | None = None,
+    storage_check: Callable[[dict], None] | None = None,
 ) -> BurnResult:
     """Render a separate MP4 and atomically publish it after validation."""
     progress_callback = on_progress or (lambda _value: None)
@@ -425,11 +695,75 @@ def burn_subtitles(
     output = Path(request.output_path)
     if any(not path.is_file() or path.is_symlink() for path in (video, subtitles)):
         raise BurnError("burn_input_missing")
+    if is_cancelled():
+        raise BurnError("burn_cancelled")
+    source_bytes = video.stat().st_size
+    storage_info = {"source_bytes": source_bytes, "duration_seconds": None,
+                    "width": None, "height": None, "source_staged": False}
+    if request.concat_safe:
+        # A segment can read a many-hour source while encoding only minutes.
+        # Test link support on the actual destination volume before requesting
+        # storage; merely sharing a drive letter does not prove link support.
+        parent = output.parent.absolute()
+        while not parent.exists() and parent.parent != parent:
+            parent = parent.parent
+        probe_link = parent / f".subtitle-link-probe-{uuid.uuid4().hex}"
+        storage_info["staging_copy_required"] = True
+        try:
+            os.link(video, probe_link)
+            storage_info["staging_copy_required"] = False
+        except OSError:
+            pass
+        finally:
+            probe_link.unlink(missing_ok=True)
+
+    def verify_storage() -> None:
+        # The caller owns aggregate quotas and richer forecasts. Keep this
+        # renderer independent of Web, with a minimum staging-space guard for
+        # callers that do not supply a forecast callback.
+        if is_cancelled():
+            raise BurnError("burn_cancelled")
+        if storage_check is not None:
+            try:
+                storage_check(dict(storage_info))
+            except Exception as error:
+                code = getattr(error, "error_code", None)
+                if code in {"disk_budget_insufficient", "disk_space_insufficient", "disk_space_unknown"}:
+                    raise BurnError(code) from None
+                raise
+            return
+        existing = output.parent.absolute()
+        try:
+            while not existing.exists() and existing.parent != existing:
+                existing = existing.parent
+            free = shutil.disk_usage(existing).free
+        except (OSError, ValueError):
+            raise BurnError("disk_space_unknown") from None
+        # Account for copy fallback rather than assuming hardlink support.
+        staging_bytes = (0 if storage_info["source_staged"]
+                         or storage_info.get("staging_copy_required") is False else source_bytes)
+        if free < staging_bytes + 128 * 1024**2:
+            raise BurnError("disk_space_insufficient")
+
+    verify_storage()
     capability = check_burn_capability()
     if not capability.available:
         raise BurnError(capability.error_code or "burn_failed")
     assert capability.ffmpeg_path and capability.ffprobe_path and capability.font
-    width, height, duration = _probe_video(capability.ffprobe_path, video)
+    if request.trim is not None:
+        width, height = _validate_trim_media(
+            capability.ffprobe_path, video, request.trim, None, None, output=False,
+        )
+        duration = request.trim.duration_seconds
+    else:
+        width, height, duration = _probe_video(capability.ffprobe_path, video)
+    if duration is None or not math.isfinite(duration) or duration <= 0:
+        raise BurnError('media_duration_unknown')
+    media_end_ms = math.floor(duration * 1000 + 1e-7)
+    if any(timestamp_to_ms(cue.end) > media_end_ms for cue in parse_srt(str(subtitles))):
+        raise BurnError('subtitle_media_end_invalid')
+    storage_info.update(duration_seconds=duration, width=width, height=height)
+    verify_storage()
     output.parent.mkdir(parents=True, exist_ok=True)
     work_dir = output.parent / f".subtitle-burn-{uuid.uuid4().hex}"
     work_dir.mkdir()
@@ -438,51 +772,132 @@ def burn_subtitles(
     staged_output = work_dir / "output.tmp.mp4"
     fonts_dir = work_dir / "fonts"
     fonts_dir.mkdir()
+    diagnostic_path = output.with_name(output.name + ".burn-diagnostic.json")
+    receipt: dict = {"schema_version": 1, "completed": False, "actual_encoder": None,
+        "duration_seconds": duration, "width": width, "height": height,
+        "encoder_probes": [], "attempts": []}
+    receipt.update(profile=request.profile, hardware_decode_requested=request.hardware_decode,
+                   concat_safe=request.concat_safe)
+    if request.trim is not None:
+        receipt['media_trim'] = {'kind': 'compressed-range-v1',
+            'original_start_seconds': request.trim.start_seconds,
+            'duration_seconds': request.trim.duration_seconds}
+
+    def save_diagnostic() -> None:
+        # Stderr remains a local diagnostic. Public errors keep stable messages.
+        temporary = diagnostic_path.with_name(diagnostic_path.name + f".{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary, diagnostic_path)
+        except OSError:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     try:
         _stage_input(video, staged_video)
-        shutil.copy2(capability.font.path, fonts_dir / capability.font.path.name)
+        storage_info["source_staged"] = True
+        _stage_input(capability.font.path, fonts_dir / capability.font.path.name)
         write_ass(
             subtitles,
             staged_ass,
             style_for_resolution(width, height, font_name=capability.font.name),
+            allow_empty=request.concat_safe,
         )
-        selected = select_encoder(capability.ffmpeg_path)
+        selected = select_encoder(capability.ffmpeg_path, cancel_check=is_cancelled)
+        with _PROBE_LOCK:
+            for name in ("h264_nvenc", "h264_qsv", "h264_amf"):
+                known = _ENCODER_PROBES.get(_probe_key(capability.ffmpeg_path, name))
+                if known:
+                    result = known[1]
+                    receipt["encoder_probes"].append({"name": name, "available": result.available,
+                        "error_kind": result.error_kind, "diagnostic": result.diagnostic})
         attempts = [
-            (selected, True),
+            (selected, request.trim is None),
+            *([(selected, request.trim is None)]
+              if request.hardware_decode and selected.name == "h264_nvenc" else []),
             *(
-                [(EncoderChoice("libx264", False), True)]
+                [(EncoderChoice("libx264", False), request.trim is None)]
                 if selected.hardware else []
             ),
             (EncoderChoice("libx264", False), False),
         ]
         used_encoder: EncoderChoice | None = None
-        for encoder, copy_audio in attempts:
+        for attempt_index, (encoder, copy_audio) in enumerate(attempts):
             staged_output.unlink(missing_ok=True)
+            # Re-check before CPU/audio fallback: an exhausted disk is not an
+            # encoder incompatibility and must not trigger another full render.
+            verify_storage()
             command = build_burn_command(
-                request,
+                replace(request, hardware_decode=request.hardware_decode and attempt_index == 0),
                 encoder,
                 work_dir,
                 ffmpeg_path=capability.ffmpeg_path,
                 copy_audio=copy_audio,
             )
-            code = _run_ffmpeg(
-                command,
-                cwd=work_dir,
-                duration_seconds=duration,
-                on_progress=progress_callback,
-                cancel_check=is_cancelled,
-            )
+            attempt: list[dict] = []
+            try:
+                code = _run_ffmpeg(
+                    command,
+                    cwd=work_dir,
+                    duration_seconds=duration,
+                    on_progress=progress_callback,
+                    cancel_check=is_cancelled,
+                    diagnostics=attempt,
+                )
+            finally:
+                for detail in attempt:
+                    receipt["attempts"].append({"encoder": encoder.name, "copy_audio": copy_audio,
+                        "hardware_decode": request.hardware_decode and attempt_index == 0 and encoder.name == "h264_nvenc", **detail})
             if code == 0 and staged_output.is_file() and staged_output.stat().st_size > 0:
                 try:
-                    _probe_video(capability.ffprobe_path, staged_output)
+                    if request.trim is None:
+                        _probe_video(capability.ffprobe_path, staged_output)
+                    else:
+                        _validate_trim_media(capability.ffprobe_path, staged_output,
+                            request.trim, width, height, output=True)
                 except BurnError:
-                    continue
+                    receipt["error_code"] = "encoded_output_invalid"
+                    break
                 used_encoder = encoder
+                break
+            detail = attempt[-1] if attempt else {}
+            stderr = str(detail.get("stderr", "")).lower()
+            startup = float(detail.get("completed_seconds", 0)) < 1.0
+            if request.hardware_decode and attempt_index == 0 and startup and any(
+                    marker in stderr for marker in ("cuda", "hwaccel", "hwdownload", "device setup failed")):
+                continue
+            if encoder.hardware:
+                if not hardware_startup_failure(stderr, float(detail.get("completed_seconds", 0))):
+                    # A damaged source, late runtime error, or ASS failure is
+                    # not fixed by another full CPU encoding pass.
+                    break
+                with _PROBE_LOCK:
+                    key = _probe_key(capability.ffmpeg_path, encoder.name)
+                    _ENCODER_PROBES[key] = (time.monotonic() + 60,
+                        EncoderProbe(encoder.name, False, "encoder_startup_failed", stderr))
+            elif not (copy_audio and startup and any(marker in stderr for marker in (
+                    "codec not currently supported in container", "not supported in container",
+                    "could not find tag for codec", "could not write header"))):
                 break
         if used_encoder is None:
             raise BurnError("burn_failed")
+        if is_cancelled() or (retain_partial_check and retain_partial_check()):
+            raise BurnError("burn_cancelled")
         os.replace(staged_output, output)
         progress_callback(100)
-        return BurnResult(output_path=output, encoder=used_encoder.name, duration_seconds=duration)
+        receipt.update(completed=True, actual_encoder=used_encoder.name)
+        save_diagnostic()
+        return BurnResult(output_path=output, encoder=used_encoder.name, duration_seconds=duration,
+            diagnostic_path=diagnostic_path if diagnostic_path.is_file() else None)
+    except BurnError as error:
+        receipt["error_code"] = error.error_code
+        save_diagnostic()
+        error.diagnostic_path = diagnostic_path if diagnostic_path.is_file() else None
+        raise
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        if not receipt["completed"]:
+            save_diagnostic()
+        if not (retain_partial_check and retain_partial_check()):
+            shutil.rmtree(work_dir, ignore_errors=True)

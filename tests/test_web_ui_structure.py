@@ -597,7 +597,8 @@ def test_global_job_stream_refreshes_only_the_changed_card():
     assert '@app.get("/api/job-events/stream")' in server_script
     assert "job_change_snapshot()" in server_script
     assert '"job_id": job_id' in server_script
-    assert "new EventSource('/api/job-events/stream')" in app_script
+    assert "createEventStream('/api/job-events/stream')" in app_script
+    assert "new EventSource(" not in app_script
     assert "async function refreshJobCard(jobId, generation)" in app_script
     assert "function replaceJobCard(job)" in app_script
     assert "patchJobWrap(existing, fragment);" in app_script

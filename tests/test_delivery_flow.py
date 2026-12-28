@@ -27,6 +27,8 @@ class EmptyCredentials:
 
 @pytest.fixture
 def delivery(tmp_path, monkeypatch):
+    from pipeline import media_timeline
+    monkeypatch.setattr(media_timeline, 'probe_media_duration_ms', lambda *a, **k: 1000)
     root = tmp_path / "jobs"
     root.mkdir()
     monkeypatch.setattr(jobs_module, "JOBS_ROOT", root)
@@ -45,9 +47,11 @@ def delivery(tmp_path, monkeypatch):
         csrf_token=tokens[2], launch_challenge=tokens[3],
     )
     with TestClient(app_module.app) as client:
-        assert client.post("/api/session/bootstrap", headers={
+        response = client.post("/api/session/bootstrap", headers={
             "origin": "http://testserver", "X-Subtitle-Bootstrap": tokens[1],
-        }).status_code == 200
+        })
+        assert response.status_code == 200
+        client.headers["X-Subtitle-Proof"] = response.json()["proof_token"]
         client.headers["X-Subtitle-CSRF"] = tokens[2]
         folder = root / "delivery-test"
         folder.mkdir()

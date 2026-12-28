@@ -20,10 +20,15 @@ import logging
 import os
 import re
 import unicodedata
+from functools import lru_cache
 from typing import Dict, List
 
 from pipeline.languages import normalize_language_pair
 from pipeline.translation_memory import normalize_source
+from pipeline.translate.term_senses import (
+    literal_term_bindings, scoped_term_hints, unscoped_game_terms, source_phrase_guidance,
+)
+from pipeline.translate.context_evidence import build_context_evidence, format_context_evidence, context_term_bindings
 
 log = logging.getLogger("prompt_builder")
 
@@ -38,6 +43,12 @@ _KO_FEWSHOT_PARTICLE_TAILS = (
 
 # 语言显示标签（few-shot 示例前缀）
 _LANG_LABELS = {"en": "EN", "ja": "JA", "ko": "KO"}
+
+
+@lru_cache(maxsize=512)
+def _tricky_pattern(pattern: str):
+    escaped = re.escape(pattern).replace(r"\ ", r"\s+")
+    return re.compile(rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])", re.I)
 
 
 class PromptBuilder:
@@ -79,9 +90,15 @@ class PromptBuilder:
                 "{subtitles}", "".join(missing) + "{subtitles}", 1
             )
         # 加载易错词修正表
+        self.evidence_layout = 'source-quotes-v1'
+        self.term_scope_layout = 'source-local-v2'
+        self.tm_match_policy = 'exact-cue-v1'
         self.source_language = normalize_language_pair({
             "source_language": source_language,
         })["source_language"]
+        # Old paid manifests explicitly select the legacy layout on resume.
+        self.output_scope_layout = 'target-context-split-v1'
+        self.tricky_scope = 'target-id-v1'
         tricky_path = os.path.join(
             support_data_dir or os.path.dirname(template_path),
             'tricky_terms.json',
@@ -116,6 +133,26 @@ class PromptBuilder:
         Returns:
             完整的 Prompt 字符串，可直接发送给 LLM
         """
+        if (not isinstance(self.tm_match_policy, str)
+                or self.tm_match_policy not in ('exact-cue-v1', 'legacy-batch-substring-v1')):
+            raise ValueError('Unknown translation memory match policy')
+        if self.term_scope_layout not in {'source-local-v3', 'source-local-v2', 'source-local-v1', 'legacy-global-v1'}:
+            raise ValueError('Unknown term scope layout')
+        source_local = self.term_scope_layout in {'source-local-v1', 'source-local-v2', 'source-local-v3'}
+        available_terms = {**(full_glossary or {}), **(established_terms or {}), **(glossary or {})}
+        if source_local:
+            # Polysemes must never be global locks. The per-ID section below
+            # carries their source-local class or ordinary meaning instead.
+            glossary = unscoped_game_terms(glossary, self.source_language, scope_layout=self.term_scope_layout)
+            full_glossary = unscoped_game_terms(full_glossary, self.source_language, scope_layout=self.term_scope_layout)
+            established_terms = unscoped_game_terms(established_terms, self.source_language, scope_layout=self.term_scope_layout)
+            global_context = dict(global_context or {})
+            original_known = dict(global_context.get('known_terms') or {})
+            known = unscoped_game_terms(original_known, self.source_language, scope_layout=self.term_scope_layout)
+            global_context['known_terms'] = known
+            suppressed = set(original_known.values()) - set(known.values())
+            global_context['entities'] = [value for value in global_context.get('entities', [])
+                                          if value not in suppressed]
         glossary_text = self._format_glossary(glossary)
 
         # 如果提供了完整术语表，追加到 glossary section
@@ -132,6 +169,14 @@ class PromptBuilder:
             subtitles_text = self._format_subtitles_with_context(batch, all_subs)
         else:
             subtitles_text = self._format_subtitles(batch)
+        if self.output_scope_layout != 'legacy-inline-v1':
+            ids = ', '.join(str(sub.id) for sub in batch)
+            subtitles_text = (
+                f'【本批输出清单】\n仅输出 {len(batch)} 条，ID 顺序为：{ids}\n'
+                '下方只读参考、词表及任务证据的 ID 不是输出清单；不得翻译参考行。'
+                '每条译文只含该 ID 原文的信息，不能将别的 ID 的内容移入，也不能遗漏当前 ID。\n\n'
+                + subtitles_text
+            )
 
         # 跨批次术语锚定
         established_section = self._format_established_terms(
@@ -139,14 +184,25 @@ class PromptBuilder:
         )
 
         format_example = self._format_example(batch)
-        tricky_text = self._format_tricky_terms(subtitles_text)
+        if self.tricky_scope == 'target-id-v1':
+            tricky_text = self._target_tricky_terms(batch)
+        elif self.tricky_scope == 'legacy-context':
+            tricky_text = self._format_tricky_terms(subtitles_text)
+        else:
+            raise ValueError("Unknown hard-term scope")
         global_context_section = self._format_global_context(global_context)
         dialogue_memory_section = self._format_dialogue_memory(batch, all_subs)
         translation_memory_section = self._format_translation_memory(
             batch, translation_memory
         )
 
-        prompt = self._template.format(
+        template = self._template
+        if source_local:
+            # The bundled current-story synopsis is not source evidence for an
+            # older trailer. Explicit task evidence and actual source remain.
+            template = re.sub(r'【游戏背景（帮助理解，绝不输出到译文）】\s*.*?(?=【|\{global_context_section\}|\Z)',
+                              '', template, flags=re.S)
+        prompt = template.format(
             glossary=glossary_text,
             established_terms_section=established_section,
             subtitles=subtitles_text,
@@ -157,6 +213,78 @@ class PromptBuilder:
             translation_memory_section=translation_memory_section,
         )
 
+        task_terms = {}
+        task_pack = (global_context or {}).get('task_evidence')
+        if task_pack:
+            from pipeline.task_evidence import term_evidence_for_cues
+            task_terms = term_evidence_for_cues(task_pack, batch, self.source_language)
+            lines = ['【逐条任务证据】',
+                     '仅适用于列出的 ID，优先于该 ID 的通用词表和全片已锁定词；其他 ID 不得沿用。',
+                     '这是本任务审校者确认的对应关系，不是模型生成的新身份或人工 Gold。']
+            for subtitle in batch:
+                for proof in task_terms[subtitle.id]:
+                    lines.append(f"[{subtitle.id}] {proof['source']} = {proof['target']}" )
+                    if self.evidence_layout == 'audit-json-v1':
+                        lines.append('  ' + json.dumps(proof, ensure_ascii=False))
+                    elif self.evidence_layout == 'source-quotes-v1':
+                        # The binding/hash/URI is validated locally and remains in
+                        # the task evidence file. Preserve every semantic quote.
+                        lines.append('  对应原文：' + json.dumps(proof['source_quote'], ensure_ascii=False))
+                        lines.append('  依据原文：' + json.dumps(proof['evidence_quote'], ensure_ascii=False))
+                    else:
+                        raise ValueError('Unknown prompt evidence layout')
+            if any(task_terms.values()):
+                section = '\n'.join(lines) + '\n\n'
+                prompt = prompt.replace('【字幕】', section+'【字幕】', 1) if '【字幕】' in prompt else section+prompt
+        context_evidence = build_context_evidence(batch, all_subs, self.source_language)
+        sense_lines = [
+            (f"参考 ID={subtitle.id}：{term} = {target}" if source_local
+             else f"[{subtitle.id}] {term} = {target}")
+            for subtitle in batch
+            for term, target in {**literal_term_bindings(subtitle.text, available_terms, self.source_language, source_local=source_local, scope_layout=self.term_scope_layout),
+                                 **context_term_bindings(subtitle.text, context_evidence[subtitle.id], available_terms, self.source_language)}.items()
+            if term.casefold() not in {proof['source'].casefold() for proof in task_terms.get(subtitle.id, [])}
+        ]
+        if sense_lines:
+            section = ("【当前 ID 的普通词义】\n以下仅适用于列出的 ID，优先于通用游戏术语与已锁定译名；其他 ID 保持原术语。\n"
+                       + ('这是词义参考，不是完整译文；必须完整翻译对应待译原文，保留主体、动作、数字及语气，不得只输出参考词。\n' if source_local else '')
+                       + '\n'.join(sense_lines) + '\n\n')
+            prompt = prompt.replace('【字幕】', section+'【字幕】', 1) if '【字幕】' in prompt else section+prompt
+        if source_local:
+            unscoped_available_terms = unscoped_game_terms(
+                available_terms, self.source_language, scope_layout=self.term_scope_layout,
+            )
+            scoped_lines = [f'参考 ID={subtitle.id}：{term} = {target}'
+                            for subtitle in batch
+                            for term, target in scoped_term_hints(subtitle.text, available_terms, self.source_language, scope_layout=self.term_scope_layout).items()
+                            if term not in unscoped_available_terms
+                            and target == available_terms[term]
+                            and term.casefold() not in {proof['source'].casefold() for proof in task_terms.get(subtitle.id, [])}]
+            phrase_lines = [f'参考 ID={subtitle.id}：{hint}' for subtitle in batch
+                            for hint in source_phrase_guidance(subtitle.text, self.source_language, scope_layout=self.term_scope_layout)]
+            if scoped_lines or phrase_lines:
+                section = ('【逐条词义范围】\n以下只适用于对应ID，不是全片锁定专名；普通词不凭游戏主题或大写变成武器类别。\n'
+                           '这是词义参考，不是完整译文；必须完整翻译对应待译原文，保留主体、动作、数字及语气，不得只输出参考词。\n'
+                           + '\n'.join(scoped_lines + phrase_lines) + '\n\n')
+                prompt = prompt.replace('【字幕】', section+'【字幕】', 1) if '【字幕】' in prompt else section+prompt
+        if self.term_scope_layout in {'source-local-v2', 'source-local-v3'}:
+            from pipeline.translate.semantic_guidance import source_semantic_guidance
+            semantic_lines = []
+            for subtitle in batch:
+                for note in source_semantic_guidance(subtitle.text, self.source_language, scope_layout=self.term_scope_layout)[:4]:
+                    span = note.get('source_span', '')
+                    if span and span in subtitle.text:
+                        semantic_lines.append(
+                            f"参考 ID={subtitle.id}：原文片段{json.dumps(span, ensure_ascii=False)}；{note['explanation']}"
+                        )
+            if semantic_lines:
+                section = ('【当前 ID 的语义核对参考】\n'
+                           '以下只帮助核对当前原文，不能替代完整译文；完整source优先，保留原文主体、关系、动作、数字和语气，不能补造未确认内容。\n'
+                           + '\n'.join(semantic_lines) + '\n\n')
+                prompt = prompt.replace('【字幕】', section+'【字幕】', 1) if '【字幕】' in prompt else section+prompt
+        context_section = format_context_evidence(context_evidence, layout=self.evidence_layout)
+        if context_section:
+            prompt = prompt.replace('【字幕】', context_section+'【字幕】', 1) if '【字幕】' in prompt else context_section+prompt
         return prompt
 
     # ---- 格式化辅助方法（可被子类覆写以定制格式） ----
@@ -196,6 +324,22 @@ class PromptBuilder:
             start = max(0, position - context_window)
             end = min(len(all_subs), position + context_window + 1)
             included_positions.update(range(start, end))
+
+        if self.output_scope_layout != 'legacy-inline-v1':
+            context_lines = []
+            for position in sorted(included_positions):
+                sub = all_subs[position]
+                if sub.id not in batch_ids:
+                    text = sub.text.replace('\n', ' ')
+                    context_lines.append(f'参考 ID={sub.id}：{text}')
+            if context_lines:
+                lines.extend(['【仅供理解的相邻原文，不输出】', *context_lines, ''])
+            lines.append('【本批待译原文】')
+            # Current source comes from batch, including IDs absent from all_subs.
+            for sub in batch:
+                text = sub.text.replace('\n', ' ')
+                lines.append(f'>>> [{sub.id}] {text} <<<')
+            return '\n'.join(lines)
 
         for position in sorted(included_positions):
             sub = all_subs[position]
@@ -287,23 +431,43 @@ class PromptBuilder:
         batch: list,
         entries: list[dict] | None,
     ) -> str:
+        if (not isinstance(self.tm_match_policy, str)
+                or self.tm_match_policy not in ('exact-cue-v1', 'legacy-batch-substring-v1')):
+            raise ValueError('Unknown translation memory match policy')
         if not entries or not batch:
             return ""
-        target_text = normalize_source(" ".join(
-            str(sub.text).replace("\n", " ") for sub in batch
-        ), source_language=self.source_language)
-        matched = []
-        for entry in entries:
-            if not entry.get("approved"):
-                continue
-            source = str(entry.get("source", "")).strip()
-            final = str(entry.get("final", "")).strip()
-            source_key = str(entry.get("source_normalized", "")).strip()
-            source_key = source_key or normalize_source(
-                source, source_language=self.source_language,
-            )
-            if source_key and final and source_key in target_text:
-                matched.append((source, final))
+        if self.tm_match_policy == 'legacy-batch-substring-v1':
+            target_text = normalize_source(" ".join(
+                str(sub.text).replace("\n", " ") for sub in batch
+            ), source_language=self.source_language)
+            matched = []
+            for entry in entries:
+                if not entry.get("approved"):
+                    continue
+                source = str(entry.get("source", "")).strip()
+                final = str(entry.get("final", "")).strip()
+                source_key = str(entry.get("source_normalized", "")).strip()
+                source_key = source_key or normalize_source(
+                    source, source_language=self.source_language,
+                )
+                if source_key and final and source_key in target_text:
+                    matched.append((source, final))
+        else:
+            # A direct approved translation applies only to one complete cue.
+            # Cached source_normalized is not evidence for a different source.
+            target_sources = {
+                normalize_source(str(sub.text), source_language=self.source_language)
+                for sub in batch
+            } - {""}
+            matched = []
+            for entry in entries:
+                if not entry.get("approved"):
+                    continue
+                source = str(entry.get("source", "")).strip()
+                final = str(entry.get("final", "")).strip()
+                source_key = normalize_source(source, source_language=self.source_language)
+                if source_key and final and source_key in target_sources:
+                    matched.append((source, final))
         sections = []
         if matched:
             lines = ["【已人工批准的历史译法】"]
@@ -455,6 +619,18 @@ class PromptBuilder:
             ],
         }
 
+    def _target_tricky_terms(self, batch):
+        lines = []
+        for item in self._tricky_terms:
+            pattern = item.get("pattern", "")
+            if not pattern or item.get("hard", True) is False:
+                continue
+            match = _tricky_pattern(pattern).search
+            ids = [str(row.id) for row in batch if match(row.text)]
+            if ids:
+                lines.append(f"  {pattern} → {item.get('correct', '')}（仅限 ID {', '.join(ids)}）")
+        return "\n".join(lines) if lines else "（无）"
+
     def _format_tricky_terms(self, source_text: str = "") -> str:
         """只注入当前字幕实际出现的易错词，避免每批重复发送整张表。"""
         if not self._tricky_terms:
@@ -465,12 +641,7 @@ class PromptBuilder:
                 continue
             pattern = item.get('pattern', '')
             correct = item.get('correct', '')
-            escaped_pattern = re.escape(pattern).replace(r"\ ", r"\s+")
-            if pattern and re.search(
-                rf"(?<![A-Za-z0-9]){escaped_pattern}(?![A-Za-z0-9])",
-                source_text,
-                re.IGNORECASE,
-            ):
+            if pattern and _tricky_pattern(pattern).search(source_text):
                 lines.append(f"  {pattern} → {correct}")
         return '\n'.join(lines) if lines else "（无）"
 

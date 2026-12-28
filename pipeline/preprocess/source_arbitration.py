@@ -19,9 +19,15 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
+from pipeline.config import Config
 from pipeline.languages import normalize_language_pair
+from pipeline.preprocess.glossary import GlossaryDB
+from pipeline.preprocess.asr_normalize import (
+    load_asr_corrections, normalize_asr_text, scoped_corrections,
+)
 from pipeline.parser.srt_parser import timestamp_to_ms
 
 # ---------------------------------------------------------------- 归一化
@@ -40,11 +46,14 @@ _NEGATION_MARKERS = {
 _CJK_NEGATION_MARKERS = ("不", "没", "未", "无", "無", "别", "別")
 
 # 韩文/日文连续音节（专名候选形态）
-_KO_RUN = re.compile(r"[\uac00-\ud7af]{2,6}")
-_JA_KATAKANA_RUN = re.compile(r"[\u30a1-\u30f6]{2,6}")
+_KO_RUN = re.compile(r"[\uac00-\ud7af]{2,}")
+_JA_KATAKANA_RUN = re.compile(r"[\u30a1-\u30f6][\u30a1-\u30f6\u30fc]+")
 
 # 韩文高频功能词/感叹词（非专名，过滤用）
 _KO_STOPWORDS = {
+    # Whole polite predicates only. A bare -니다 is not enough to reject a handle.
+    "보냅니다", "떠오릅니다", "나아갑니다", "갑니다", "봅니다", "마주칩니다",
+    "떠납니다", "알려줍니다", "이야기해줍니다", "갇힙니다", "해줍니다",
 "은", "는", "이", "가", "을", "를", "의", "에", "도", "만", "와", "과",
 "나", "다", "지", "죠", "네", "요", "거", "게", "군", "구나", "잖아",
 "거든", "니까", "지만", "는데", "면서", "라도", "조차", "부터", "까지",
@@ -133,6 +142,9 @@ _KO_STOPWORDS = {
 "되고", "되며", "되면", "될", "된",
 "있고", "있으며", "있으면", "있을",
 "없고", "없으며", "없으면", "없을",
+    # Universal Korean titles / honorifics / interrogatives (never unknown proper names)
+    "선생", "선생님", "박사", "박사님", "교수", "교수님", "여러분",
+    "없나", "있나", "알고", "모르고",
 }
 
 _JA_STOPWORDS = {
@@ -145,6 +157,9 @@ _JA_STOPWORDS = {
     "マジ", "まじ", "めっちゃ", "ちょっと", "すごく", "かなり", "本当",
     "ほんと", "やっぱ", "やはり", "おい", "ねえ", "うわ", "ああ", "ええ",
     "はい", "いいえ", "うん", "んー", "あのさ", "ちょ", "いや", "やめ",
+    # Closed-class Japanese katakana personal pronouns / discourse adverbs
+    "オレ", "ボク", "ワタシ", "アタシ", "キミ", "オマエ", "アナタ", "アンタ",
+    "アイツ", "コイツ", "ソイツ", "ヤツ", "テメエ", "キサマ", "ホント", "ダメ", "ムリ",
 }
 
 _KO_PARTICLE_SUFFIX = ("은", "는", "이", "가", "을", "를", "의", "에", "도",
@@ -319,42 +334,40 @@ class ArbitrationKnowledge:
 
     @classmethod
     def from_data_dir(cls, data_dir: str = None, game: str = "wuwa",
-                      source_language: str = "ko") -> "ArbitrationKnowledge":
-        root = data_dir or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+                      source_language: str = "ko", *, database=None) -> "ArbitrationKnowledge":
+        root = data_dir or Config.DATA_DIR
         knowledge = cls(source_language=source_language, game=game)
 
-        # asr_corrections.json
-        ac_path = os.path.join(root, "asr_corrections.json")
-        if os.path.isfile(ac_path):
-            try:
-                knowledge.asr_corrections = json.loads(
-                    open(ac_path, encoding="utf-8-sig").read())
-            except (OSError, ValueError):
-                knowledge.asr_corrections = {}
-
-        # glossary.db
+        filename = "asr_corrections_en.json" if source_language == "en" else "asr_corrections.json"
+        ac_path = os.path.join(root, filename)
         try:
-            from pipeline.preprocess.glossary import load_glossary_db
-            database = load_glossary_db(root)
-            items = database.list_all(game=game, source_language=source_language)
-            for item in items:
-                src = str(item.get("source_term", "")).strip()
-                tgt = str(item.get("target_term", "")).strip()
+            knowledge.asr_corrections = scoped_corrections(
+                load_asr_corrections(ac_path, source_language), source_language,
+            )
+        except (OSError, ValueError):
+            knowledge.asr_corrections = {}
+
+        # English uses this knowledge for Entity Guard, even though its
+        # candidates never enter the dual-source arbitration loop.
+        if source_language in {"en", "ja", "ko"}:
+            if database is None:
+                database = GlossaryDB(os.path.join(root, "glossary.db"), read_only=True)
+            terms = database.arbitration_terms(game, source_language)
+            for source, target in terms.items():
+                src = str(source).strip()
+                tgt = str(target).strip()
                 if src:
                     knowledge.known_source_terms.add(src)
                 if tgt:
                     knowledge.known_target_terms.add(tgt)
                 if src and tgt:
                     knowledge.source_to_target[src] = tgt
-        except Exception:
-            pass
 
         # 人物表（ko_person_terms.json / ja_person_terms.json）
         person_file = os.path.join(root, f"{source_language}_person_terms.json")
         if os.path.isfile(person_file):
             try:
-                payload = json.loads(open(person_file, encoding="utf-8-sig").read())
+                payload = json.loads(Path(person_file).read_text(encoding="utf-8-sig"))
                 for item in payload.get("terms", []):
                     src = str(item.get("source", "")).strip()
                     if src:
@@ -370,7 +383,7 @@ class ArbitrationKnowledge:
         tm_path = os.path.join(root, "translation_memory.json")
         if os.path.isfile(tm_path):
             try:
-                payload = json.loads(open(tm_path, encoding="utf-8-sig").read())
+                payload = json.loads(Path(tm_path).read_text(encoding="utf-8-sig"))
                 for entry in payload.get("entries", []):
                     if not entry.get("approved"):
                         continue
@@ -389,12 +402,7 @@ class ArbitrationKnowledge:
 
     def normalize_via_corrections(self, text: str) -> str:
         """长词优先替换 ASR 变体（与 asr_normalize 同策略，供打分用）。"""
-        if not text or not self.asr_corrections:
-            return text
-        pattern = re.compile("|".join(
-            re.escape(k) for k in sorted(
-                self.asr_corrections, key=len, reverse=True)))
-        return pattern.sub(lambda m: self.asr_corrections[m.group(0)], text)
+        return normalize_asr_text(text, self.asr_corrections)
 
 
 # ---------------------------------------------------------------- 专名候选
@@ -465,6 +473,23 @@ def _extract_entity_candidates(text: str, knowledge: ArbitrationKnowledge) -> Li
     candidates = []
     seen = set()
     for run in runs:
+        if lang == "ko":
+            # A polite or quotative copula can follow a name ("메카우터입니다", "메타라고").
+            # Keep the stem, while ignoring unambiguous predicates and composite verb endings
+            # before particle stripping can hide "-보는/-하는/-고는".
+            if run.endswith((
+                "합니다", "했습니다", "하겠습니다", "되었습니다", "됩니다",
+                "보는", "하는", "되는", "가는", "오는", "주는", "받는",
+                "쓰는", "먹는", "없는", "있는", "않는", "고는",
+                "없나", "있나", "껏",
+            )):
+                continue
+            copula = re.fullmatch(r"(.{2,}?)(?:이었습니다|였습니다|입니다|이라고|라고)", run)
+            if copula:
+                stem = copula.group(1)
+                if stem in stopwords or any(stem.endswith(s) for s in _KO_VERBAL_SUFFIXES):
+                    continue
+                run = stem
         if run in seen:
             continue
         seen.add(run)
@@ -473,6 +498,8 @@ def _extract_entity_candidates(text: str, knowledge: ArbitrationKnowledge) -> Li
         # 先剥离助词（게이트를 → 게이트, 인류가 → 인류）
         stripped = _strip_particle_tail(run) if lang == "ko" else run
         if stripped in stopwords:
+            continue
+        if lang == "ko" and stripped in seen and stripped != run:
             continue
         # 再检查动词活用尾（在助词剥离后检查，避免 게이드는 被误跳过）
         if lang == "ko" and any(stripped.endswith(s) for s in _KO_VERBAL_SUFFIXES):
@@ -661,7 +688,10 @@ def arbitrate_candidates(
     if lang == "en":
         return {}
 
-    knowledge = ArbitrationKnowledge.from_data_dir(data_dir, game=game, source_language=lang)
+    database = GlossaryDB(os.path.join(data_dir or Config.DATA_DIR, "glossary.db"), read_only=True)
+    knowledge = ArbitrationKnowledge.from_data_dir(
+        data_dir, game=game, source_language=lang, database=database,
+    )
     candidates = list(candidates)
 
     # 视频级已确认实体：所有证据中出现的已知术语
@@ -674,13 +704,8 @@ def arbitrate_candidates(
                 continue
             for entity in _extract_entity_candidates(text, knowledge):
                 unknown_freq[entity] += 1
-            try:
-                from pipeline.preprocess.glossary import load_glossary_db
-                database = load_glossary_db(data_dir)
-                context_known.update(database.extract_from_text(
-                    text, game=game, source_language=lang).keys())
-            except Exception:
-                pass
+            context_known.update(database.extract_from_text(
+                text, game=game, source_language=lang).keys())
     repeated_unknowns = {e for e, count in unknown_freq.items() if count >= 2}
 
     results: Dict[str, ArbitratedUnit] = {}
@@ -935,6 +960,8 @@ _ZH_COMMON = {
     "来了", "冲了", "秒了", "赢了", "输了", "死了", "活了", "走了", "来了",
     "确实", "其实", "反正", "总之", "比如", "例如", "部分", "所有", "很多",
     "很快", "很久", "很好", "不好", "不错", "一般", "普通", "简单", "复杂",
+    "晚安", "早安", "午安", "谢谢", "拜拜", "哈哈", "呵呵", "嘿嘿", "啦啦",
+    "安全", "安宁", "安心", "安静", "安排", "安装", "安慰",
 }
 
 # 高频功能字（2026-08-11 Phase 7）：专名（人名/地名）几乎不含这些字。
@@ -957,14 +984,58 @@ _ZH_TRANSLITERATION_CHARS = set(
     "玛梅米莫穆娜奈妮宁诺帕佩普奇琪乔青萨赛森莎斯塔泰特提瓦"
     "维温乌西希夏香肖谢亚雅伊尤扎泽兹尔恩姆蕾姆塔洛蒂娅茜薇"
     "迪娅娜尼卡尔特斯菲萝蜜黛芭婕芭妮莲娜伊芙凯尔"
+    "登顿德格雷贡弗曼汉堡琳"
+)
+_ZH_HONORIFIC_SUFFIX_RE = re.compile(
+    r"(?:老师|先生|小姐|女士|大人|殿下|阁下|博士|教授|医生|队长|长官|同学|前辈|学姐|学长)"
+)
+_ZH_STRUCTURAL_BOUNDARY_RE = re.compile(
+    r"[的了在是把被让给和与或很我你他她它叫说问看去来这那要会能得着过]"
 )
 
-# 音译形态判定：run 中 ≥50% 字符是音译字 → 可能是外来专名音译
+
 def _is_zh_transliteration(run: str) -> bool:
     if not run:
         return False
     hits = sum(1 for ch in run if ch in _ZH_TRANSLITERATION_CHARS)
-    return hits / len(run) >= 0.5
+    if len(run) == 2:
+        return hits == 2
+    func_hits = sum(1 for ch in run if ch in _ZH_FUNCTION_CHARS)
+    return hits >= 2 and hits / len(run) >= 0.5 and func_hits / len(run) < 0.5
+
+
+def _extract_zh_transliteration_spans(text: str) -> List[str]:
+    """Extract intact transliteration-anchored spans without fixed-width window slicing."""
+    spans: List[str] = []
+    for clause in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        n = len(clause)
+        i = 0
+        while i < n:
+            if clause[i] not in _ZH_TRANSLITERATION_CHARS:
+                i += 1
+                continue
+            j = i + 1
+            while j < n and (j - i) < 8:
+                ch = clause[j]
+                if ch in _ZH_TRANSLITERATION_CHARS:
+                    j += 1
+                elif (
+                    ch not in _ZH_FUNCTION_CHARS
+                    and j + 1 < n
+                    and clause[j + 1] in _ZH_TRANSLITERATION_CHARS
+                    and (j + 1 - i) < 8
+                ):
+                    # Allow at most 1 non-function bridge char inside a multi-char name (e.g. 奥尔海登).
+                    j += 1
+                else:
+                    break
+            span = clause[i:j]
+            while span and span[-1] not in _ZH_TRANSLITERATION_CHARS:
+                span = span[:-1]
+            if len(span) >= 2 and _is_zh_transliteration(span):
+                spans.append(span)
+            i = max(j, i + 1)
+    return spans
 
 
 def detect_hallucinated_entities(
@@ -990,7 +1061,14 @@ def detect_hallucinated_entities(
         return []
     known_zh = knowledge.known_target_terms
     # 提取连续 2~4 汉字串
-    runs = re.findall(r"[\u4e00-\u9fff]{2,4}", chinese_text)
+    masked_text = chinese_text
+    for term in sorted((t for t in known_zh if t and len(t) >= 2), key=len, reverse=True):
+        if term in masked_text:
+            masked_text = masked_text.replace(term, " ")
+    # 常见中文结构虚词与称谓后缀作为切分边界，并按音译锚定区间提取，避免定长 4 字切碎专名
+    masked_text = _ZH_HONORIFIC_SUFFIX_RE.sub(" ", masked_text)
+    masked_text = _ZH_STRUCTURAL_BOUNDARY_RE.sub(" ", masked_text)
+    runs = _extract_zh_transliteration_spans(masked_text)
     risks = []
     seen = set()
     for run in runs:
@@ -1020,6 +1098,12 @@ _EN_ZH_NAMED_CONTEXT = re.compile(
     r"(?:名为|叫作|叫|前往|来自|加入|使用|装备)"
     r"([一-鿿]{2,6}?)(?=的|了|中|里|，|。|！|？|$)"
 )
+# Interrogatives, pronouns, and aspect particles inside "叫..." / "使用..."
+# (e.g. "它们叫什么来着？", "使用这个", "来自哪里") are ordinary Chinese syntax,
+# never hallucinated entity names.
+_ZH_NAMED_CONTEXT_NON_ENTITY_CHARS = frozenset(
+    "什么哪谁啥怎这那我你他她它们自己来着吗呢啊吧嘛个些"
+)
 _EN_ZH_QUOTED = re.compile(r"[《「『“](?P<name>[一-鿿]{2,8})[》」』”]")
 
 
@@ -1041,8 +1125,17 @@ def _detect_english_hallucinated_entities(
 
     discoveries = []
     discoveries.extend(match.group(0) for match in _EN_ZH_TRANSLITERATION.finditer(chinese_text))
-    discoveries.extend(match.group(1) for match in _EN_ZH_NAMED_CONTEXT.finditer(chinese_text))
-    discoveries.extend(match.group("name") for match in _EN_ZH_QUOTED.finditer(chinese_text))
+    discoveries.extend(
+        match.group(1) for match in _EN_ZH_NAMED_CONTEXT.finditer(chinese_text)
+        if not any(ch in _ZH_NAMED_CONTEXT_NON_ENTITY_CHARS for ch in match.group(1))
+    )
+    # Quotation marks also enclose ordinary speech such as “我去不了”.
+    # Require the same transliteration evidence used by the unquoted path;
+    # source-side unknown entity discovery remains an independent risk signal.
+    discoveries.extend(
+        match.group("name") for match in _EN_ZH_QUOTED.finditer(chinese_text)
+        if _is_zh_transliteration(match.group("name"))
+    )
     risks = []
     seen = set()
     for candidate in discoveries:
@@ -1055,7 +1148,10 @@ def _detect_english_hallucinated_entities(
             for term in authorised if term
         ):
             continue
-        if any(candidate in common for common in _ZH_COMMON):
+        if any(
+            candidate in common or (2 <= len(common) <= 6 and common in candidate)
+            for common in _ZH_COMMON
+        ):
             continue
         risks.append(candidate)
     return risks

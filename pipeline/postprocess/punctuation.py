@@ -20,6 +20,39 @@ Punctuation Normalizer — 中英文标点规范化
 import re
 
 
+# A bounded lexical rule, not URL validation or a network lookup. Ambiguous
+# adjacent ASCII punctuation stays in the URL; Chinese separators end it.
+_URL_RE = re.compile(
+    r'''(?<![A-Za-z0-9_])(?:https?://|www\.)[^\s<>"'，。！？；：、]+''',
+    re.IGNORECASE,
+)
+
+
+def protected_url_spans(text: str) -> list[tuple[int, int]]:
+    return [match.span() for match in _URL_RE.finditer(text)]
+
+
+def strip_display_full_stops(text: str) -> str:
+    """Remove cue-final sentence stops, preserving a complete final URL."""
+    value = text.rstrip()
+    protected_end = max((end for _, end in protected_url_spans(value)), default=0)
+    return value[:protected_end] + re.sub(r'[.。]+$', '', value[protected_end:])
+
+
+def _normalize_plain(text: str) -> str:
+    # Recognize ellipses before ordinary full stops can erase them.
+    text = text.replace('...', '…')
+    text = re.sub(r'[.。]{3,}', '…', text)
+    horizontal_space = r'[^\S\r\n]*'
+    text = re.sub(',' + horizontal_space, '，', text)
+    text = re.sub(r'(?<!\d)\.(?!\d)' + horizontal_space, '。', text)
+    for old, new in (('!', '！'), (r'\?', '？'), (':', '：'), (';', '；')):
+        text = re.sub(old + horizontal_space, new, text)
+    # Retain the existing repeat-compression policy; preserve mixed marks.
+    text = re.sub(r'！{2,}', '！', text)
+    return re.sub(r'？{2,}', '？', text)
+
+
 class PunctuationNormalizer:
     """
     标点规范化器。
@@ -48,38 +81,17 @@ class PunctuationNormalizer:
         if not text or not text.strip():
             return text
 
-        # 1. 删除末尾句号（规则4）
-        text = re.sub(r'[.。]+$', '', text.strip())
-
-        # 2. 逗号转换（去除紧随的英文空格）
-        text = re.sub(r',\s*', '，', text)
-
-        # 3. 句号类：非数字间的英文句号转中文句号
-        text = re.sub(r'(?<!\d)\.(?!\d)\s*', '。', text)
-
-        # 4. 感叹号/问号（去除紧随空格）
-        text = re.sub(r'!\s*', '！', text)
-        text = re.sub(r'\?\s*', '？', text)
-
-        # 5. 冒号/分号（去除紧随空格）
-        text = re.sub(r':\s*', '：', text)
-        text = re.sub(r';\s*', '；', text)
-
-        # 6. 省略号
-        text = text.replace('...', '…')
-        text = re.sub(r'[.。]{3,}', '…', text)
-
-        # 7. 去重合并：连续相同中文标点
-        text = re.sub(r'！{2,}', '！', text)
-        text = re.sub(r'？{2,}', '？', text)
-
-        # 8. 去掉末尾多余标点（尾字符只要是标点就删）
-        text = re.sub(r'[，。；：！？、]+$', '', text)
-        # 如果移除后为空且原文非空，保留原文（不应全删）
-        if not text.strip():
-            text = text.rstrip()
-
-        return text.strip()
+        text = text.strip()
+        pieces, cursor = [], 0
+        for match in _URL_RE.finditer(text):
+            pieces.append(_normalize_plain(text[cursor:match.start()]))
+            pieces.append(match.group())
+            cursor = match.end()
+        # Only the actual unprotected suffix is eligible for trailing cleanup.
+        # Question/exclamation marks and ellipses carry meaning and stay.
+        tail = _normalize_plain(text[cursor:])
+        pieces.append(re.sub(r'[.，。；：、]+$', '', tail))
+        return ''.join(pieces).strip()
 
     def normalize_batch(self, texts: list) -> list:
         """批量处理"""

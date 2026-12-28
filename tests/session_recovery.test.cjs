@@ -5,28 +5,32 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../web/static/workbench-core.js'), 'utf8');
 
-function harness(respond) {
+function harness(respond, {hash = '#bootstrap=synthetic-test-only', bootstrap = true} = {}) {
   const calls = [], events = [];
-  const location = {hash:'', pathname:'/app', search:'?view=review&job=current-task'};
+  const location = {hash, pathname:'/app', search:'?view=review&job=current-task', origin:'http://127.0.0.1:8888'};
   const window = {
     location, history:{replaceState(_a,_b,url) { location.hash=''; this.url=url; }},
     setTimeout, clearTimeout, dispatchEvent: event => events.push(event.type),
   };
   vm.runInNewContext(source, {
-    window, URLSearchParams, Headers, AbortController,
+    window, URL, URLSearchParams, Headers, AbortController,
     CustomEvent: class { constructor(type) { this.type=type; } },
-    fetch: async (url, options) => { calls.push({url,options}); return respond(url, options); },
+    fetch: async (url, options) => {
+      calls.push({url,options});
+      if (bootstrap && url === '/api/session/bootstrap') return ok({csrf_token:'old-csrf',proof_token:'page-proof'});
+      return respond(url, options);
+    },
   });
   return {core:window.SubtitleWorkbenchCore,window,calls,events};
 }
 const ok = data => new Response(JSON.stringify(data), {status:200});
 const denied = (status=401, code='') => new Response(JSON.stringify({detail:'Denied',code}), {status});
 
-test('missing cookie at initialization is session expiry, not an empty list', async () => {
-  const h=harness(() => denied());
+test('refresh without in-memory proof is session expiry and cannot restore from cookie', async () => {
+  const h=harness(() => {throw Error('must not restore from cookie');}, {hash:''});
   await assert.rejects(h.core.apiRequest('/api/jobs'), {status:401});
   await assert.rejects(h.core.apiRequest('/api/jobs'), {status:401});
-  assert.deepEqual(h.calls.map(c=>c.url), ['/api/session']);
+  assert.deepEqual(h.calls.map(c=>c.url), []);
   assert.deepEqual(h.events, ['subtitle-session-expired']);
 });
 
@@ -48,11 +52,11 @@ test('rejected POST is never replayed; explicit reconnect refreshes CSRF and kee
 });
 
 test('reconnect failure remains blocked without background traffic', async () => {
-  const h=harness(()=>denied());
+  const h=harness(()=>denied(), {bootstrap:false});
   await assert.rejects(h.core.apiRequest('/api/jobs'));
   await assert.rejects(h.core.reconnectLocalSession());
   await assert.rejects(h.core.apiRequest('/api/jobs'));
-  assert.equal(h.calls.length,2);
+  assert.equal(h.calls.length,1);
   assert.equal(h.events.length,1);
 });
 
@@ -87,10 +91,11 @@ test('late failure from previous epoch cannot invalidate renewed session', async
 });
 
 test('bootstrap fragment removed while current task stays in URL', async () => {
-  const h=harness(()=>ok({csrf_token:'csrf'}));
+  const h=harness(()=>ok({ok:true}));
   h.window.location.hash='#bootstrap=synthetic-test-only';
   await h.core.apiRequest('/api/jobs');
   assert.equal(h.window.location.hash,'');
   assert.equal(h.window.history.url,'/app?view=review&job=current-task');
   assert.equal(h.calls[0].url,'/api/session/bootstrap');
+  assert.equal(h.calls.at(-1).options.headers.get('X-Subtitle-Proof'),'page-proof');
 });

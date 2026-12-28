@@ -55,7 +55,7 @@ def test_tracked_tree_has_no_personal_home_paths_or_emails():
         if not relative:
             continue
         path = ROOT / relative
-        if path in excluded or path.stat().st_size > 10 * 1024 * 1024:
+        if not path.is_file() or path in excluded or path.stat().st_size > 10 * 1024 * 1024:
             continue
         try:
             content = path.read_text(encoding="utf-8")

@@ -1,0 +1,698 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "human_gold": false,
+  "authorship": "machine-authored/unreviewed",
+  "cases": [
+    {
+      "id": "holdout-en-01",
+      "language": "en",
+      "source": "I tried pulling for Zhezhi, but she never came home.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "attempt_result"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-02",
+      "language": "en",
+      "source": "I got Xiangli Yao on pull 37, rather than just trying for him.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "attempt_result"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-03",
+      "language": "en",
+      "source": "I haven't obtained Shorekeeper, although I spent 48 pulls on her banner.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "attempt_result"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-04",
+      "language": "en",
+      "source": "I can switch to Verina, but I don't want to do it yet.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ability_willingness"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-05",
+      "language": "en",
+      "source": "I'd gladly dodge, but I cannot move while this animation is playing.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ability_willingness"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-06",
+      "language": "en",
+      "source": "It isn't that he refuses to heal us; his skill is still on cooldown.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ability_willingness"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-07",
+      "language": "en",
+      "source": "Please close the left menu before starting the challenge.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "mood"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-08",
+      "language": "en",
+      "source": "The left menu is closed, so we can start the challenge.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "mood"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-09",
+      "language": "en",
+      "source": "Don't press that button until the counter reaches 9.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "mood"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-10",
+      "language": "en",
+      "source": "Your friend's account has Jiyan; my account doesn't.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ownership"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-11",
+      "language": "en",
+      "source": "This is her teammate's build, rather than her own build.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ownership"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-12",
+      "language": "en",
+      "source": "His sister gave my brother this controller.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ownership"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-13",
+      "language": "en",
+      "source": "My sibling will join later; I haven't told you their gender.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-14",
+      "language": "en",
+      "source": "Her brother is joining, but I don't know whether he is older or younger.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-15",
+      "language": "en",
+      "source": "Your younger sister cleared it before my older brother did.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-16",
+      "language": "en",
+      "source": "They alone are playing on this account.",
+      "context": [
+        "By 'they', I mean Changli."
+      ],
+      "split": "holdout",
+      "tags": [
+        "reference"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-17",
+      "language": "en",
+      "source": "She will take the next turn.",
+      "context": [
+        "Changli and Shorekeeper are waiting."
+      ],
+      "split": "holdout",
+      "tags": [
+        "reference"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-18",
+      "language": "en",
+      "source": "Changli is ready now.",
+      "context": [
+        "Changli is Verina's older sister."
+      ],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-19",
+      "language": "en",
+      "source": "Close this window after saving the file.",
+      "context": [
+        "Here, window means the glass window."
+      ],
+      "split": "holdout",
+      "tags": [
+        "word_sense"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-en-20",
+      "language": "en",
+      "source": "The charge is almost complete.",
+      "context": [
+        "Here, charge means charging the phone battery."
+      ],
+      "split": "holdout",
+      "tags": [
+        "word_sense"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-01",
+      "language": "ja",
+      "source": "折枝を引こうとしたけど、結局出なかった。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "attempt_result"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-02",
+      "language": "ja",
+      "source": "相里要は37回目で引けた。狙っただけじゃないよ。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "attempt_result"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-03",
+      "language": "ja",
+      "source": "漂泊者を使っているけど、ショアキーパーはまだ引けていない。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "attempt_result"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-04",
+      "language": "ja",
+      "source": "ヴェリーナに交代できるけど、今は交代したくない。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ability_willingness"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-05",
+      "language": "ja",
+      "source": "避けたいけど、この演出の間は動けない。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ability_willingness"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-06",
+      "language": "ja",
+      "source": "回復したくないんじゃなくて、スキルがまだ使えないんだ。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ability_willingness"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-07",
+      "language": "ja",
+      "source": "挑戦を始める前に、左のメニューを閉じてください。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "mood"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-08",
+      "language": "ja",
+      "source": "左のメニューは閉じているから、挑戦を始められる。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "mood"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-09",
+      "language": "ja",
+      "source": "カウンターが9になるまで、そのボタンを押さないで。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "mood"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-10",
+      "language": "ja",
+      "source": "君の友達のアカウントには忌炎がいるけど、僕のにはいない。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ownership"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-11",
+      "language": "ja",
+      "source": "これは彼女自身の装備じゃなくて、彼女の仲間の装備だよ。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ownership"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-12",
+      "language": "ja",
+      "source": "彼のお姉さんが僕の弟にこのコントローラーをくれた。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ownership"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-13",
+      "language": "ja",
+      "source": "私のきょうだいも後で来る。性別はまだ言っていないよ。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-14",
+      "language": "ja",
+      "source": "彼女の兄弟も参加するけど、年上か年下かは知らない。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-15",
+      "language": "ja",
+      "source": "君の妹は僕の兄より先にクリアした。",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-16",
+      "language": "ja",
+      "source": "あの人だけがこのアカウントで遊んでいる。",
+      "context": [
+        "「あの人」とは長離のことです。"
+      ],
+      "split": "holdout",
+      "tags": [
+        "reference"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-17",
+      "language": "ja",
+      "source": "彼女が次に攻撃する。",
+      "context": [
+        "長離とショアキーパーが待っている。"
+      ],
+      "split": "holdout",
+      "tags": [
+        "reference"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-18",
+      "language": "ja",
+      "source": "ミラが待っている。",
+      "context": [
+        "ミラはリナの姉です。"
+      ],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-19",
+      "language": "ja",
+      "source": "この窓を閉めて。",
+      "context": [
+        "ここで窓とはガラスの窓を意味する。"
+      ],
+      "split": "holdout",
+      "tags": [
+        "word_sense"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ja-20",
+      "language": "ja",
+      "source": "充電がもうすぐ終わる。",
+      "context": [
+        "ここで充電とは携帯の電池を充電することを意味する。"
+      ],
+      "split": "holdout",
+      "tags": [
+        "word_sense"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-01",
+      "language": "ko",
+      "source": "절지를 뽑으려고 했지만 끝내 나오지 않았어요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "attempt_result"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-02",
+      "language": "ko",
+      "source": "상리요는 37번째에 뽑았어요. 노리기만 한 건 아니에요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "attempt_result"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-03",
+      "language": "ko",
+      "source": "파수꾼 배너에 48번 썼지만 아직 파수꾼을 얻지 못했어요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "attempt_result"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-04",
+      "language": "ko",
+      "source": "벨리나로 바꿀 수는 있지만 지금은 바꾸고 싶지 않아요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ability_willingness"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-05",
+      "language": "ko",
+      "source": "피하고 싶지만 이 연출 중에는 움직일 수 없어요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ability_willingness"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-06",
+      "language": "ko",
+      "source": "회복하기 싫은 게 아니라 스킬을 아직 쓸 수 없는 거예요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ability_willingness"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-07",
+      "language": "ko",
+      "source": "도전을 시작하기 전에 왼쪽 메뉴를 닫아 주세요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "mood"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-08",
+      "language": "ko",
+      "source": "왼쪽 메뉴가 닫혀 있으니 도전을 시작할 수 있어요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "mood"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-09",
+      "language": "ko",
+      "source": "숫자가 9가 될 때까지 그 버튼을 누르지 마세요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "mood"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-10",
+      "language": "ko",
+      "source": "네 친구 계정에는 기염이 있지만 내 계정에는 없어요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ownership"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-11",
+      "language": "ko",
+      "source": "이건 그녀 자신의 장비가 아니라 그녀의 팀원 장비예요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ownership"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-12",
+      "language": "ko",
+      "source": "그의 누나가 내 남동생에게 이 컨트롤러를 줬어요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "ownership"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-13",
+      "language": "ko",
+      "source": "내 동생도 나중에 올 거예요. 성별은 아직 말하지 않았어요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-14",
+      "language": "ko",
+      "source": "그녀의 형제도 참여하지만 나이가 더 많은지는 몰라요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-15",
+      "language": "ko",
+      "source": "네 여동생이 내 형보다 먼저 깼어요.",
+      "context": [],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-16",
+      "language": "ko",
+      "source": "그 사람만 이 계정으로 하고 있어요.",
+      "context": [
+        "'그 사람'은 장리를 가리켜요."
+      ],
+      "split": "holdout",
+      "tags": [
+        "reference"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-17",
+      "language": "ko",
+      "source": "그녀가 다음에 공격할 거예요.",
+      "context": [
+        "장리와 파수꾼이 기다리고 있어요."
+      ],
+      "split": "holdout",
+      "tags": [
+        "reference"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-18",
+      "language": "ko",
+      "source": "미라가 기다려요.",
+      "context": [
+        "미라는 리나의 언니입니다."
+      ],
+      "split": "holdout",
+      "tags": [
+        "kinship"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-19",
+      "language": "ko",
+      "source": "이 창을 닫아 주세요.",
+      "context": [
+        "여기서 창은 유리창을 뜻해요."
+      ],
+      "split": "holdout",
+      "tags": [
+        "word_sense"
+      ],
+      "human_gold": false
+    },
+    {
+      "id": "holdout-ko-20",
+      "language": "ko",
+      "source": "불을 꺼 주세요.",
+      "context": [
+        "여기서 불은 방의 조명을 뜻해요."
+      ],
+      "split": "holdout",
+      "tags": [
+        "word_sense"
+      ],
+      "human_gold": false
+    }
+  ]
+}

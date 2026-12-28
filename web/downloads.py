@@ -11,6 +11,8 @@ import signal
 import subprocess
 import sys
 import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
@@ -18,6 +20,10 @@ from urllib.parse import parse_qs, urlparse
 from pipeline.config import Config
 from pipeline.pipeline_manifest import PipelineCancelled
 from pipeline.languages import normalize_language_pair
+from pipeline.video_range import boundary_audit_path, normalize_range, resolve_range, section_args, write_range_srt
+from web.storage_preflight import (
+    StorageEstimate, check_storage, estimate_download_storage,
+)
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
 YOUTUBE_HOSTS = {
@@ -33,7 +39,60 @@ VIDEO_QUALITY_HEIGHTS = {
     "480": 480,
 }
 BROWSER_COOKIE_SOURCES = {"chrome"}
+
+
+class YouTubeAuthenticationRequired(RuntimeError):
+    """An explicit downloader sign-in request, with a fixed public help code."""
+    error_code = 'youtube_auth_required'
+
+
 _PROGRESS_MARKER = "SUBTITLE_PROGRESS "
+_METADATA_SIGNIN_HINT = 'ERROR: Sign in to confirm'
+MEDIA_NO_PROGRESS_SECONDS = 90
+
+
+class _MediaProgress:
+    """A media-only idle deadline; status chatter does not renew it."""
+    def __init__(self, output: Path, video_id: str):
+        self.output, self.video_id = output, video_id
+        self.last_progress = time.monotonic()
+        self.next_scan = self.last_progress
+        self.percent = self.media_seconds = -1.0
+        self.sizes = self._sizes()
+
+    def _sizes(self):
+        sizes = {}
+        for path in self.output.glob(f'{self.video_id}.*'):
+            if (not _MEDIA_PROGRESS_FILE_RE.search(path.name)
+                    or path.is_symlink()):
+                continue
+            try:
+                if path.is_file(): sizes[path.name] = path.stat().st_size
+            except OSError:
+                continue  # A fragment can be renamed while sampling.
+        return sizes
+
+    def check(self, line=''):
+        now = time.monotonic()
+        match = re.match(r'^SUBTITLE_PROGRESS\s+(\d+(?:\.\d+)?)%', line.strip())
+        if match:
+            percent = float(match[1])
+            if self.percent < percent <= 100:
+                self.percent = percent; self.last_progress = now
+        match = re.match(r'^\s*(?:frame=\s*\d+|size=\s*\d+).*?\btime=(\d+):(\d+):(\d+(?:\.\d+)?)',line)
+        if match:
+            seconds = int(match[1])*3600 + int(match[2])*60 + float(match[3])
+            if seconds > self.media_seconds:
+                self.media_seconds = seconds; self.last_progress = now
+        if now >= self.next_scan:
+            for name,size in self._sizes().items():
+                if size > self.sizes.get(name,0): self.last_progress = now
+                self.sizes[name] = max(size,self.sizes.get(name,0))
+            self.next_scan = now + 1
+        if now-self.last_progress >= MEDIA_NO_PROGRESS_SECONDS:
+            raise RuntimeError('视频下载长时间无进展，已停止本次下载；请重试下载视频，已完成的字幕保留')
+
+
 _VTT_TIMING_RE = re.compile(
     r"^\s*(?P<start>(?:\d+:)?\d{2}:\d{2}\.\d{3})\s+-->\s+"
     r"(?P<end>(?:\d+:)?\d{2}:\d{2}\.\d{3})(?:\s+.*)?$"
@@ -65,6 +124,9 @@ _POSIX_PATH_RE = re.compile(r"(?<![\w:/])/(?:[^\s\"'|<>]+/)+[^\s\"'|<>]*")
 
 _VIDEO_FILE_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv"}
 _AUDIO_FILE_SUFFIXES = {".m4a", ".opus", ".mp3", ".aac", ".ogg", ".flac"}
+_MEDIA_PROGRESS_FILE_RE = re.compile(
+    '(?:' + '|'.join(re.escape(suffix) for suffix in sorted(_VIDEO_FILE_SUFFIXES | _AUDIO_FILE_SUFFIXES))
+    + r')(?:\.part(?:-Frag\d+)?(?:\.part)?)?$', re.IGNORECASE)
 # yt-dlp 未合并完的残留分片形如 <id>.f616.mp4 / <id>.f251.m4a。
 _FRAGMENT_RE = re.compile(r"\.f\d+\.", re.IGNORECASE)
 
@@ -73,6 +135,14 @@ def _redact_paths(text: str) -> str:
     """Strip filesystem paths from a message destined for the job log."""
     text = _WINDOWS_PATH_RE.sub(_PATH_REDACTED, text)
     return _POSIX_PATH_RE.sub(_PATH_REDACTED, text)
+
+
+def _redact_download_output(text: str) -> str:
+    # Media URLs may carry signed access tokens. They are never useful to a
+    # public progress log; keep HTTP status and error categories instead.
+    text = re.sub(r"https?://[^\s\"'<>]+", "<媒体地址已省略>", str(text), flags=re.I)
+    text = re.sub(r"(?i)\b(?:cookie|authorization)\s*[:=]\s*[^\r\n]+", "<请求凭据已省略>", text)
+    return _redact_paths(text)
 
 
 def _summarize_yt_dlp_error(lines: list[str]) -> str:
@@ -95,7 +165,7 @@ def _summarize_yt_dlp_error(lines: list[str]) -> str:
     else:
         non_empty = [str(raw).strip() for raw in lines if str(raw).strip()]
         summary = non_empty[-1] if non_empty else "未知错误"
-    return _redact_paths(summary)[:_SUMMARY_MAX_CHARS]
+    return _redact_download_output(summary)[:_SUMMARY_MAX_CHARS]
 
 
 def _classify_download_failure(text: str) -> str:
@@ -158,7 +228,43 @@ def _build_quality_strategies(video_quality: str) -> list[dict]:
     ]
 
 
-def _build_js_runtime_args() -> list[str]:
+def _installed_tool(name: str, excluded_dir: Path | None = None) -> str | None:
+    """Search explicit absolute PATH directories, never cwd or task contents."""
+    excluded = excluded_dir.resolve() if excluded_dir is not None else None
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        directory = Path(entry.strip().strip('"'))
+        if not directory.is_absolute():
+            continue
+        try:
+            directory = directory.resolve()
+            if excluded is not None and directory.is_relative_to(excluded):
+                continue
+            # Python 3.11's which() checks an absolute path literally before
+            # applying PATHEXT. Enumerate suffixes within this one safe directory.
+            suffixes = [""]
+            if os.name == "nt":
+                suffixes += [suffix for suffix in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep)
+                             if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", suffix)]
+            for suffix in suffixes:
+                found = shutil.which(str(directory / (name + suffix)))
+                if found:
+                    candidate = Path(found).resolve()
+                    if excluded is None or not candidate.is_relative_to(excluded):
+                        return str(candidate)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _build_ffmpeg_args(output_dir: Path) -> list[str]:
+    ffmpeg = _installed_tool("ffmpeg", output_dir)
+    # An explicit missing location tells yt-dlp to proceed without FFmpeg;
+    # omitting the option would let its nested process search task cwd again.
+    location = ffmpeg or str(Path(__file__).resolve().parents[1] / "runtime" / "bin")
+    return ["--ffmpeg-location", location]
+
+
+def _build_js_runtime_args(output_dir: Path | None = None) -> list[str]:
     """Declare the local JS runtime yt-dlp should use to solve challenges.
 
     只声明 runtime，不显式打开 --remote-components ejs:github：那会让
@@ -166,12 +272,38 @@ def _build_js_runtime_args() -> list[str]:
     行为已经足够（本机已验证匿名全自动下载可用）。
     """
     for runtime in ("deno", "node"):
-        if shutil.which(runtime):
-            return ["--js-runtimes", runtime]
-    return []
+        executable = _installed_tool(runtime, output_dir)
+        if executable:
+            return ["--no-js-runtimes", "--js-runtimes", f"{runtime}:{executable}"]
+    return ["--no-js-runtimes"]
 
 
-def _build_resilience_args() -> list[str]:
+def validate_fragment_concurrency(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 8:
+        raise ValueError("下载分片并发必须是1到8的整数")
+    return value
+
+
+def _try_range_with_fallback(*args, fallback_receipt: Path, emit=None, **kwargs):
+    from web.range_media import RangeMediaError, try_download_range_clip
+    from web.job_storage import atomic_json
+    try:
+        return try_download_range_clip(*args, **kwargs)
+    except RangeMediaError as error:
+        # Only the code crosses the transport boundary. Signed CDN URLs,
+        # request headers and exception chains are never persisted.
+        if error.error_code != "range_not_supported":
+            raise
+        atomic_json(fallback_receipt, {"schema_version": 1,
+            "reason": error.error_code, "fallback": "yt_dlp",
+            "permanent_range_unsupported": error.error_code == "range_not_supported",
+            "capability_cached": False, "credentials_saved": False})
+        if emit:
+            emit(f"范围下载回退原生下载（{error.error_code}）")
+        return None
+
+
+def _build_resilience_args(fragment_concurrency: int | None = None) -> list[str]:
     """Return yt-dlp network-resilience flags from ``Config``.
 
     单 worker 串行下载时，一条挂起的连接会堵死整条队列；yt-dlp 默认不设
@@ -183,8 +315,10 @@ def _build_resilience_args() -> list[str]:
         args += ["--socket-timeout", f"{Config.YTDLP_SOCKET_TIMEOUT:g}"]
     if Config.YTDLP_RETRY_SLEEP_SECONDS > 0:
         args += ["--retry-sleep", f"{Config.YTDLP_RETRY_SLEEP_SECONDS:g}"]
-    if Config.YTDLP_CONCURRENT_FRAGMENTS > 1:
-        args += ["--concurrent-fragments", str(Config.YTDLP_CONCURRENT_FRAGMENTS)]
+    concurrency = validate_fragment_concurrency(
+        Config.YTDLP_CONCURRENT_FRAGMENTS if fragment_concurrency is None else fragment_concurrency)
+    if concurrency > 1:
+        args += ["--concurrent-fragments", str(concurrency)]
     if Config.YTDLP_USER_AGENT:
         args += ["--user-agent", Config.YTDLP_USER_AGENT]
     if Config.YTDLP_GEO_BYPASS:
@@ -199,6 +333,7 @@ def _pick_video_file(output_dir: Path, video_id: str) -> Path | None:
         if path.is_file()
         and path.stat().st_size > 0
         and path.suffix.casefold() in _VIDEO_FILE_SUFFIXES
+        and '.prepared-' not in path.name.casefold()
     ]
     if not matches:
         return None
@@ -217,14 +352,15 @@ def _pick_video_file(output_dir: Path, video_id: str) -> Path | None:
     return min(matches, key=priority)
 
 
-def _merge_with_ffmpeg(output_dir: Path, video_id: str) -> bool:
+def _merge_with_ffmpeg(output_dir: Path, video_id: str, cancel_check=None,
+                       storage_check=None) -> bool:
     """Re-mux / merge yt-dlp leftovers when its own merge step crashed.
 
     yt-dlp 合并崩溃时通常留下 ``<id>.fXXX.mp4`` 与 ``<id>.fXXX.m4a`` 分片。
     这里只做 ``-c copy``，不转码，也不去猜分片编号 —— 按后缀挑候选即可。
     找不到候选、或本机没有 ffmpeg 时返回 False，交给上层按普通失败处理。
     """
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = _installed_tool("ffmpeg", output_dir)
     if not ffmpeg:
         return False
     candidates = [
@@ -246,20 +382,45 @@ def _merge_with_ffmpeg(output_dir: Path, video_id: str) -> bool:
     if not video_sources:
         return False
     for source in video_sources:
+        if cancel_check and cancel_check():
+            raise PipelineCancelled("任务已取消")
+        source_bytes = source.stat().st_size
+        if audio_sources:
+            source_bytes += audio_sources[0].stat().st_size
+        estimate = StorageEstimate("download", source_bytes, source_bytes, "metadata")
+        if storage_check:
+            storage_check(estimate)
+        else:
+            check_storage(estimate, output_dir)
         command = [ffmpeg, "-y", "-i", str(source)]
         if audio_sources:
             command += ["-i", str(audio_sources[0])]
         command += ["-c", "copy", "-f", "mp4", str(target)]
         try:
-            completed = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=900,
-            )
+            if cancel_check is None:
+                completed = subprocess.run(
+                    command, env=_download_child_env(), stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                    errors="replace", timeout=900,
+                )
+            else:
+                completed = subprocess.Popen(
+                    command, env=_download_child_env(), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                deadline = time.monotonic() + 900
+                while completed.poll() is None:
+                    if cancel_check() or time.monotonic() >= deadline:
+                        completed.terminate()
+                        try:
+                            completed.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            completed.kill()
+                            completed.wait()
+                        raise PipelineCancelled("任务已取消")
+                    time.sleep(0.2)
+                if cancel_check():
+                    raise PipelineCancelled("任务已取消")
         except (OSError, subprocess.SubprocessError):
             continue
         if (
@@ -280,6 +441,39 @@ def _merge_with_ffmpeg(output_dir: Path, video_id: str) -> bool:
     return False
 
 
+def _stop_download_process_tree(process) -> None:
+    """Stop yt-dlp plus its FFmpeg children; preserve their partial files."""
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            import ctypes
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
+            if not length or length >= len(buffer):
+                raise OSError("System directory unavailable")
+            result = subprocess.run(
+                [str(Path(buffer.value) / "taskkill.exe"), "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=3, shell=False,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if result.returncode == 0:
+                process.wait(timeout=3)
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=3)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    process.kill()
+    process.wait(timeout=3)
+
+
 def _language_label(source_language: str) -> str:
     return {"en": "英语", "ja": "日语", "ko": "韩语"}.get(source_language, source_language)
 
@@ -290,33 +484,35 @@ def _project_runtime_deps_dir() -> Path:
 
 
 def _download_child_env() -> dict[str, str]:
-    """Return the child environment used to run yt-dlp.
+    """Pass OS/network support, never Python injection or provider secrets."""
+    allowed = {
+        "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE",
+        "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+        "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+        "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+    }
+    return {name: value for name, value in os.environ.items() if name.upper() in allowed}
 
-    start_web.bat runs the bundled runtime with ``PYTHONPATH=.runtime_deps``
-    (yt-dlp and friends live there, not in the runtime's site-packages).  The
-    download subprocess must use the same dependency layout so the module
-    resolves the way the Web process itself was launched.  When ``.runtime_deps``
-    exists it is prepended to PYTHONPATH (deduplicated); otherwise the inherited
-    environment is kept unchanged so a venv/site-packages launch behaves as
-    before.
+
+def _download_module_command() -> list[str]:
+    """Isolate task cwd/user site while retaining the installed runtime layout.
+
+    ``-I`` keeps the interpreter's venv/site-packages and embedded ``_pth``
+    paths, but excludes cwd and Python environment injection. The source
+    launcher's project-owned dependency directory is added explicitly because
+    isolated mode deliberately ignores its PYTHONPATH setting. This directory,
+    the interpreter and its site configuration are trusted installation files.
     """
-    env = dict(os.environ)
     runtime_deps = _project_runtime_deps_dir()
-    if not runtime_deps.is_dir():
-        return env
-    existing = env.get("PYTHONPATH", "").split(os.pathsep)
-    entries: list[str] = [str(runtime_deps)]
-    seen = {str(runtime_deps)}
-    for entry in existing:
-        if entry and entry not in seen:
-            seen.add(entry)
-            entries.append(entry)
-    env["PYTHONPATH"] = os.pathsep.join(entries)
-    return env
+    worker = Path(__file__).resolve().with_name('download_worker.py')
+    return [sys.executable, '-I', str(worker), str(runtime_deps.resolve()) if runtime_deps.is_dir() else '']
 
 
 def _display_download_line(line: str) -> str:
     """Localise the ASCII-only yt-dlp progress marker in the parent process."""
+    line = _redact_download_output(line)
     if line.startswith(_PROGRESS_MARKER):
         return "下载进度 " + line[len(_PROGRESS_MARKER):]
     return line
@@ -444,6 +640,8 @@ def _subtitle_language_selector(source_language: str) -> str:
         return "ja,ja-JP,ja.*"
     if source_language == "ko":
         return "ko,ko-KR,ko.*"
+    if source_language == "en":
+        return "en,en-orig"
     return source_language
 
 
@@ -489,6 +687,18 @@ def _pick_source_subtitle(
     return min(matches, key=priority)
 
 
+def _same_contents(left: Path, right: Path) -> bool:
+    if left.stat().st_size != right.stat().st_size:
+        return False
+    with left.open("rb") as a, right.open("rb") as b:
+        while True:
+            chunk = a.read(65536)
+            if chunk != b.read(65536):
+                return False
+            if not chunk:
+                return True
+
+
 def _dedupe_subtitle_variants(
     output: Path, video_id: str, source_language: str, keep: Path,
 ) -> None:
@@ -497,7 +707,8 @@ def _dedupe_subtitle_variants(
     ``--write-subs --write-auto-subs`` writes both the manually uploaded track
     (``<id>.<lang>.srt``) and the auto-generated original track
     (``<id>.<lang>-orig.srt``), which are often byte-identical.  Keep only the
-    selected track plus any ``.cleaned``/``.aligned`` files; delete the rest.
+    selected track plus any ``.cleaned``/``.aligned`` files. Only byte-identical
+    copies may be removed; differing source evidence must remain available.
     """
     keep_resolved = keep.resolve()
     for path in output.glob(f"{video_id}*"):
@@ -513,7 +724,8 @@ def _dedupe_subtitle_variants(
             re.IGNORECASE,
         ):
             try:
-                path.unlink()
+                if _same_contents(path, keep):
+                    path.unlink()
             except OSError:
                 pass
 
@@ -555,6 +767,12 @@ def run_download(
     emit: Callable[[str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     source_language: str = "en",
+    storage_metadata: dict | None = None,
+    probe_storage_metadata: bool = False,
+    storage_check: Callable[[StorageEstimate], None] | None = None,
+    clip_options: dict | None = None,
+    prepare_for_burn: bool = False,
+    fragment_concurrency: int | None = None,
 ) -> dict[str, str]:
     """Run yt-dlp in small explicit stages and return only verified artifacts.
 
@@ -569,21 +787,24 @@ def run_download(
     video_quality = str(video_quality).strip().lower()
     # 校验清晰度取值（非法值在此抛出）；实际 format 由下载策略内部生成。
     video_format_selector(video_quality)
-    output = Path(output_dir)
+    output = Path(output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
 
-    # APP-SUPPLY-001: always use the audited environment's module.  A PATH
-    # executable must never receive the path of a private Cookie file.
-    #
-    # The child must run with the same module layout as the Web launcher
-    # (start_web.bat prefers the bundled runtime with PYTHONPATH=.runtime_deps,
-    # where yt_dlp lives instead of in site-packages).  `-I` isolation would
-    # strip PYTHONPATH and make every download fail there, so we invoke
-    # `python -m yt_dlp` without isolation and prepend `.runtime_deps` to the
-    # child's PYTHONPATH when present (see _download_child_env).
-    base = [sys.executable, "-m", "yt_dlp"]
+    raw_emit = emit
+    if raw_emit is not None:
+        def emit(message):
+            try:
+                raw_emit(message)
+            except (OSError, ValueError):
+                pass  # Transient monitoring writes cannot abort a media worker.
+
+    # Module loading must never search the job directory or caller PYTHONPATH.
+    base = _download_module_command()
 
     prefix = base + [
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-update",
         "--newline",
         "--retries", "10",
         "--fragment-retries", "10",
@@ -593,9 +814,10 @@ def run_download(
     ]
     # 网络弹性参数（socket 超时/重试间隔/分片并发）：防止一条挂起的连接
     # 堵死单 worker 串行队列。取值全部来自 env，见 Config.YTDLP_*。
-    prefix += _build_resilience_args()
+    prefix += _build_resilience_args(fragment_concurrency)
     # 显式声明本机 JS runtime，让 yt-dlp 解 n/challenge 时不必回退猜测。
-    prefix += _build_js_runtime_args()
+    prefix += _build_js_runtime_args(output)
+    prefix += _build_ffmpeg_args(output)
     if proxy.strip():
         prefix += ["--proxy", proxy.strip()]
     if cookies_file.strip():
@@ -613,9 +835,11 @@ def run_download(
     authentication_enabled = bool(cookies_file.strip() or browser)
 
     artifacts: dict[str, str] = {}
+    scope = normalize_range(clip_options or {})
 
     def _run_capture(
         args: list[str], label: str, command_prefix: list[str] | None = None,
+        *, capture_metadata: bool = False, monitor_media: bool = False,
     ) -> tuple[bool, list[str]]:
         """Run yt-dlp, streaming output through *emit*, without raising.
 
@@ -626,6 +850,8 @@ def run_download(
             raise PipelineCancelled("任务已取消")
         if emit:
             emit(label)
+
+        media_progress = _MediaProgress(output, video_id) if monitor_media else None
 
         popen_options = {
             "cwd": output,
@@ -643,56 +869,124 @@ def run_download(
         process = subprocess.Popen(
             (command_prefix or prefix) + args, **popen_options)
         last_lines: list[str] = []
-        lines: queue.Queue[str | None] = queue.Queue()
+        metadata_signin_required = False
+        from pipeline.process_output import OutputBuffer
+        lines = OutputBuffer()
 
         def read_output() -> None:
             try:
                 assert process.stdout is not None
                 for raw_line in process.stdout:
-                    lines.put(raw_line)
+                    if not lines.offer(raw_line):
+                        break
             finally:
-                lines.put(None)
+                lines.offer(None)
 
         reader = threading.Thread(target=read_output, daemon=True)
         reader.start()
+        metadata_deadline = time.monotonic() + 60 if capture_metadata else None
 
         def stop_process() -> None:
-            if process.poll() is not None:
-                return
-            try:
-                if os.name == "nt":
-                    process.send_signal(signal.CTRL_BREAK_EVENT)
-                else:
-                    os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=3)
-            except (OSError, subprocess.TimeoutExpired):
-                process.kill()
-                process.wait()
+            lines.stopped.set()
+            _stop_download_process_tree(process)
 
-        while True:
-            if cancel_check and cancel_check():
-                stop_process()
-                raise PipelineCancelled("任务已取消")
-            try:
-                line = lines.get(timeout=0.2)
-            except queue.Empty:
-                if process.poll() is not None and not reader.is_alive():
+        last_cancel_check: float | None = None
+        last_progress_emit: float | None = None
+        try:
+            if cancel_check:
+                if cancel_check():
+                    stop_process()
+                    raise PipelineCancelled("任务已取消")
+                last_cancel_check = time.monotonic()
+            while True:
+                if cancel_check or metadata_deadline is not None:
+                    now = time.monotonic()
+                    if cancel_check and (last_cancel_check is None or now - last_cancel_check >= 0.15):
+                        last_cancel_check = now
+                        if cancel_check():
+                            stop_process()
+                            raise PipelineCancelled("任务已取消")
+                    if metadata_deadline is not None and now >= metadata_deadline:
+                        stop_process()
+                        reader.join(timeout=1)
+                        return False, ["视频空间元数据预检超时"]
+                if media_progress is not None:
+                    media_progress.check()
+                try:
+                    line = lines.get(timeout=0.2)
+                except queue.Empty:
+                    if cancel_check:
+                        last_cancel_check = time.monotonic()
+                        if cancel_check():
+                            stop_process()
+                            raise PipelineCancelled("任务已取消")
+                    if process.poll() is not None and not reader.is_alive():
+                        break
+                    continue
+                if line is None:
                     break
-                continue
-            if line is None:
-                break
-            line = _display_download_line(line.strip())
-            if not line:
-                continue
-            if emit:
-                emit(line)
-            last_lines.append(line)
-            if len(last_lines) > 20:
-                last_lines.pop(0)
+                if media_progress is not None:
+                    media_progress.check(line)
+                if capture_metadata:
+                    # dump-single-json includes signed media URLs/cookie-bearing
+                    # headers. It is strictly private and never reaches emit/logs.
+                    line = line.strip()
+                    if line.startswith('ERROR:') and 'sign in to confirm' in line.casefold():
+                        metadata_signin_required = True
+                    if line.startswith("{") and len(line) <= 4 * 1024**2:
+                        last_lines.append(line)
+                        if len(last_lines) > 2:
+                            last_lines.pop(0)
+                    continue
+                raw_stripped = line.strip()
+                is_progress = raw_stripped.startswith(_PROGRESS_MARKER)
+                line = _display_download_line(raw_stripped)
+                if not line:
+                    continue
+                if is_progress:
+                    now_emit = time.monotonic()
+                    is_complete = "100%" in raw_stripped or "100.0%" in raw_stripped
+                    if (
+                        last_progress_emit is not None
+                        and not is_complete
+                        and (now_emit - last_progress_emit) < 0.8
+                    ):
+                        continue
+                    last_progress_emit = now_emit
+                if emit:
+                    emit(line)
+                last_lines.append(line)
+                if len(last_lines) > 20:
+                    last_lines.pop(0)
 
-        process.wait()
-        reader.join(timeout=1)
-        return (not process.returncode, last_lines)
+            # EOF is not process termination. Continue enforcing cancellation
+            # and the metadata deadline if a child closed stdout early.
+            while process.poll() is None:
+                if cancel_check and cancel_check():
+                    stop_process()
+                    raise PipelineCancelled("任务已取消")
+                if metadata_deadline is not None and time.monotonic() >= metadata_deadline:
+                    stop_process()
+                    return False, ["视频空间元数据预检超时"]
+                if media_progress is not None:
+                    media_progress.check()
+                time.sleep(0.1)
+            process.wait()
+            reader.join(timeout=1)
+            if capture_metadata and process.returncode:
+                # Failed private JSON is not diagnostic text: its title may
+                # resemble an error and headers must never reach summaries.
+                return False, [_METADATA_SIGNIN_HINT] if metadata_signin_required else []
+            return (not process.returncode, last_lines)
+        finally:
+            try:
+                stop_process()
+            except (OSError, subprocess.SubprocessError):
+                pass
+            reader.join(timeout=1)
+            if process.stdout is not None:
+                process.stdout.close()
+
 
     def _raise_failure(label: str, lines: list[str]) -> None:
         """Classify collected output and raise the matching user-facing error."""
@@ -710,13 +1004,19 @@ def run_download(
                 "后台进程）后重试；若仍失败，请直接粘贴 cookies.txt 内容"
             )
         if kind in (FAILURE_RATE_LIMIT, FAILURE_BOT_CHALLENGE):
+            # A bare 403/signature failure is not evidence of a login demand.
+            # Preserve the existing handling, but type concrete sign-in output
+            # so the job boundary does not erase its existing recovery action.
+            error_type = (YouTubeAuthenticationRequired
+                          if 'sign in to confirm' in '\n'.join(lines[-10:]).casefold()
+                          else RuntimeError)
             if authentication_enabled:
-                raise RuntimeError(
+                raise error_type(
                     "YouTube 仍拒绝当前 Cookie。请先在所选浏览器登录 "
                     "YouTube；若 Chrome 读取失败，请关闭浏览器后重试，"
                     "或改为粘贴最新的 cookies.txt 内容"
                 )
-            raise RuntimeError(
+            raise error_type(
                 "YouTube 已触发限流或机器人验证。请换用稳定的网络出口，"
                 "再选择自动读取 Google Chrome，或直接粘贴从已登录 "
                 "YouTube 会话导出的 cookies.txt 内容"
@@ -763,7 +1063,10 @@ def run_download(
                     position = current_prefix.index("--cookies")
                     del current_prefix[position:position + 2]
 
-                args = ["-f", strategy["format"], "--write-info-json"]
+                args = ["-f", strategy["format"]] + section_args(scope)
+                # yt-dlp applies ffmpeg_i before every remote input. Its own
+                # socket timeout does not bound the external FFmpeg reader.
+                args += ['--downloader-args','ffmpeg_i:-rw_timeout 30000000']
                 if strategy["merge_output_format"]:
                     args += [
                         "--merge-output-format",
@@ -780,7 +1083,7 @@ def run_download(
                 else:
                     label = f"正在下载视频（{strategy['label']}）"
 
-                ok, lines = _run_capture(args, label, current_prefix)
+                ok, lines = _run_capture(args, label, current_prefix, monitor_media=True)
                 last_label, last_lines = label, lines
                 if ok:
                     return
@@ -789,7 +1092,8 @@ def run_download(
 
                 if (
                     kind == FAILURE_MERGE_CRASH
-                    and _merge_with_ffmpeg(output, video_id)
+                    and _merge_with_ffmpeg(output, video_id, cancel_check=cancel_check,
+                                           storage_check=storage_check)
                 ):
                     if emit:
                         emit("yt-dlp 合并异常，已改用 ffmpeg 本地合并完成")
@@ -817,17 +1121,244 @@ def run_download(
 
         _raise_failure(last_label, last_lines)
 
+    if scope["clip_enabled"]:
+        metadata = storage_metadata
+        if metadata is None:
+            ok, lines = _run_capture(["--skip-download", "--dump-single-json", url], "正在验证视频剪切范围", capture_metadata=True)
+            if not ok:
+                _raise_failure("范围时长预检", lines)
+            for line in reversed(lines):
+                try:
+                    value = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(value, dict):
+                    metadata = value
+                    break
+        scope = resolve_range(scope, (metadata or {}).get("duration"))
+        storage_metadata = metadata
+        scope_path = output / "clip-scope.json"
+        scope_path.write_text(json.dumps(scope, ensure_ascii=False, indent=2), encoding="utf-8")
+        artifacts["clip_scope"] = str(scope_path)
+        if emit:
+            emit("只处理选定范围；精确切点可能需要重编码")
+
+    # --- Declared-language subtitles ---
+    def _download_source_subtitles():
+        if download_subtitles:
+            language_selector = _subtitle_language_selector(source_language)
+            execute(
+                [
+                    "--write-subs", "--write-auto-subs", "--sub-lang", language_selector,
+                    "--sub-format", "vtt",
+                    "--skip-download",
+                    "-o", str(output / f"{video_id}.%(ext)s"),
+                    url,
+                ],
+                f"正在下载{_language_label(source_language)}字幕",
+            )
+            subtitle = _pick_source_subtitle(
+                output, video_id, source_language,
+            ) or output / f"{video_id}.{source_language}.vtt"
+            if not subtitle.exists() or subtitle.stat().st_size == 0:
+                if allow_missing_subtitles:
+                    return artifacts
+                raise RuntimeError(
+                    f"没有找到 YouTube {_language_label(source_language)}字幕"
+                )
+            if subtitle.suffix.casefold() == ".vtt":
+                converted_subtitle = subtitle.with_suffix(".srt")
+                convert_webvtt_to_srt(subtitle, converted_subtitle)
+                subtitle = converted_subtitle
+            # 去重：--write-subs + --write-auto-subs 会同时落盘手动版与
+            # 自动版（如 xxx.ja.srt 与 xxx.ja-orig.srt，内容常常完全相同）。
+            # 只保留选中的那份，其余同语言变体删除，避免任务目录里出现重复文件。
+            _dedupe_subtitle_variants(output, video_id, source_language, subtitle)
+            cleaned_subtitle = output / f"{video_id}.{source_language}.cleaned.srt"
+            prepare_youtube_subtitles(subtitle, cleaned_subtitle, source_language)
+            if source_language == "en":
+                selected_track = subtitle.stem.removeprefix(video_id + '.')
+                if not re.fullmatch(r'en(?:-[A-Za-z0-9]+)*', selected_track):
+                    raise ValueError('选中的英语字幕轨名称无效；已保留原文件，请新建任务')
+                # A second subtitle-only request retains this selected track's
+                # supplied segment offsets. Never compare a manual track to ASR.
+                # Failed optional acquisition is reported and never substitutes ASR.
+                ok, _ = _run_capture([
+                    "--write-subs", "--write-auto-subs", "--sub-lang", selected_track,
+                    "--sub-format", "json3", "--skip-download",
+                    "-o", str(output / f"{video_id}.%(ext)s"), url,
+                ], "正在获取原始英语词级字幕")
+                original = subtitle.with_suffix('.json3')
+                report_path = output / "source-preflight.json"
+                from web.job_storage import atomic_json
+                if original.is_file() and original.stat().st_size:
+                    from pipeline.source_preflight import preflight_english_source
+                    try:
+                        report = preflight_english_source(
+                            original, cleaned_subtitle,
+                            output / f"{video_id}.en.preflight.srt", report_path,
+                            source_tracks=[p for p in output.glob(f"{video_id}.en*")
+                                           if p.suffix in {".srt", ".vtt", ".json3"}],
+                        )
+                    except (ValueError, KeyError, TypeError) as error:
+                        report = {"status": "review_required", "reason": "original_track_invalid",
+                                  "error_type": type(error).__name__}
+                    if report["status"] == "ready":
+                        cleaned_subtitle = Path(report["selected_source"])
+                    if report.get("word_bindings"):
+                        artifacts["source_word_bindings"] = report["word_bindings"]
+                    artifacts["youtube_en_json3"] = str(original)
+                else:
+                    report = {"status": "ready_without_word_timing",
+                        "reason": "original_word_track_missing", "download_succeeded": ok,
+                        "coverage_verification": "unavailable",
+                        "warning": "原始词级字幕不可用；继续使用现有字幕，未验证短句完整覆盖",
+                        "selected_source": str(cleaned_subtitle), "restored_event_count": 0}
+                report.update(selected_track=selected_track,
+                    timing_track=original.name if original.is_file() else None,
+                    track_pairing='same_selected_track_v1',
+                    timing_granularity='provided_segments_not_guaranteed_individual_words')
+                atomic_json(report_path, report)
+                artifacts["source_preflight_report"] = str(report_path)
+            if not cleaned_subtitle.exists() or cleaned_subtitle.stat().st_size == 0:
+                if allow_missing_subtitles:
+                    artifacts[f"youtube_{source_language}_raw"] = str(subtitle)
+                    return artifacts
+                raise RuntimeError(
+                    f"YouTube {_language_label(source_language)}字幕清洗后没有可用内容"
+                )
+            artifacts[f"youtube_{source_language}_raw"] = str(subtitle)
+            artifacts[f"youtube_{source_language}"] = str(cleaned_subtitle)
+            artifacts["youtube_source"] = str(cleaned_subtitle)
+            if scope["clip_enabled"]:
+                ranged = output / f"{video_id}.{source_language}.range.srt"
+                write_range_srt(
+                    cleaned_subtitle, ranged, scope,
+                    require_cues=not allow_missing_subtitles,
+                    word_bindings_path=artifacts.get("source_word_bindings"),
+                )
+                artifacts["youtube_source_full"] = str(cleaned_subtitle)
+                artifacts[f"youtube_{source_language}_full"] = str(cleaned_subtitle)
+                artifacts["youtube_source"] = str(ranged)
+                artifacts[f"youtube_{source_language}"] = str(ranged)
+                audit = boundary_audit_path(ranged)
+                if audit.is_file():
+                    artifacts["source_boundary_audit"] = str(audit)
+            if source_language == "en":
+                artifacts["youtube_en_raw"] = str(subtitle)
+                artifacts["youtube_en"] = artifacts["youtube_source"]
+
+    _download_source_subtitles()
+
     # --- Video ---
     if download_video:
+        if cancel_check and cancel_check():
+            raise PipelineCancelled("任务已取消")
+        metadata = storage_metadata
+        if metadata is None and probe_storage_metadata:
+            strategy = _build_quality_strategies(video_quality)[0]
+            ok, lines = _run_capture(
+                ["--skip-download", "--dump-single-json", "-f", strategy["format"], url],
+                "正在预检视频下载与合并空间", capture_metadata=True,
+            )
+            if not ok and lines == [_METADATA_SIGNIN_HINT]:
+                _raise_failure('视频空间元数据预检', lines)
+            if ok:
+                for line in reversed(lines):
+                    try:
+                        info = json.loads(line)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(info, dict):
+                        metadata = info
+                        break
         max_height = VIDEO_QUALITY_HEIGHTS[video_quality]
-        _download_video_with_fallback(max_height)
+        fast_sources = None
+        ffmpeg = ffprobe = None
+        output_budget = 10 * 1024**3
+        if scope["clip_enabled"] and metadata:
+            from web.range_media import select_http_mp4_sources
+            ffmpeg = _installed_tool("ffmpeg", output)
+            ffprobe = _installed_tool("ffprobe", output)
+            if ffmpeg and ffprobe:
+                fast_sources = select_http_mp4_sources(metadata, max_height)
+        estimate = estimate_download_storage(metadata)
+        if scope["clip_enabled"] and estimate.media_bytes is not None:
+            ratio = (scope["clip_end_ms"]-scope["clip_start_ms"])/scope["source_duration_ms"]
+            selected = max(1, round(estimate.media_bytes*ratio*1.1))
+            estimate = StorageEstimate("download", selected, selected*2, "range_estimate")
+        if fast_sources:
+            ratio = (scope["clip_end_ms"]-scope["clip_start_ms"])/scope["source_duration_ms"]
+            selected = sum(source.filesize for source in fast_sources.values()) * ratio
+            if prepare_for_burn:
+                from web.range_media import PREPARE_PREROLL_BUDGET_SECONDS
+                # Stream copy keeps keyframe preroll and a small tail. Short
+                # selections cannot use the exact-transcode duration budget.
+                rate = sum(source.filesize for source in fast_sources.values()) / (scope['source_duration_ms']/1000)
+                selected += rate * (min(scope['clip_start_ms']/1000,
+                    PREPARE_PREROLL_BUDGET_SECONDS) + .3)
+            # RAM relay stores no on-disk source/merge duplicate. This hard
+            # output cap is also passed to FFmpeg and duration is verified.
+            output_budget = min(output_budget, max(1024**2, round(selected * 1.5)))
+            estimate = StorageEstimate("download", round(selected), output_budget + 8 * 1024**2, "range_ram_estimate")
+        if storage_check:
+            storage_check(estimate)
+        else:
+            check_storage(estimate, output)
+        if emit:
+            if estimate.additional_bytes is None:
+                emit("视频体积或码率未知，无法精确预估峰值；运行时空间守卫继续生效")
+            else:
+                emit(f"预计下载与合并额外峰值约 {estimate.additional_bytes / 1024**3:.1f} GiB；此值为估算")
+        range_result = None
+        if fast_sources:
+            from web.range_media import try_download_range_clip
+            if ffmpeg and ffprobe:
+                if emit:
+                    emit("正在准备原压缩片段，成片时精确裁切" if prepare_for_burn
+                         else "正在下载并精确裁切所选片段")
+                range_result = _try_range_with_fallback(
+                    metadata, output / (f"{video_id}.prepared-{uuid.uuid4().hex}.mp4" if prepare_for_burn else f"{video_id}.mp4"),
+                    scope["clip_start_ms"] / 1000, scope["clip_end_ms"] / 1000,
+                    max_height=max_height, proxy=proxy, ffmpeg_path=ffmpeg,
+                    ffprobe_path=ffprobe, cancel_check=cancel_check, on_progress=emit,
+                    # The initial peak estimate includes future output. Runtime
+                    # samples check actual usage, without charging that output
+                    # a second time as it grows.
+                    storage_guard=(lambda: storage_check(StorageEstimate("download", 0, 0, "runtime"))) if storage_check
+                        else (lambda: check_storage(StorageEstimate("download", 0, 0, "runtime"), output)),
+                    max_transfer_bytes=20 * 1024**3,
+                    max_output_bytes=output_budget,
+                    **({'prepare_for_burn': True} if prepare_for_burn else {}),
+                    fallback_receipt=output / "range-fallback.json", emit=emit,
+                )
+                if (output / "range-fallback.json").is_file():
+                    artifacts["range_fallback_report"] = str(output / "range-fallback.json")
+                if range_result is not None:
+                    receipt = range_result.video_path.with_name(range_result.video_path.name + ".range-media.json")
+                    if receipt.is_file():
+                        artifacts["range_media_metrics"] = str(receipt)
+        if range_result is None:
+            _download_video_with_fallback(max_height)
         # 降级路径可能产出 webm/mkv 等容器，按后缀定位而不是写死 .mp4。
-        video = _pick_video_file(output, video_id)
+        prepared = range_result is not None and range_result.safe_metrics.get('kind') == 'compressed-range-v1'
+        video = range_result.video_path if prepared else _pick_video_file(output, video_id)
         if video is None:
             raise RuntimeError("视频下载后文件为空")
-        artifacts["video"] = str(video)
+        if prepared:
+            artifacts['prepared_video'] = str(video)
+            artifacts['prepared_video_range'] = str(video.with_name(video.name + '.range-media.json'))
+        else:
+            artifacts["video"] = str(video)
         metadata_path = output / f"{video_id}.info.json"
-        if metadata_path.exists() and metadata_path.stat().st_size:
+        # yt-dlp metadata includes signed CDN URLs and request headers. Persist
+        # only display fields; the transport dictionary stays in memory.
+        if metadata:
+            safe_metadata = {key: metadata[key] for key in
+                ("id", "title", "channel", "uploader", "duration", "width", "height", "fps")
+                if isinstance(metadata.get(key), (str, int, float))
+                and not isinstance(metadata.get(key), bool)}
+            metadata_path.write_text(json.dumps(safe_metadata, ensure_ascii=False, indent=2), encoding="utf-8")
             artifacts["metadata_json"] = str(metadata_path)
 
     # --- Thumbnail ---
@@ -844,51 +1375,5 @@ def run_download(
         thumbnail = _pick_thumbnail(output, video_id)
         if thumbnail:
             artifacts["thumbnail"] = str(thumbnail)
-
-    # --- Declared-language subtitles ---
-    if download_subtitles:
-        language_selector = _subtitle_language_selector(source_language)
-        execute(
-            [
-                "--write-subs", "--write-auto-subs", "--sub-lang", language_selector,
-                "--sub-format", "vtt",
-                "--skip-download",
-                "-o", str(output / f"{video_id}.%(ext)s"),
-                url,
-            ],
-            f"正在下载{_language_label(source_language)}字幕",
-        )
-        subtitle = _pick_source_subtitle(
-            output, video_id, source_language,
-        ) or output / f"{video_id}.{source_language}.vtt"
-        if not subtitle.exists() or subtitle.stat().st_size == 0:
-            if allow_missing_subtitles:
-                return artifacts
-            raise RuntimeError(
-                f"没有找到 YouTube {_language_label(source_language)}字幕"
-            )
-        if subtitle.suffix.casefold() == ".vtt":
-            converted_subtitle = subtitle.with_suffix(".srt")
-            convert_webvtt_to_srt(subtitle, converted_subtitle)
-            subtitle = converted_subtitle
-        # 去重：--write-subs + --write-auto-subs 会同时落盘手动版与
-        # 自动版（如 xxx.ja.srt 与 xxx.ja-orig.srt，内容常常完全相同）。
-        # 只保留选中的那份，其余同语言变体删除，避免任务目录里出现重复文件。
-        _dedupe_subtitle_variants(output, video_id, source_language, subtitle)
-        cleaned_subtitle = output / f"{video_id}.{source_language}.cleaned.srt"
-        prepare_youtube_subtitles(subtitle, cleaned_subtitle, source_language)
-        if not cleaned_subtitle.exists() or cleaned_subtitle.stat().st_size == 0:
-            if allow_missing_subtitles:
-                artifacts[f"youtube_{source_language}_raw"] = str(subtitle)
-                return artifacts
-            raise RuntimeError(
-                f"YouTube {_language_label(source_language)}字幕清洗后没有可用内容"
-            )
-        artifacts[f"youtube_{source_language}_raw"] = str(subtitle)
-        artifacts[f"youtube_{source_language}"] = str(cleaned_subtitle)
-        artifacts["youtube_source"] = str(cleaned_subtitle)
-        if source_language == "en":
-            artifacts["youtube_en_raw"] = str(subtitle)
-            artifacts["youtube_en"] = str(cleaned_subtitle)
 
     return artifacts

@@ -1,0 +1,2 @@
+# Development/tests only. Install separately from the runtime base.
+-r tools/dev_requirements.lock

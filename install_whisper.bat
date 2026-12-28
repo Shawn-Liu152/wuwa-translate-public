@@ -11,9 +11,9 @@ if not exist ".venv\Scripts\python.exe" (
 
 where uv >nul 2>&1
 if errorlevel 1 (
-  ".venv\Scripts\python.exe" -m pip install -r whisper_requirements.txt
+  ".venv\Scripts\python.exe" -m pip install --require-hashes --only-binary=:all: -r whisper_requirements.txt
 ) else (
-  uv pip install --python ".venv\Scripts\python.exe" -r whisper_requirements.txt
+  uv pip install --python ".venv\Scripts\python.exe" --require-hashes --only-binary=:all: -r whisper_requirements.txt
 )
 if errorlevel 1 goto FAILED
 

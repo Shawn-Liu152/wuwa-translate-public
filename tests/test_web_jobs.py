@@ -567,14 +567,21 @@ def test_review_edit_rebuilds_display_cues_from_semantic_unit(manager, tmp_path)
     })
     manager._save(job)
 
-    manager._write_reviewed_srt(job, [{
+    originals = {path: path.read_bytes() for path in (semantic, final, display_map)}
+    changes = [{
         "subtitle_id": 1, "state": "resolved",
         "manual_text": "我不知道她想做什么，不过这个决定真的很奇怪。",
-    }])
+    }]
+    manager._write_reviewed_srt(job, changes)
 
     reviewed = parse_srt(str(workspace / "final.reviewed.zh.srt"))
     assert len(reviewed) >= 2
-    assert "".join(item.text for item in reviewed) == "我不知道她想做什么，不过这个决定真的很奇怪。"
+    # Display follows the established final-publication punctuation contract;
+    # semantic source and the approved edit text retain their original bytes.
+    assert "".join(item.text for item in reviewed) == "我不知道她想做什么，不过这个决定真的很奇怪"
+    assert all(not item.text.endswith(('.', '。')) for item in reviewed)
+    assert changes[0]['manual_text'] == "我不知道她想做什么，不过这个决定真的很奇怪。"
+    assert all(path.read_bytes() == value for path, value in originals.items())
     assert reviewed[0].start == "00:00:00,000"
     assert reviewed[-1].end == "00:00:12,000"
 
@@ -753,8 +760,9 @@ def test_burn_success_adds_artifact_without_changing_main_job(
     video = Path(queued["artifacts"]["video"])
     subtitle = Path(queued["artifacts"]["final.zh.srt"])
 
-    def fake_burn(request, *, on_progress, cancel_check):
+    def fake_burn(request, *, on_progress, cancel_check, retain_partial_check, storage_check):
         assert cancel_check() is False
+        assert retain_partial_check() is False
         on_progress(47)
         request.output_path.write_bytes(b"rendered-video")
         return subtitle_burner.BurnResult(
@@ -777,6 +785,12 @@ def test_burn_success_adds_artifact_without_changing_main_job(
     assert completed["exports"]["burned_video"]["status"] == "completed"
     assert completed["exports"]["burned_video"]["progress"] == 100
     assert completed["exports"]["burned_video"]["encoder"] == "libx264"
+    assert completed["exports"]["burned_video"]["queued_at"]
+    assert completed["exports"]["burned_video"]["started_at"]
+    assert completed["exports"]["burned_video"]["completed_at"]
+    # Legacy records lack a measured submission ledger: don't backfill an
+    # impressive-looking end-to-end duration from a single recent retry.
+    assert completed["delivery_metrics"]["end_to_end_seconds"] is None
     assert "final.zh.burned.mp4" in completed["artifacts"]
     assert Path(completed["artifacts"]["video"]).read_bytes() == b"video-input"
 
@@ -1685,7 +1699,7 @@ def test_weak_risk_round_two_is_generated_on_demand(
 
     monkeypatch.setattr(
         long_video_module, "_load_glossary",
-        lambda game, data_dir=None: {},
+        lambda game, data_dir=None, **kwargs: {},
     )
     translator_options = {}
 
@@ -1704,6 +1718,8 @@ def test_weak_risk_round_two_is_generated_on_demand(
     assert translator_options["model"] == "review-model"
     payload = load_round2_results(str(results))
     assert payload["items"][0]["on_demand"] is True
+    assert payload['items'][0]['accepted'] is False
+    assert 'model_keep_is_not_verification' in payload['items'][0]['validation_reasons']
     assert payload["metrics"]["on_demand_tokens_in"] == 20
     assert payload["metrics"]["on_demand_tokens_out"] == 5
 
@@ -2302,6 +2318,50 @@ def test_download_failure_redacts_untrusted_error_from_job_events_file_and_logs(
         assert secret not in exposed
     assert loaded["error_code"] == "download_error"
     assert len(loaded["error"]) <= 240
+
+
+@pytest.mark.parametrize('metadata_preflight',[False,True])
+def test_q29_explicit_youtube_signin_reaches_job_help_without_private_output(
+        manager,tmp_path,monkeypatch,caplog,metadata_preflight):
+    import io
+    job=_write_job(manager,tmp_path,status='queued')
+    current=manager._load(job['id'])
+    current['url']='https://www.youtube.com/watch?v=abcdefghijk'
+    current['options'].update(reference_strategy='youtube',youtube_auth='none',
+        download_video=True,download_subtitles=True,download_thumbnail=False,
+        clip_enabled=metadata_preflight,clip_start_ms=10000,clip_end_ms=20000)
+    manager._save(current)
+    calls=[]
+    class Process:
+        returncode=1
+        def __init__(self,command,**options):
+            calls.append(command)
+            self.stdout=io.StringIO("ERROR: Sign in to confirm you're not a bot. https://private.invalid/?sig=HIDDEN_SIGNATURE\n")
+        def poll(self):return 1
+        def wait(self,timeout=None):return 1
+    monkeypatch.setattr(downloads_module.subprocess,'Popen',Process)
+    caplog.set_level(logging.INFO)
+    manager._run_download(job['id'],'',job['generation'])
+    loaded=manager.get(job['id'])
+    assert loaded['status']=='failed'
+    assert loaded['error_code']=='youtube_auth_required'
+    assert len(calls)==1  # No anonymous loop after a concrete sign-in request.
+    exposed=json.dumps(loaded,ensure_ascii=False)+manager._path(job['id']).read_text(encoding='utf-8')+caplog.text
+    assert 'private.invalid' not in exposed and 'HIDDEN_SIGNATURE' not in exposed
+    assert not manager.media_futures and not manager.burn_futures
+
+
+def test_q29_untrusted_exception_cannot_claim_youtube_auth_code(manager,tmp_path,monkeypatch):
+    job=_write_job(manager,tmp_path,status='queued')
+    current=manager._load(job['id']);current['url']='https://www.youtube.com/watch?v=abcdefghijk'
+    current['options'].update(reference_strategy='youtube',download_video=False,local_whisper=False)
+    manager._save(current)
+    def fail(*args,**kwargs):
+        error=RuntimeError('untrusted message');error.error_code='youtube_auth_required'
+        raise error
+    monkeypatch.setattr(downloads_module,'run_download',fail)
+    manager._run_download(job['id'],'',job['generation'])
+    assert manager.get(job['id'])['error_code']=='download_error'
 
 
 def test_close_waits_for_active_worker_before_closing_credentials():

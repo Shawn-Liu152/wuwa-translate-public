@@ -20,20 +20,31 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 from pipeline.candidates import (
+    SourceCandidate,
+    _OverlapIndex,
     build_source_union,
     preferred_source_text,
     union_to_subtitles,
 )
 from pipeline.config import Config
+from pipeline.main import (
+    _aggregate_request_observations, _capture_request_observation,
+    _previous_request_metrics, _request_metrics, _request_observation_marker,
+    _summarize_manifest_with_requests,
+)
 from pipeline.languages import normalize_language_pair
 from pipeline.local_transcribe import build_windows
-from pipeline.parser.srt_parser import Subtitle, parse_srt, save_srt, timestamp_to_ms
+from pipeline.parser.srt_parser import Subtitle, parse_srt, save_srt, timestamp_to_ms, ms_to_timestamp
 from pipeline.preprocess.cue_classifier import CueClass, classify_cue
 from pipeline.preprocess.music import load_music_detector, strip_music_annotations
 from pipeline.pipeline_manifest import (
+    MANIFEST_STORAGE_CHOICES,
+    manifest_storage_for_job,
+    read_manifest_snapshot,
     PipelineCancelled,
     create_manifest,
     file_sha256,
@@ -51,6 +62,7 @@ from pipeline.risk_queue import (
     _has_english_residue,
     _is_incomplete_fragment,
     _numbers,
+    _requires_condition_review,
     _semantic_marker_issues,
     build_risk_queue,
 )
@@ -63,6 +75,7 @@ from pipeline.risk_queue_store import (
     save_round2_results,
 )
 from pipeline.safe_errors import public_error_fields
+from pipeline.translation_diagnostics import TranslationIncompleteError
 from pipeline.translate.llm import (
     LLMAPIError,
     LLMTransientError,
@@ -74,33 +87,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 log = logging.getLogger("long_video")
 
-# 日文假名 → 常见中文音译字（2026-08-11 Phase 7 幻觉名 gate 用）。
-# 只覆盖清音，用于判定"候选音译 run 是否与源文专名词对应"，
-# 不完全精确但足够区分真音译（蕾姆塔洛斯←レムタロス）与编造名
-# （泽尔卡恩←エイメス 无共享音译字）。
-_KANA_TO_ZH: dict[str, set[str]] = {
-    "ア": {"阿", "亚"}, "イ": {"伊", "依"}, "ウ": {"乌", "宇"}, "エ": {"埃", "艾"},
-    "オ": {"奥", "欧"}, "カ": {"卡", "加"}, "キ": {"基", "奇", "琪"}, "ク": {"库", "古"},
-    "ケ": {"凯", "开"}, "コ": {"科", "寇", "柯"}, "サ": {"萨", "莎", "沙"}, "シ": {"希", "西", "茜"},
-    "ス": {"斯", "苏"}, "セ": {"塞", "赛"}, "ソ": {"索", "所"}, "タ": {"塔", "他", "泰"},
-    "チ": {"奇", "琪", "蒂", "姬"}, "ツ": {"茨", "兹", "楚"}, "テ": {"特", "忒"}, "ト": {"托", "特", "图"},
-    "ナ": {"娜", "那"}, "ニ": {"妮", "尼"}, "ヌ": {"努", "奴"}, "ネ": {"妮", "涅", "内"},
-    "ノ": {"诺", "野"}, "ハ": {"哈", "巴", "华"}, "ヒ": {"希", "比", "绯"}, "フ": {"芙", "夫", "弗"},
-    "ヘ": {"赫", "海"}, "ホ": {"霍", "郝", "禾"}, "マ": {"玛", "马", "麻"}, "ミ": {"米", "弥"},
-    "ム": {"姆", "穆"}, "メ": {"梅", "玫", "妹"}, "モ": {"莫", "默", "茉"}, "ヤ": {"亚", "雅"},
-    "ユ": {"尤", "优", "由"}, "ヨ": {"约", "阳", "曜"}, "ラ": {"拉", "喇", "兰"},
-    "リ": {"莉", "丽", "里", "利"}, "ル": {"露", "鲁", "卢"}, "レ": {"蕾", "莱", "雷", "勒"},
-    "ロ": {"洛", "罗", "萝"}, "ワ": {"瓦", "华"}, "ヲ": {"沃", "奥"}, "ン": {"恩", "姆", "呣"},
-    "ガ": {"加", "伽", "卡"}, "ギ": {"基", "吉", "琪"}, "グ": {"古", "谷", "库"},
-    "ゲ": {"盖", "格", "凯"}, "ゴ": {"戈", "哥", "科"}, "ザ": {"扎", "泽", "萨"},
-    "ジ": {"吉", "基", "姬", "智"}, "ズ": {"兹", "祖"}, "ゼ": {"泽", "则"}, "ゾ": {"佐", "索"},
-    "ダ": {"达", "大", "妲"}, "ヂ": {"奇", "琪"}, "ヅ": {"兹", "祖"}, "デ": {"迪", "德", "黛"},
-    "ド": {"多", "朵", "德"}, "バ": {"巴", "芭", "帕"}, "ビ": {"比", "碧", "毗"},
-    "ブ": {"布", "步", "部"}, "ベ": {"贝", "蓓"}, "ボ": {"博", "波", "伯"},
-    "パ": {"帕", "琶"}, "ピ": {"匹", "皮", "碧"}, "プ": {"普", "璞"}, "ペ": {"佩", "佩"},
-    "ポ": {"波", "珀", "坡"}, "ャ": {"亚", "雅"}, "ュ": {"尤", "优"}, "ョ": {"约", "曜"},
-    "ッ": {"", "特", "尔"},
-}
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -108,7 +94,7 @@ logging.basicConfig(
 )
 
 ROUND_TWO_BATCH_SIZE = 8
-ROUND_TWO_SCHEMA = "subtitle-decisions-v5"
+ROUND_TWO_SCHEMA = "subtitle-decisions-v7"
 ROUND_TWO_CONFIDENCE_THRESHOLD = 0.85
 # 高置信阈值：≥0.95 的修正视为"有把握的证据驱动修复"，跳过相似度
 # 硬拒绝与启发式误报检查（JA gl8vjOL1xWI 实证：0.97-0.98 的正确修复
@@ -341,48 +327,264 @@ def _stage_paths(output: str, source_language: str = "en") -> dict[str, str]:
 
 def _publish_final(
     source: str, destination: str, display_map: str | None = None,
-    *, allow_source_residue: bool = False,
+    *, allow_source_residue: bool = False, media_end_ms: int | None = None, review_items=None,
+    display_layout="legacy", protected_terms=(),
 ) -> None:
     """Atomically publish a cleaned final while preserving stage files."""
-    from pipeline.preprocess.dedupe import clean_export_subtitles
-
     destination_path = Path(destination)
     destination_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination_path.with_suffix(destination_path.suffix + ".tmp")
-    subtitles = clean_export_subtitles(parse_srt(source))
-    from pipeline.postprocess.punctuation import normalize_punctuation
-    for subtitle in subtitles:
-        subtitle.text = normalize_punctuation(subtitle.text)
+    mapping = None
     if display_map and Path(display_map).is_file():
-        from pipeline.display_cues import redistribute_subtitles
         mapping = json.loads(Path(display_map).read_text(encoding="utf-8"))
-        subtitles = redistribute_subtitles(subtitles, mapping)
-        # Display splitting may place an internal sentence stop at a cue end.
-        # The subtitle contract omits final full stops, but keeps commas and
-        # expressive punctuation that carry reading rhythm.
-        for subtitle in subtitles:
-            subtitle.text = re.sub(r"[.。]+$", "", subtitle.text.rstrip())
-    from pipeline.display_cues import enforce_minimum_duration, enforce_reading_rhythm
-    subtitles = enforce_reading_rhythm(subtitles)
-    subtitles = enforce_minimum_duration(subtitles)
+        if not isinstance(mapping, dict):
+            raise ValueError('Invalid display mapping')
+    from pipeline.display_cues import render_final_subtitles
+    semantic = parse_srt(source)
+    if review_items is not None:
+        from pipeline.postprocess.validate import check_review_residue
+        allow_source_residue = check_review_residue(semantic, review_items)
+    subtitles = render_final_subtitles(
+        semantic, mapping, media_end_ms=media_end_ms, layout=display_layout,
+        protected_terms=protected_terms)
     from pipeline.postprocess.validate import validate_display_cues
     validate_display_cues(
         subtitles, allow_source_residue=allow_source_residue,
+        video_duration_ms=media_end_ms,
     )
     save_srt(str(temporary), subtitles)
     os.replace(temporary, destination_path)
 
 
+def _union_cache_fingerprint(primary_path, secondary_path, source_language,
+                             data_dir=None, video_context=None):
+    # Hash only source code and known translation data inputs, never job secrets.
+    paths = [Path(primary_path), Path(secondary_path)]
+    paths.extend(sorted((PROJECT_ROOT / "pipeline").rglob("*.py")))
+    paths.append(PROJECT_ROOT / 'tools/source_cache_compat.py')
+    for root in sorted({Path(Config.DATA_DIR).resolve(), Path(data_dir or Config.DATA_DIR).resolve(),
+                        (PROJECT_ROOT / "pipeline/data").resolve()}, key=str):
+        for name in (
+            "asr_corrections.json", "asr_corrections_en.json", "glossary.db",
+            "glossary.db-wal", "alias.json",
+            f"{source_language}_person_terms.json", "translation_memory.json",
+            "translation_memory.csv", "contextual_term_senses.json",
+        ):
+            paths.append(root / name)
+        if source_language == "ja":
+            paths.append(root / "ja_place_terms.json")
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(str(path.resolve()).encode("utf-8"))
+        digest.update(file_sha256(str(path)).encode("ascii") if path.is_file() else b"missing")
+    context = video_context or {}
+    digest.update(json.dumps({
+        "version": 2, "source_language": source_language,
+        "clip_start_ms": context.get("clip_start_ms", 0),
+        "clip_end_ms": context.get("clip_end_ms"),
+        "task_evidence_sha256": context.get("task_evidence_sha256"),
+    }, sort_keys=True).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _manifest_has_paid_work(manifest: dict) -> bool:
+    """Treat saved results and evidence of dispatched requests as frozen work."""
+    batches = manifest.get('batches')
+    if manifest.get("preflight_pending") or any(
+            isinstance(batch, dict) and batch.get("dispatch_pending")
+            for batch in (batches or {}).values()):
+        return True
+    if isinstance(batches, dict) and (not batches or any(
+            isinstance(batch, dict) and batch.get('state') != 'pending' for batch in batches.values())):
+        # Old throttled writers could crash after a send and before its first
+        # batch reached disk. Absence of accounting cannot prove no payment.
+        return True
+    def observed(node):
+        if not isinstance(node, dict):
+            return False
+        for key, value in node.items():
+            if key in {"results", "request_observations"} and value:
+                return True
+            if key in {"attempts", "response_attempts", "logical_calls", "observed_calls",
+                       "total_api_calls", "api_calls_total"}:
+                if type(value) not in {int, float} or not value >= 0:
+                    raise ValueError("Unknown request counter")
+                if value > 0:
+                    return True
+            if key in {"tokens_in", "tokens_out", "cost"}:
+                if isinstance(value, (int, float)) and value > 0:
+                    return True
+            if isinstance(value, dict) and observed(value):
+                return True
+        return False
+    return observed(manifest)
+
+
+def _validate_paid_source_resume(paths, primary_path, secondary_path, source_language,
+                                 data_dir=None, video_context=None) -> bool:
+    """Validate frozen paid inputs before any preparation artifact is rewritten.
+
+    Legacy jobs have no full source policy snapshot. Only a complete matching
+    cache may continue; a cache miss cannot authorize rebuilding paid inputs.
+    """
+    frozen_error = ("付费任务的源输入已冻结，准备缓存或输入版本不匹配；"
+                    "请用原快照续跑，或新建任务。")
+    manifests = []
+    observed = {}
+    try:
+        manifest_paths = [(key, Path(paths[key])) for key in ("round1_manifest", "round2_manifest")]
+        # Round 2 workers persist paid partials before the combined checkpoint.
+        round_two_path = Path(paths["round2_manifest"])
+        manifest_paths.extend(("round2_manifest", path) for path in
+                              round_two_path.parent.glob(round_two_path.name + ".part-*")
+                              if re.fullmatch(re.escape(round_two_path.name) + r"\.part-\d+", path.name))
+        for key, path in manifest_paths:
+            if path.exists():
+                # Freeze the exact WAL generation + bytes that supplied these
+                # batches, not just the (potentially stale) checkpoint.
+                document = read_manifest_snapshot(
+                    path, observed=observed, allow_journal=key == "round1_manifest")
+                if (not isinstance(document, dict) or document.get("schema_version") != 1
+                        or not isinstance(document.get("options"), dict)
+                        or not isinstance(document.get("input"), dict)
+                        or not isinstance(document["input"].get("sha256"), str)
+                        or not document["input"]["sha256"]
+                        or not isinstance(document.get("batches"), dict)):
+                    raise ValueError("Invalid manifest")
+                if document.get("status", "running") not in {
+                    "running", "completed", "cancelled", "failed", "partial",
+                }:
+                    raise ValueError("Unknown manifest status")
+                for batch in document["batches"].values():
+                    if (not isinstance(batch, dict)
+                            or batch.get("state") not in {"pending", "running", "success", "failed"}
+                            or not isinstance(batch.get("results", []), list)
+                            or not isinstance(batch.get("metrics", {}), dict)):
+                        raise ValueError("Unknown manifest batch")
+                    metrics = batch.get("metrics", {})
+                    if (not isinstance(metrics.get("request_observations", []), list)
+                            or not isinstance(metrics.get("request_stats", {}), dict)):
+                        raise ValueError("Unknown request accounting")
+                manifests.append((key, document))
+        paid = [(key, document) for key, document in manifests
+                if _manifest_has_paid_work(document)]
+        if not paid:
+            # Source preparation artifacts alone are reproducible unpaid work.
+            # Translations, reconstruction traces and worker checkpoints cannot
+            # prove that restarting from scratch would avoid duplicate requests.
+            orphan_keys = ("round1_translation", "round1", "round2", "round2_results", "final", "reconstruction_trace")
+            if (any(Path(paths[key]).exists() for key in orphan_keys)
+                    or any(path != Path(paths[key]) for key, path in manifest_paths)):
+                raise ValueError("Orphan outputs have unknown request history")
+            return False
+        if not any(key == "round1_manifest" and _manifest_has_paid_work(document)
+                   for key, document in manifests):
+            raise ValueError("Paid later stage has no Round 1 checkpoint")
+        cache_path = Path(paths['union'] + '.prepare-cache.json')
+        raw = cache_path.read_bytes()
+        observed[str(cache_path)] = hashlib.sha256(raw).hexdigest()
+        cached = json.loads(raw.decode('utf-8'))
+        fingerprint = _union_cache_fingerprint(primary_path, secondary_path,
+                                               source_language, data_dir, video_context)
+        required = [paths["union"], paths["union"] + ".source-changes.json", paths["display_map"]]
+        from tools.source_cache_compat import cache_matches, FrozenSourceProof
+        compatibility_args = dict(root=PROJECT_ROOT, config_data_dir=Config.DATA_DIR,
+                                  data_dir=data_dir, video_context=video_context)
+        if not cache_matches(cached, fingerprint, primary_path, secondary_path, source_language, **compatibility_args):
+            raise ValueError("Preparation fingerprint changed")
+        from pipeline.reconstruction_binding import validate_binding
+        validate_binding(cached, paths, source_language)
+        outputs = cached["outputs"]
+        if not all(path in outputs for path in required):
+            raise ValueError("Incomplete preparation outputs")
+        if not all(Path(path).is_file() and file_sha256(path) == digest
+                   for path, digest in outputs.items()):
+            raise ValueError("Preparation output changed")
+        # _write_union must be able to restore this cache instead of rebuilding.
+        if not isinstance(cached["candidates"], list):
+            raise ValueError("Invalid preparation candidates")
+        for item in cached["candidates"]:
+            SourceCandidate(**item)
+        if any(type(cached[key]) is not int or cached[key] < 0
+               for key in ("primary_count", "secondary_count")):
+            raise ValueError("Invalid preparation counts")
+        paid_inputs = {}
+        for key, document in paid:
+            expected_input = (paths["translation_input"] if source_language == "en"
+                              else paths["union"]) if key == "round1_manifest" else paths["round1"]
+            if file_sha256(expected_input) != document["input"]["sha256"]:
+                raise ValueError("Paid manifest source changed")
+            paid_inputs[expected_input] = document["input"]["sha256"]
+        if source_language == "en":
+            _prepare_en_translation_input(paths["union"], paths["translation_input"],
+                                          data_dir=data_dir, preserve_existing=True)
+        proof = FrozenSourceProof.capture(PROJECT_ROOT, Config.DATA_DIR, data_dir, source_language,
+            [primary_path, secondary_path, *outputs, *observed, *paid_inputs,
+             *([Path(data_dir or Config.DATA_DIR) / "ja_place_terms.json"] if source_language == "ja" else []),
+             paths['round1_manifest'], paths['round2_manifest']],
+            {**outputs, **observed, **paid_inputs}, part_manifest_base=paths['round2_manifest'])
+        if not cache_matches(cached, _union_cache_fingerprint(primary_path, secondary_path,
+                source_language, data_dir, video_context), primary_path, secondary_path,
+                source_language, **compatibility_args):
+            raise ValueError('Preparation changed during validation')
+        proof.validate()
+        return proof
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        raise ValueError(frozen_error) from error
+
+
 def _write_union(
     primary_path: str, secondary_path: str, union_path: str,
     source_language: str = "en", display_map_path: str | None = None,
+    *, resume: bool = False, data_dir: str | None = None,
+    video_context: dict | None = None,
+    frozen_paid_source: bool = False,
 ):
     from pipeline.preprocess.asr_normalize import (
-        load_asr_corrections, normalize_asr_text,
+        load_asr_corrections, normalize_asr_text, scoped_corrections,
     )
     from pipeline.preprocess.dedupe import (
         coalesce_micro_cues, coalesce_semantic_cues, repair_rolling_overlaps,
     )
+    from pipeline.source_change_audit import build_source_change_record
+    preparation_started = time.monotonic()
+    from tools.source_cache_compat import cache_matches, FrozenSourceProof
+    if isinstance(frozen_paid_source, FrozenSourceProof):
+        frozen_paid_source.validate()
+    cache_path = union_path + ".prepare-cache.json"
+    cache_fingerprint = _union_cache_fingerprint(
+        primary_path, secondary_path, source_language, data_dir, video_context,
+    )
+    if resume and Path(cache_path).exists():
+        try:
+            cached = (frozen_paid_source.read_cache(cache_path)
+                      if isinstance(frozen_paid_source, FrozenSourceProof)
+                      else json.loads(Path(cache_path).read_text(encoding="utf-8")))
+            output_paths = [union_path, union_path + ".source-changes.json"]
+            if display_map_path:
+                output_paths.append(display_map_path)
+            if (cache_matches(cached, cache_fingerprint, primary_path, secondary_path, source_language,
+                    root=PROJECT_ROOT, config_data_dir=Config.DATA_DIR, data_dir=data_dir, video_context=video_context)
+                    and all(path in cached["outputs"] for path in output_paths)
+                    and all(Path(path).is_file() and value == file_sha256(path)
+                            for path, value in cached["outputs"].items())):
+                candidates = [SourceCandidate(**item) for item in cached["candidates"]]
+                if isinstance(frozen_paid_source, FrozenSourceProof):
+                    frozen_paid_source.validate()
+                log.info("Union preparation cache hit: %d entries in %.3fs",
+                         len(candidates), time.monotonic() - preparation_started)
+                return candidates, cached["primary_count"], cached["secondary_count"]
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            log.info("Union preparation cache unavailable%s",
+                     "; paid source remains frozen" if frozen_paid_source else "; rebuilding")
+    if frozen_paid_source:
+        # A cache may disappear or change after the early read-only guard.
+        # No fallback may overwrite inputs that already incurred requests.
+        raise ValueError("付费任务的源输入已冻结，缓存已变化；请用原快照续跑，或新建任务。")
+    source_changes = []
+    input_fingerprints = {name: {"name": Path(path).name,
+        "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+        for name, path in (("primary", primary_path), ("secondary", secondary_path))}
 
     # ASR 听错归一化：YouTube 自动字幕/Whisper 的人名术语变体先修正
     # 为标准形式（如 데미야/데니야 → 데니아），再进入滚动重叠修复与
@@ -393,9 +595,23 @@ def _write_union(
     raw_secondary = repair_rolling_overlaps(
         parse_srt(secondary_path), source_language=source_language,
     )
-    corrections = load_asr_corrections(source_language=source_language)
-    for subtitle in (*raw_primary, *raw_secondary):
-        subtitle.text = normalize_asr_text(subtitle.text, corrections)
+    source_data = data_dir or Config.DATA_DIR
+    table = "asr_corrections_en.json" if source_language == "en" else "asr_corrections.json"
+    corrections = scoped_corrections(load_asr_corrections(
+        path=os.path.join(source_data, table), source_language=source_language,
+    ), source_language)
+    for source_name, subtitles in (("primary", raw_primary), ("secondary", raw_secondary)):
+        for subtitle in subtitles:
+            before = subtitle.text
+            subtitle.text = normalize_asr_text(before, corrections)
+            if subtitle.text != before:
+                record = build_source_change_record(
+                    before, subtitle.text, cue_id=subtitle.id,
+                    stage=f"asr_normalize_{source_name}", rule="configured-asr-correction",
+                    evidence="configured-correction-table")
+                record.update(cue_space=f"{source_name}_post_rolling_repair",
+                              start=subtitle.start, end=subtitle.end)
+                source_changes.append(record)
     # YouTube 滚动窗口文本去重（Step 1: 合并相似窗口取更长版本;
     # Step 2: 修剪开头重复）——防止 coalesce_semantic_cues 拼接时
     # 产生重复文本，传染到最终翻译。
@@ -431,18 +647,29 @@ def _write_union(
     else:
         union_subtitles = union_to_subtitles(candidates)
     if source_language == "en":
-        from pipeline.preprocess.en_entity_normalize import normalize_en_entities
+        from pipeline.preprocess.en_entity_normalize import snapshot_normalizer
+        normalize_en_entities = snapshot_normalizer(source_data)
+        candidate_by_time = {(item.start, item.end): item for item in candidates}
         for subtitle in union_subtitles:
-            subtitle.text = normalize_en_entities(subtitle.text).text
+            before = subtitle.text
+            normalized = normalize_en_entities(before)
+            if normalized.events:
+                record = build_source_change_record(
+                    before, normalized.text, cue_id=subtitle.id,
+                    stage="en_entity_normalize", events=normalized.events)
+                record.update(cue_space="union", start=subtitle.start, end=subtitle.end)
+                source_changes.append(record)
+            subtitle.text = normalized.text
+            candidate = candidate_by_time.get((subtitle.start, subtitle.end))
+            if candidate is not None:
+                candidate.canonical_source_text = subtitle.text
     # ja/ko：逐句证据仲裁 → canonical 覆盖 union 文本（en 保持旧链路）
     arbitrated = {}
     if source_language in {"ja", "ko"}:
         from pipeline.preprocess.source_arbitration import arbitrate_candidates
-        from dataclasses import asdict
-        from pipeline.config import Config
         arbitrated = arbitrate_candidates(
             candidates, source_language=source_language,
-            data_dir=getattr(Config, "DATA_DIR", None),
+            data_dir=source_data,
         )
         if arbitrated:
             by_time = {
@@ -455,16 +682,37 @@ def _write_union(
                 ))
                 if unit and unit.canonical_source_text:
                     sub.text = unit.canonical_source_text
-            try:
-                _atomic_json(
-                    union_path + ".arbitration.json",
-                    {key: asdict(unit) for key, unit in arbitrated.items()},
-                )
-            except (OSError, ValueError, TypeError):
-                pass
-    save_srt(union_path, union_subtitles)
+    # Never publish a mix of two revisions if task inputs changed during preparation.
+    if cache_fingerprint != _union_cache_fingerprint(
+        primary_path, secondary_path, source_language, data_dir, video_context,
+    ):
+        raise ValueError("原文或词表快照在准备期间发生变化，请重新准备任务。")
+    if arbitrated:
+        _atomic_json(
+            union_path + ".arbitration.json",
+            {key: asdict(unit) for key, unit in arbitrated.items()},
+        )
+    union_target = Path(union_path)
+    union_temp = union_target.with_suffix(union_target.suffix + ".tmp")
+    try:
+        save_srt(str(union_temp), union_subtitles)
+        union_digest = hashlib.sha256(union_temp.read_bytes()).hexdigest()
+        os.replace(union_temp, union_target)
+    finally:
+        union_temp.unlink(missing_ok=True)
+    _atomic_json(union_path + ".source-changes.json", {
+        "version": 1, "source_language": source_language,
+        "en_entity_policy": "evidence-and-exact-split-v2" if source_language == "en" else None,
+        "binding_stage": "pre_reconstruction_union",
+        "inputs": input_fingerprints, "union_sha256": union_digest,
+        "records": source_changes,
+        "applied_count": sum(record.get("applied_count", 0) for record in source_changes),
+        "rejected_count": sum(record.get("rejected_count", 0) for record in source_changes),
+    })
     if display_map_path:
         mapping: dict[str, list[dict[str, str]]] = {}
+        primary_timing = _OverlapIndex(raw_primary)
+        secondary_timing = _OverlapIndex(raw_secondary)
         output_index = 0
         # M-04 (2026-08-11): display timing 不再永远硬选 primary。
         # ja/ko 仲裁选中 secondary 为 canonical 时（source_decision 为
@@ -489,24 +737,35 @@ def _write_union(
                 ):
                     use_secondary_timing = True
             if use_secondary_timing:
-                raw_source = raw_secondary
+                timing = secondary_timing
                 start_ms = timestamp_to_ms(candidate.secondary_start)
                 end_ms = timestamp_to_ms(candidate.secondary_end)
             else:
-                raw_source = raw_primary if candidate.primary_evidence else raw_secondary
+                timing = primary_timing if candidate.primary_evidence else secondary_timing
                 start_ms = timestamp_to_ms(candidate.start)
                 end_ms = timestamp_to_ms(candidate.end)
-            spans = [
-                {"start": item.start, "end": item.end}
-                for item in raw_source
-                if timestamp_to_ms(item.end) > start_ms
-                and timestamp_to_ms(item.start) < end_ms
-            ]
+            spans = timing.spans(start_ms, end_ms)
             mapping[str(output_index)] = spans or [{
-                "start": _format_timestamp(start_ms),
-                "end": _format_timestamp(end_ms),
+                "start": ms_to_timestamp(start_ms),
+                "end": ms_to_timestamp(end_ms),
             }]
         _atomic_json(display_map_path, mapping)
+    output_paths = [union_path, union_path + ".source-changes.json"]
+    if display_map_path:
+        output_paths.append(display_map_path)
+    arbitration_path = union_path + ".arbitration.json"
+    if arbitrated:
+        output_paths.append(arbitration_path)
+    _atomic_json(cache_path, {
+        "version": 1, "fingerprint": cache_fingerprint,
+        "fingerprint_algorithm": "ordered-full-inputs-v2",
+        "en_entity_policy": "evidence-and-exact-split-v2" if source_language == "en" else None,
+        "outputs": {path: file_sha256(path) for path in output_paths},
+        "candidates": [asdict(candidate) for candidate in candidates],
+        "primary_count": len(raw_primary), "secondary_count": len(raw_secondary),
+        "preparation_seconds": round(time.monotonic() - preparation_started, 3),
+    })
+    log.info("Union preparation completed in %.3fs", time.monotonic() - preparation_started)
     return candidates, len(raw_primary), len(raw_secondary)
 
 
@@ -515,6 +774,7 @@ def _prepare_en_translation_input(
     translation_path: str,
     *,
     data_dir: str | None = None,
+    preserve_existing: bool = False,
 ) -> dict[int, CueClass]:
     """Write only English cues to the Round 1 input and return all classes."""
     detector = load_music_detector(data_dir)
@@ -527,15 +787,17 @@ def _prepare_en_translation_input(
         )
         for subtitle in subtitles
     }
-    save_srt(
-        translation_path,
-        [
+    selected = [
             subtitle for subtitle in subtitles
             if classes[subtitle.id] in {
                 CueClass.ENGLISH_REACTION, CueClass.MIXED,
             }
-        ],
-    )
+        ]
+    if preserve_existing:
+        if parse_srt(translation_path) != selected:
+            raise ValueError("付费任务的源输入已冻结；请用原快照续跑，或新建任务。")
+    else:
+        save_srt(translation_path, selected)
     return classes
 
 
@@ -658,6 +920,8 @@ def _relevant_glossary(items: list[dict], glossary: dict[str, str]) -> dict[str,
 
 
 def _local_evidence_text(item: dict) -> str:
+    if item.get("local_error"):
+        return ""
     evidence_text = str(item.get("local_evidence_text", "")).strip()
     if evidence_text or not item.get("local_evidence"):
         return evidence_text
@@ -668,6 +932,9 @@ def _local_evidence_text(item: dict) -> str:
         ))
     except (OSError, ValueError):
         return ""
+
+
+from pipeline.translate.review_evidence import localized_review_prompt, validate_review_evidence, apply_review_patches
 
 
 def _round_two_prompt(batch: list[dict], glossary: dict[str, str],
@@ -691,6 +958,10 @@ def _round_two_prompt(batch: list[dict], glossary: dict[str, str],
             "round1_chinese": strip_music_annotations(str(item.get("translated", ""))),
             "risk_reasons": item.get("reasons", []),
             "required_name_terms": item.get("term_hints") or {},
+            "task_term_evidence": item.get("task_term_evidence") or [],
+            "neighbor_before": item.get("neighbor_before") or {},
+            "neighbor_after": item.get("neighbor_after") or {},
+            "context_evidence": item.get("context_evidence") or {},
             "context_before": strip_music_annotations(
                 str(item.get("context_before", ""))
             ),
@@ -700,21 +971,26 @@ def _round_two_prompt(batch: list[dict], glossary: dict[str, str],
         })
     if source_language in {"ja", "ko"}:
         language_label = "日语" if source_language == "ja" else "韩语"
+        # Raw ASR belongs to reconstruction and the human risk view.
+        for row in payload:
+            for field in ("primary_evidence", "secondary_evidence", "local_audio_evidence"):
+                row.pop(field, None)
         language_rules = (
             "保留否定、条件、数字、专名、敬称和说话语气；不得把日语证据当作英语处理。"
             if source_language == "ja" else
             "保留否定、条件、数字、专名、敬语等级和说话语气；不得把韩语证据当作英语处理。"
         )
-        return json.dumps({
+        return json.dumps(localized_review_prompt({
             "task": f"复核{language_label}到简体中文的 Reaction 字幕；只在明确{language_label}证据表明 Round 1 有误时做最小修正。",
             "rules": [
                 f"source_text 是仲裁后的标准源文本（canonical），是翻译的唯一依据；primary_evidence 和 secondary_evidence 是两份独立{language_label} ASR 证据，仅供参考（advisory），不可替代 source_text。",
                 f"禁止用 primary_evidence 或 secondary_evidence 覆盖 source_text 来重新选择翻译源；你的职责是检查中文是否忠于 source_text，不是重新仲裁双源。",
-                "只有当 source_text 明显残缺或语义不通时，才可参考 primary/secondary 做最小补全，且必须在 reason 中说明 source_text 的具体问题。",
+                "source_text 明显残缺或语义不通时，保守 keep 并降低 confidence，留给源重建或人工 unresolved；不得自行补全或重新选源。",
+                "replace 必须给出 source_span，逐字引用 source_text 中支持本次修正的非空片段；reason 必须说明该片段与 Round 1 的具体错误。",
                 language_rules,
                 "已知人名必须逐条人工确认。人名正确时返回 keep，不得仅凭人名触发 replace。",
                 "逐项检查 Round 1：漏译、多译、主语/宾语错误、否定翻反、疑问/反问错误、数字错误、人名/术语错误、虚构人名、语气不自然、生硬直译；有明确证据才 replace。",
-                "risk_reasons 含 kana_residue 或 hangul_residue 时，keep 无效，必须 replace；text 必须是无日文假名、无韩文字符的简体中文。专名也应使用已知中文名或保守中文音译，不得保留源语言文字。",
+                "risk_reasons 含 kana_residue 或 hangul_residue 时，keep 无法解决风险；仅有 canonical 证据时 replace。不得自行创造未知专名的中文音译，无法确定时保留人工 unresolved。",
                 "不得引入 glossary 中不存在的新中文人名/地名（疑似幻觉实体）；无法判断时保守 keep 并降低 confidence。",
                 "context_before 和 context_after 仅供理解，不得翻译到当前字幕。",
                 "只允许 keep 或 replace；每个输入 id 必须返回一个结果，且不增删、合并或拆分 id。",
@@ -727,12 +1003,13 @@ def _round_two_prompt(batch: list[dict], glossary: dict[str, str],
                     "decision": "keep or replace",
                     "text": "non-empty Simplified Chinese subtitle",
                     "confidence": "number from 0 to 1",
-                    "reason": "short Chinese justification citing Japanese evidence",
+                    "source_span": "verbatim non-empty span from source_text for replace; empty for keep",
+                    "reason": "short Chinese justification citing canonical evidence and the Round 1 error",
                 }]
             },
             "glossary": glossary,
             "items": payload,
-        }, ensure_ascii=False, separators=(",", ":"))
+        }), ensure_ascii=False, separators=(",", ":"))
     if source_language == "en":
         instructions = {
             "task": "复核英语到简体中文的 Reaction 字幕；只在明确 canonical English 证据表明 Round 1 有误时做最小修正。",
@@ -764,7 +1041,7 @@ def _round_two_prompt(batch: list[dict], glossary: dict[str, str],
             "items": payload,
         }
         return json.dumps(
-            instructions, ensure_ascii=False, separators=(",", ":"),
+            localized_review_prompt(instructions), ensure_ascii=False, separators=(",", ":"),
         )
     instructions = {
         "task": "高质量复核主播 Reaction 中文字幕。逐条比较英文证据与 Round 1，只做有依据的最小修正。",
@@ -805,6 +1082,36 @@ def _round_two_prompt(batch: list[dict], glossary: dict[str, str],
     return json.dumps(instructions, ensure_ascii=False, separators=(",", ":"))
 
 
+def _review_application_route(item: dict) -> str:
+    from pipeline.translate.review_policy import application_route
+    return application_route(item)
+
+
+def _evaluate_evidence_review_decision(item: dict, decision: dict, glossary: dict) -> dict:
+    """The legacy heuristics only validate shape; application also needs authority."""
+    from pipeline.translate.review_policy import POLICY_VERSION, patch_proofs, bound_term_evidence
+    bound_glossary = {**glossary, **{proof['source']: proof['target']
+                                   for proof in bound_term_evidence(item)}}
+    outcome = _evaluate_round_two_decision(item, decision, bound_glossary)
+    outcome.update(application_policy=POLICY_VERSION,
+                   suggestion_text=str(decision.get('text', '')),
+                   patch_proofs=[])
+    if str(decision.get('decision', '')).lower() == 'replace':
+        proofs, failures = patch_proofs(item, decision)
+        outcome['patch_proofs'] = proofs
+        reasons = list(dict.fromkeys(outcome['validation_reasons'] + failures))
+        if reasons:
+            # Also prevent the historical round2_review residue exception from
+            # publishing an unproved semantic rewrite.
+            outcome.update(accepted=False, applied='round1',
+                           text=strip_music_annotations(str(item.get('translated', ''))),
+                           validation_reasons=reasons)
+    elif _review_application_route(item) != 'proven_patch':
+        outcome.update(accepted=False, applied='round1',
+                       validation_reasons=list(dict.fromkeys(outcome['validation_reasons'] + ['model_keep_is_not_verification'])))
+    return outcome
+
+
 _AUTO_REPLACE_REASONS = AUTOMATIC_REVIEW_REASONS
 _MOJIBAKE_RE = re.compile(r"[\u00c0-\u00ff]{2,}|(?:Ã|Â|æ|ç|å|Î|Ö|Ä|Ê|µ)")
 
@@ -816,6 +1123,10 @@ def _requires_blocking_round_two(item: dict) -> bool:
     与自动审查集合匹配（2026-08-10 EN 实证：65 条风险因精确匹配
     失败全部 defer，Round 2 eligible=0）。
     """
+    if item.get("review_input_conflict"):
+        # Keep original risk records, but do not ask one ID to stand for
+        # conflicting canonical sources or evidence contracts.
+        return False
     reasons = set(item.get("reasons") or [])
     prefixes = {str(reason).split(":", 1)[0] for reason in reasons}
     return bool(prefixes.intersection(_AUTO_REPLACE_REASONS))
@@ -831,8 +1142,10 @@ def _merge_arbitration_risks(
     - unknown_entity：canonical 含未知专名（如 메카우터）→ 人工确认，不自动交付
     - hallucinated_entity：canonical 有未知专名且中文输出出现新词 → 疑似幻觉
     """
+    from dataclasses import replace as _dc_replace
     from pipeline.preprocess.source_arbitration import (
         ArbitrationKnowledge, arbitrate_candidates, detect_hallucinated_entities,
+        _extract_entity_candidates,
     )
     from pipeline.risk_queue import RiskItem
 
@@ -841,6 +1154,18 @@ def _merge_arbitration_risks(
     )
     if not units:
         return risks
+    knowledge = ArbitrationKnowledge.from_data_dir(
+        data_dir, game="wuwa", source_language=source_language,
+    )
+    for candidate in candidates:
+        unit = units.get(candidate.key)
+        if (unit is not None and candidate.canonical_source_text
+                and candidate.canonical_source_text != unit.canonical_source_text):
+            unit.canonical_source_text = candidate.canonical_source_text
+            # Preserve unresolved raw evidence while checking reconstructed names.
+            unit.unknown_entities = list(dict.fromkeys(
+                unit.unknown_entities + _extract_entity_candidates(unit.canonical_source_text, knowledge)
+            ))
     # Build canonical map: for ja/ko, build_risk_queue sets source_text to
     # preferred_source_text (primary evidence), but the canonical from
     # arbitration may differ. Update existing risk items so the Round 2
@@ -850,8 +1175,9 @@ def _merge_arbitration_risks(
         for unit in units.values()
         if unit.canonical_source_text
     }
+    merged = list(risks)
     if canonical_map:
-        for item in risks:
+        for idx, item in enumerate(merged):
             item_key = str(
                 getattr(item, "key", None)
                 or (item.get("key") if isinstance(item, dict) else "")
@@ -871,14 +1197,31 @@ def _merge_arbitration_risks(
     translated_by_time = {
         (sub.start, sub.end): sub for sub in round1_subtitles
     }
-    knowledge = ArbitrationKnowledge.from_data_dir(
-        data_dir, game="wuwa", source_language=source_language,
-    )
-    existing_keys = {
-        str(getattr(item, "key", None) or (item.get("key") if isinstance(item, dict) else "")).strip()
-        for item in risks
-    }
-    added = []
+    existing_keys = set()
+    existing_by_base_key: dict[str, int] = {}
+    existing_by_id: dict[int, int] = {}
+    for idx, item in enumerate(merged):
+        item_key = str(
+            getattr(item, "key", None)
+            or (item.get("key") if isinstance(item, dict) else "")
+        ).strip()
+        if item_key:
+            existing_keys.add(item_key)
+            base_key = (
+                item_key.split("arbitration:", 1)[-1]
+                if item_key.startswith("arbitration:")
+                else item_key
+            )
+            existing_by_base_key.setdefault(base_key, idx)
+        sub_id = int(
+            getattr(item, "subtitle_id", 0)
+            if not isinstance(item, dict)
+            else item.get("subtitle_id", 0)
+        )
+        if sub_id > 0:
+            existing_by_id.setdefault(sub_id, idx)
+
+    changed = False
     for unit in units.values():
         candidate = by_key.get(unit.key)
         if not candidate:
@@ -923,8 +1266,40 @@ def _merge_arbitration_risks(
         key = f"arbitration:{unit.key}"
         if key in existing_keys:
             continue
-        added.append(RiskItem(
-            key=key, subtitle_id=translated.id if translated else 0,
+        sub_id = translated.id if translated else 0
+        existing_idx = existing_by_base_key.get(unit.key)
+        if existing_idx is None and sub_id > 0:
+            existing_idx = existing_by_id.get(sub_id)
+        if existing_idx is not None:
+            existing = merged[existing_idx]
+            if isinstance(existing, dict):
+                merged_reasons = sorted(set(existing.get("reasons") or ()) | set(reasons))
+                merged_score = max(int(existing.get("score", 0)), score)
+                updated = {
+                    **existing,
+                    "reasons": merged_reasons,
+                    "score": merged_score,
+                    "severity": "high" if merged_score >= 6 else existing.get("severity", "medium"),
+                    "review_required": True,
+                    "needs_audio_evidence": bool(existing.get("needs_audio_evidence")) or bool(unit.source_conflict),
+                }
+            else:
+                merged_reasons = sorted(set(existing.reasons) | set(reasons))
+                merged_score = max(existing.score, score)
+                updated = _dc_replace(
+                    existing,
+                    reasons=merged_reasons,
+                    score=merged_score,
+                    severity="high" if merged_score >= 6 else existing.severity,
+                    review_required=True,
+                    needs_audio_evidence=bool(existing.needs_audio_evidence) or bool(unit.source_conflict),
+                )
+            merged[existing_idx] = updated
+            existing_keys.add(key)
+            changed = True
+            continue
+        new_item = RiskItem(
+            key=key, subtitle_id=sub_id,
             start=candidate.start, end=candidate.end, score=score,
             reasons=sorted(set(reasons)),
             english=source_text,
@@ -938,18 +1313,47 @@ def _merge_arbitration_risks(
             secondary_evidence=candidate.secondary_evidence,
             review_required=True,
             needs_audio_evidence=bool(unit.source_conflict),
-        ))
-    if not added:
+        )
+        new_idx = len(merged)
+        merged.append(new_item)
+        existing_keys.add(key)
+        existing_by_base_key.setdefault(unit.key, new_idx)
+        if sub_id > 0:
+            existing_by_id.setdefault(sub_id, new_idx)
+        changed = True
+    if not changed:
         return risks  # risks already updated with canonical above
-    merged = list(risks) + added
     return sorted(merged, key=lambda item: (-item.score, item.start, item.key))
+
+
+def _verified_locative(name, source, chinese, hard_terms):
+    """Ignore only a unique detector hit contained in a bilingual location lock."""
+    start = chinese.find(name)
+    if not name or start < 0 or start != chinese.rfind(name):
+        return False
+    for term, place in hard_terms.items():
+        if not term or len(place) < 2:
+            continue
+        pos = chinese.find(place)
+        if pos <= 0 or pos != chinese.rfind(place):
+            continue
+        end = pos + len(place)
+        if chinese[pos - 1] not in "在于" or end >= len(chinese) or chinese[end] not in "里中内":
+            continue
+        if not (pos <= start < end and start + len(name) <= end + 1):
+            continue
+        if re.search(rf"\b(?:in|inside|within)\s+(?:the\s+)?{re.escape(term)}(?![\w'’-])", source, re.I):
+            return True
+    return False
 
 
 def _merge_english_entity_guard_risks(
     risks, candidates, round1_subtitles, data_dir, *,
     source_language="en", game="wuwa", is_pure_music=None,
+    entity_policy='legacy-title-case-v1',
 ):
     """Merge English Entity Guard evidence without entering source arbitration."""
+    from dataclasses import replace as _dc_replace
     from pipeline.candidates import preferred_source_text
     from pipeline.entity_resolution import resolve_entity_candidates
     from pipeline.preprocess.source_arbitration import (
@@ -960,14 +1364,36 @@ def _merge_english_entity_guard_risks(
     knowledge = ArbitrationKnowledge.from_data_dir(
         data_dir, game=game, source_language=source_language,
     )
+    hard_tricky: dict[str, str] = {}
+    if source_language == "en" and entity_policy != "legacy-title-case-v1":
+        tricky_path = Path(data_dir or (PROJECT_ROOT / "data")) / "tricky_terms.json"
+        if tricky_path.is_file():
+            try:
+                for entry in json.loads(tricky_path.read_text(encoding="utf-8")):
+                    if entry.get("hard", True) is False:
+                        continue
+                    pat = str(entry.get("pattern", "")).strip()
+                    tgt = str(entry.get("correct", "")).strip()
+                    if pat and tgt:
+                        hard_tricky[pat.casefold()] = tgt
+            except (OSError, ValueError):
+                hard_tricky = {}
     translated_by_time = {
         (subtitle.start, subtitle.end): subtitle for subtitle in round1_subtitles
     }
-    existing_keys = {
-        str(getattr(item, "key", None) or (item.get("key") if isinstance(item, dict) else "")).strip()
-        for item in risks
-    }
+    merged_risks = list(risks)
+    existing_keys = set()
+    existing_index_by_key: dict[str, int] = {}
+    for idx, item in enumerate(merged_risks):
+        item_key = str(
+            getattr(item, "key", None)
+            or (item.get("key") if isinstance(item, dict) else "")
+        ).strip()
+        if item_key:
+            existing_keys.add(item_key)
+            existing_index_by_key.setdefault(item_key, idx)
     added = []
+    mutated = False
     candidate_list = list(candidates)
     for candidate_index, candidate in enumerate(candidate_list):
         source_text = preferred_source_text(candidate)
@@ -978,6 +1404,7 @@ def _merge_english_entity_guard_risks(
         discoveries = resolve_entity_candidates(
             source_text, knowledge.source_to_target,
             source_language=source_language,
+            policy=entity_policy,
         )
         unknowns = [
             item["surface"] for item in discoveries
@@ -985,6 +1412,14 @@ def _merge_english_entity_guard_risks(
         ]
         translated = translated_by_time.get((candidate.start, candidate.end))
         chinese = translated.text if translated else ""
+        if hard_tricky and chinese and "待翻译" not in chinese:
+            unknowns = [
+                surface for surface in unknowns
+                if not (
+                    surface.casefold() in hard_tricky
+                    and hard_tricky[surface.casefold()] in chinese
+                )
+            ]
         unit = ArbitratedUnit(
             key=candidate.key,
             start_ms=0,
@@ -1001,6 +1436,11 @@ def _merge_english_entity_guard_risks(
         hallucinated = []
         if chinese and "待翻译" not in chinese:
             hallucinated = detect_hallucinated_entities(chinese, unit, knowledge)
+            if hallucinated and hard_tricky:
+                hallucinated = [
+                    name for name in hallucinated
+                    if not _verified_locative(name, source_text, chinese, hard_tricky)
+                ]
         reasons = []
         score = 0
         if unknowns:
@@ -1024,6 +1464,57 @@ def _merge_english_entity_guard_risks(
             context_after = preferred_source_text(
                 candidate_list[candidate_index + 1]
             )
+        if (
+            entity_policy != "legacy-title-case-v1"
+            and candidate.key in existing_index_by_key
+        ):
+            idx = existing_index_by_key[candidate.key]
+            existing = merged_risks[idx]
+            if isinstance(existing, RiskItem):
+                combined_reasons = list(existing.reasons)
+                for reason in reasons:
+                    if reason not in combined_reasons:
+                        combined_reasons.append(reason)
+                next_severity = (
+                    "high" if hallucinated or existing.severity == "high"
+                    else ("medium" if existing.severity == "advisory" else existing.severity)
+                )
+                next_state = "pending" if existing.state == "advisory" else existing.state
+                merged_risks[idx] = _dc_replace(
+                    existing,
+                    score=int(existing.score) + score,
+                    reasons=combined_reasons,
+                    severity=next_severity,
+                    review_required=True,
+                    state=next_state,
+                    context_before=existing.context_before or context_before,
+                    context_after=existing.context_after or context_after,
+                )
+                mutated = True
+                continue
+            if isinstance(existing, dict):
+                updated = dict(existing)
+                combined_reasons = list(updated.get("reasons") or [])
+                for reason in reasons:
+                    if reason not in combined_reasons:
+                        combined_reasons.append(reason)
+                cur_sev = str(updated.get("severity") or "advisory")
+                updated["reasons"] = combined_reasons
+                updated["score"] = int(updated.get("score") or 0) + score
+                updated["review_required"] = True
+                updated["severity"] = (
+                    "high" if hallucinated or cur_sev == "high"
+                    else ("medium" if cur_sev == "advisory" else cur_sev)
+                )
+                if updated.get("state") == "advisory":
+                    updated["state"] = "pending"
+                if not updated.get("context_before") and context_before:
+                    updated["context_before"] = context_before
+                if not updated.get("context_after") and context_after:
+                    updated["context_after"] = context_after
+                merged_risks[idx] = updated
+                mutated = True
+                continue
         added.append(RiskItem(
             key=key,
             subtitle_id=translated.id if translated else 0,
@@ -1044,9 +1535,16 @@ def _merge_english_entity_guard_risks(
             severity="high" if hallucinated else "medium",
             review_required=True,
         ))
-    if not added:
+    if not added and not mutated:
         return risks
-    return sorted(list(risks) + added, key=lambda item: (-item.score, item.start, item.key))
+    return sorted(
+        merged_risks + added,
+        key=lambda item: (
+            -(int(item.score) if hasattr(item, "score") else int(item.get("score", 0))),
+            str(item.start if hasattr(item, "start") else item.get("start", "")),
+            str(item.key if hasattr(item, "key") else item.get("key", "")),
+        ),
+    )
 
 
 def _blocking_risk_keys(items) -> set[str]:
@@ -1068,6 +1566,19 @@ def _blocking_risk_keys(items) -> set[str]:
     return keys
 
 
+def _source_local_review_terms(item, terms):
+    from pipeline.translate.term_senses import scoped_term_hints
+    source = str(item.get('source_text', item.get('english', '')))
+    task_terms = {proof['source']: proof['target']
+                  for proof in item.get('task_term_evidence') or []}
+    task_keys = {term.casefold() for term in task_terms}
+    scoped = scoped_term_hints(source, {term: target for term, target in terms.items()
+                                      if term.casefold() not in task_keys},
+                              str(item.get('source_language', 'en') or 'en'))
+    scoped.update(task_terms)
+    return scoped
+
+
 def _evaluate_round_two_decision(
     item: dict,
     decision: dict,
@@ -1083,10 +1594,20 @@ def _evaluate_round_two_decision(
     prefixes = {str(reason).split(":", 1)[0] for reason in reasons}
     source_language = str(item.get("source_language", "en") or "en")
     rejection_reasons: list[str] = []
+    from pipeline.translate.context_evidence import context_resolution_unverified
+    from pipeline.translate.term_senses import kinship_gender_unverified
 
     if action == "keep":
         unresolved = prefixes.intersection(_AUTO_REPLACE_REASONS)
-        if unresolved:
+        semantic_unresolved = []
+        canonical = str(item.get('source_text', item.get('english', '')))
+        if context_resolution_unverified(canonical, round1_text, item.get('context_evidence'), source_language):
+            semantic_unresolved.append('context_resolution_unverified')
+        if kinship_gender_unverified(canonical, round1_text, source_language):
+            semantic_unresolved.append('kinship_gender_unverified')
+        if _requires_condition_review(source_language, canonical, prefixes):
+            semantic_unresolved.append("condition_marker_missing")
+        if unresolved or semantic_unresolved:
             return {
                 "accepted": False,
                 "applied": "round1",
@@ -1096,7 +1617,7 @@ def _evaluate_round_two_decision(
                 "validation_reasons": [
                     f"keep_does_not_fix:{reason}"
                     for reason in sorted(unresolved)
-                ],
+                ] + semantic_unresolved,
             }
         return {
             "accepted": True,
@@ -1104,8 +1625,55 @@ def _evaluate_round_two_decision(
             "text": strip_music_annotations(str(item.get("translated", ""))),
             "validation_reasons": [],
         }
+    localized_item = {**item, "translated": round1_text}
+    localized_decision = {**decision, "text": candidate}
+    localized_issues = validate_review_evidence(localized_item, localized_decision)
+    discarded_unmapped_rewrite = localized_issues == ['nonminimal_rewrite']
+    if discarded_unmapped_rewrite:
+        candidate = apply_review_patches(localized_item, localized_decision)
+        localized_issues = []
+    rejection_reasons.extend(localized_issues)
+    if source_language == "en":
+        # Preserve a name already correct in R1 when this task supplies its
+        # binding. Ordinary Over-as-duration hints are filtered at aggregation.
+        name_bindings = dict(item.get("term_hints") or {})
+        for entity in item.get("entity_candidates") or []:
+            if isinstance(entity, dict) and entity.get("authority") == "glossary":
+                source = entity.get("official_source") or entity.get("canonical_entity")
+                target = entity.get("official_target") or entity.get("canonical_target")
+                if source and target:
+                    name_bindings[str(source)] = str(target)
+        name_bindings = _source_local_review_terms(item, name_bindings)
+        for source, target in name_bindings.items():
+            if target and target in round1_text and target not in candidate:
+                rejection_reasons.append(f"verified_term_dropped:{source}")
+        from pipeline.entity_resolution import resolve_entity_candidates
+        latin_names = re.findall(
+            r"(?<![A-Za-z0-9_])[A-Z][a-z]{2,}(?:[ -][A-Z][a-z]{2,})*(?![A-Za-z0-9_])",
+            candidate,
+        )
+        introduced = resolve_entity_candidates(" ".join(latin_names), {}, source_language="en")
+        for entity in introduced:
+            surface = str(entity.get("surface", ""))
+            if surface and surface not in round1_text and entity.get("classification") == "possible_entity":
+                rejection_reasons.append(f"unverified_entity_introduced:{surface}")
+        canonical = str(item.get("source_text", item.get("english", "")))
+        if (re.search(r"\b(?:the\s+goat|everyone.{0,35}\bgoat)\b", canonical, re.I)
+                and re.search(r"GOAT|史上最强|最佳", round1_text, re.I)
+                and "山羊" in candidate):
+            rejection_reasons.append("goat_praise_literalized")
+    if context_resolution_unverified(str(item.get('source_text', item.get('english', ''))),
+                                    candidate, item.get('context_evidence'), source_language):
+        rejection_reasons.append('context_resolution_unverified')
+    if kinship_gender_unverified(str(item.get('source_text', item.get('english', ''))), candidate, source_language):
+        rejection_reasons.append('kinship_gender_unverified')
     if action != "replace":
         rejection_reasons.append("legacy_or_invalid_decision")
+    if source_language in {"ja", "ko"}:
+        canonical = str(item.get("source_text", item.get("english", ""))).strip()
+        source_span = str(decision.get("source_span", "")).strip()
+        if not decision.get("errors") and (not source_span or source_span not in canonical):
+            rejection_reasons.append("canonical_evidence_invalid")
     if confidence < ROUND_TWO_CONFIDENCE_THRESHOLD:
         rejection_reasons.append("low_confidence")
     if not reasons.intersection(_AUTO_REPLACE_REASONS):
@@ -1166,8 +1734,22 @@ def _evaluate_round_two_decision(
     if "term_mismatch" in reasons and not required_terms:
         # Legacy generated queues did not persist per-item hard terms.
         required_terms = _relevant_glossary([item], glossary)
+    from pipeline.translate.term_senses import has_term_translation
+    required_terms = _source_local_review_terms(item, required_terms)
+    from pipeline.translate.context_evidence import context_term_bindings
+    local_definitions = context_term_bindings(english, item.get('context_evidence'), glossary, source_language)
+    for error in decision.get('errors') or []:
+        if not isinstance(error, dict):
+            continue
+        quoted_word = str(error.get('translation_span', '')).strip(" '‘’\"“”")
+        for term, chinese in local_definitions.items():
+            if quoted_word.casefold() == term.casefold() and not has_term_translation(
+                term, chinese, str(error.get('replacement', '')), english,
+                source_language, item.get('context_evidence'),
+            ):
+                rejection_reasons.append(f'literal_patch_mismatch:{term}')
     for term, chinese in required_terms.items():
-        if term and chinese not in candidate:
+        if term and not has_term_translation(term, chinese, candidate, english, source_language, item.get('context_evidence')):
             rejection_reasons.append(f"term_missing:{term}")
     # 幻觉名防护（2026-08-10 审计 + 2026-08-11 Phase 7 泛化）：
     # unknown_entity / hallucinated_entity 风险进自动 Reviewer 后，replace
@@ -1178,7 +1760,7 @@ def _evaluate_round_two_decision(
     # 组合信号（不再无限追加静态词表）：
     #   ① 与 round1 相同的 run 不是"新引入"（蕾姆塔洛斯 round1 已有）
     #   ② 含高频虚词/功能字的 run 不可能是专名（"也就是说"含 也/说/是）
-    #   ③ 与源文 unknown entity 音译对应的 run 不是幻觉（蕾姆塔洛斯=レムタロス）
+    #   ③ 未知专名的中文音译需要人工确认，字形重叠不能证明官方译名。
     #   ④ glossary/term_hints 命中 → 已知，跳过
     #   ⑤ 其余才标记为疑似幻觉名
     entity_risk_prefixes = {
@@ -1197,59 +1779,39 @@ def _evaluate_round_two_decision(
             surface in candidate for surface in flagged_hallucinations
         ):
             rejection_reasons.append("entity_risk_not_addressed")
-    if entity_risk_prefixes:
+    if entity_risk_prefixes or source_language in {"ja", "ko"}:
         from pipeline.preprocess.source_arbitration import (
-            _ZH_COMMON, _ZH_TRANSLITERATION_CHARS, _is_zh_transliteration,
+            _ZH_COMMON, _ZH_HONORIFIC_SUFFIX_RE, _ZH_STRUCTURAL_BOUNDARY_RE,
+            _extract_zh_transliteration_spans,
         )
-        known_zh = set(glossary.values()) | set(required_terms.values())
-        source_all = " ".join(filter(None, (
-            str(item.get("source_text", "") or ""),
-            str(item.get("english", "") or ""),
-            str(item.get("primary_evidence", "") or ""),
-            str(item.get("secondary_evidence", "") or ""),
-        )))
-        candidate_has_round1 = candidate and round1_text
-        for run in re.findall(r"[\u4e00-\u9fff]{2,4}", candidate):
-            if run in known_zh:
+        known_zh = {
+            str(v).strip()
+            for v in (set(glossary.values()) | set(required_terms.values()))
+            if str(v).strip()
+        }
+        masked_candidate = candidate
+        for term in sorted((t for t in known_zh if len(t) >= 2), key=len, reverse=True):
+            if term in masked_candidate:
+                masked_candidate = masked_candidate.replace(term, " ")
+        masked_candidate = _ZH_HONORIFIC_SUFFIX_RE.sub(" ", masked_candidate)
+        masked_candidate = _ZH_STRUCTURAL_BOUNDARY_RE.sub(" ", masked_candidate)
+        candidate_has_round1 = bool(candidate and round1_text)
+        for run in dict.fromkeys(_extract_zh_transliteration_spans(masked_candidate)):
+            if any(k and (k in run or run in k) for k in known_zh):
                 continue
             if any(common and (common in run or run in common) for common in _ZH_COMMON):
                 continue
             # ① 与 round1 相同 → 不是新引入
             if candidate_has_round1 and run in round1_text:
                 continue
-            # ② 非音译形态（夹杂功能字）→ 普通短语，不是专名
-            if not _is_zh_transliteration(run):
-                continue
-            # ③ 音译形态的新 run：若源文存在与 run 音译字重叠的假名
-            #    专名词（同长度量级）→ 是 unknown 专名的合理音译，允许；
-            #    否则（源文无对应音译词）→ 模型编造，拒绝。
-            #    只有假名能做可靠音译字映射；韩文/拉丁词的音译不可预测
-            #    （保守：新音译宁可拒绝进人工，不冒险放行——泽尔卡恩 与
-            #    primary_evidence 里的韩文词无真实对应，必须拒绝）。
-            def _source_translit_chars(word: str) -> set[str]:
-                chars: set[str] = set()
-                for ch in word:
-                    if ch in _KANA_TO_ZH:
-                        chars |= _KANA_TO_ZH[ch]
-                return chars
-
-            translit_source_words = re.findall(
-                r"[\u3040-\u30ff]{2,12}", source_all,
-            )
-            allowed = False
-            for word in translit_source_words:
-                if not (len(run) <= len(word) * 2 and len(word) <= len(run) * 2):
-                    continue
-                source_chars = _source_translit_chars(word)
-                if run and (set(run) & source_chars):
-                    allowed = True
-                    break
-            if allowed:
-                continue
+            # 字形或假名相似度不能授权新译名；保留 Round 1 并交给人工。
             rejection_reasons.append(f"introduced_hallucinated_name:{run}")
     semantic_issues = _semantic_marker_issues(
         english, candidate, source_language,
     )
+    # A proven numeric or term patch alone cannot restore a dropped condition.
+    if _requires_condition_review(source_language, english, semantic_issues):
+        rejection_reasons.append("condition_marker_missing")
     source_has_negation = bool(re.search(
         r"\b(?:no|not|never|without|neither|nor|don'?t|doesn'?t|"
         r"didn'?t|isn'?t|aren'?t|wasn'?t|weren'?t|can'?t|won'?t)\b",
@@ -1317,6 +1879,7 @@ def _evaluate_round_two_decision(
 
     return {
         "accepted": not rejection_reasons,
+        "discarded_unmapped_rewrite": discarded_unmapped_rewrite,
         "applied": (
             "round2"
             if not rejection_reasons
@@ -1386,6 +1949,10 @@ def _parse_round_two_response(
             "confidence": confidence,
             "reason": reason,
         }
+        if "errors" in item:
+            parsed[subtitle_id]["errors"] = item["errors"]
+        if "source_span" in item:
+            parsed[subtitle_id]["source_span"] = str(item["source_span"]).strip()
     if not allow_partial and set(parsed) != expected_ids:
         missing = sorted(expected_ids - set(parsed))
         raise ValueError(
@@ -1393,6 +1960,75 @@ def _parse_round_two_response(
             f"missing={missing}, unexpected={sorted(unexpected)}"
         )
     return parsed
+
+
+def _aggregate_round_two_items(items: list[dict]) -> list[dict]:
+    """Review each stable unit once without deleting its separate risk records."""
+    groups = {}
+    for item in items:
+        groups.setdefault(int(item["subtitle_id"]), []).append(item)
+    aggregated = []
+    for subtitle_id, records in groups.items():
+        merged = dict(records[0])
+        keys = sorted({str(key) for record in records
+                       for key in ([record.get("key", "")] + list(record.get("risk_keys") or []))})
+        merged["risk_keys"] = keys
+        merged["reasons"] = sorted({str(reason) for record in records for reason in record.get("reasons", [])})
+        contracts = {(str(record.get("source_language", "en")),
+                      str(record.get("source_text", record.get("english", ""))),
+                      str(record.get("translated", "")),
+                      str(record.get("start", "")), str(record.get("end", "")))
+                     for record in records}
+        conflicting = len(contracts) != 1 or any(record.get("review_input_conflict") for record in records)
+        terms = {}
+        for record in records:
+            for source, target in (record.get("term_hints") or {}).items():
+                if source in terms and terms[source] != target:
+                    conflicting = True
+                terms[source] = target
+        canonical = str(merged.get("source_text", merged.get("english", "")))
+        if re.search(r"\bover\s+(?:(?:a|an|the|one|two|three|ten)\s+)?(?:decade|year|month|week|day|hour|minute|second|\d)", canonical, re.I):
+            terms = {source: target for source, target in terms.items() if source.casefold() != "over"}
+        merged["term_hints"] = terms
+        for field in ("entity_candidates", "verified_terms", "task_term_evidence"):
+            unique = {}
+            for record in records:
+                for evidence in record.get(field) or []:
+                    unique[json.dumps(evidence, ensure_ascii=False, sort_keys=True)] = evidence
+            if unique:
+                merged[field] = list(unique.values())
+        contexts = {json.dumps(record["context_evidence"], sort_keys=True, ensure_ascii=False)
+                    for record in records if record.get("context_evidence")}
+        if len(contexts) > 1:
+            conflicting = True
+        elif contexts:
+            merged["context_evidence"] = json.loads(next(iter(contexts)))
+        merged["review_input_conflict"] = conflicting
+        merged["needs_audio_evidence"] = any(record.get("needs_audio_evidence") for record in records)
+        merged["review_required"] = any(record.get("review_required") for record in records) or conflicting
+        merged["score"] = max(float(record.get("score") or 0) for record in records)
+        if conflicting:
+            merged["reasons"].append("canonical_review_input_conflict")
+        aggregated.append(merged)
+    return aggregated
+
+
+def _review_input_fingerprint(item: dict) -> str:
+    fields = ("key", "subtitle_id", "source_language", "source_text", "english",
+              "canonical_source_text", "translated", "primary_evidence",
+              "secondary_evidence", "capcut_en", "whisper_en", "reasons",
+              "term_hints", "context_evidence", "local_evidence_text",
+              "entity_candidates", "arbitration", "neighbor_before", "neighbor_after")
+    values = {key: item.get(key) for key in fields}
+    values['task_term_evidence'] = item.get('task_term_evidence') or []
+    for key in ("term_hints", "context_evidence", "arbitration"):
+        values[key] = values[key] or {}
+    for key in ("entity_candidates", "reasons"):
+        values[key] = values[key] or []
+    return hashlib.sha256(json.dumps(
+        values, ensure_ascii=False,
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
 
 
 def _round_two_reusable_results(
@@ -1409,6 +2045,8 @@ def _round_two_reusable_results(
         for item in manifest.get("entries", [])
         if item.get("id") is not None
     }
+    old_fingerprints = {int(item["id"]): item.get("review_input_fingerprint")
+                        for item in manifest.get("entries", []) if item.get("id") is not None}
     legacy_schema = (
         str((manifest.get("options") or {}).get("schema", ""))
         != ROUND_TWO_SCHEMA
@@ -1430,22 +2068,28 @@ def _round_two_reusable_results(
             # evidence/decisions into a different source language.
             language_source_changed = bool(
                 legacy_schema
+                and str((manifest.get("options") or {}).get("source_language", ""))
+                != str(active.get("source_language", "en") or "en")
                 and str(active.get("source_language", "en") or "en") != "en"
             )
             if (
                 translated
                 and subtitle_id in active_keys
-                and old_keys.get(subtitle_id) == active_keys[subtitle_id]
+                and old_keys.get(subtitle_id) in ({active_keys[subtitle_id]} | set(active.get("risk_keys") or []))
                 and not language_source_changed
+                and (not old_fingerprints.get(subtitle_id)
+                     or old_fingerprints[subtitle_id] == _review_input_fingerprint(active))
             ):
                 decision = str(result.get("decision", "")).lower()
                 reusable[subtitle_id] = {
                     "id": subtitle_id,
                     "decision": (
-                        decision if decision in {"keep", "replace"} else "review"
+                        decision if not legacy_schema and decision in {"keep", "replace"} else "review"
                     ),
                     "text": translated,
                     "confidence": float(result.get("confidence", 0.0) or 0.0),
+                    "source_span": str(result.get("source_span", "")),
+                    "errors": result.get("errors", []),
                     "reason": str(
                         result.get("reason", "旧版 Round 2 候选，仅供人工比较")
                     ),
@@ -1478,7 +2122,8 @@ def _create_round_two_manifest(
     manifest = create_manifest(
         input_path,
         options,
-        ({"id": int(item["subtitle_id"]), "key": item.get("key", "")}
+        ({"id": int(item["subtitle_id"]), "key": item.get("key", ""),
+          "review_input_fingerprint": _review_input_fingerprint(item)}
          for item in active_items),
     )
     for batch_index, offset in enumerate(
@@ -1493,6 +2138,8 @@ def _create_round_two_manifest(
                 "decision": normalised_reusable[subtitle_id]["decision"],
                 "confidence": normalised_reusable[subtitle_id]["confidence"],
                 "reason": normalised_reusable[subtitle_id]["reason"],
+                "source_span": normalised_reusable[subtitle_id].get("source_span", ""),
+                "errors": normalised_reusable[subtitle_id].get("errors", []),
             }
             for subtitle_id in ids
             if subtitle_id in normalised_reusable
@@ -1504,6 +2151,7 @@ def _create_round_two_manifest(
             ids=ids,
             results=results,
             metrics={
+                **_request_metrics([], legacy_incomplete=bool(results)),
                 "tokens_in": 0,
                 "tokens_out": 0,
                 "cost": 0.0,
@@ -1514,7 +2162,7 @@ def _create_round_two_manifest(
             },
         )
     manifest["metrics"] = {
-        **summarize_manifest_metrics(manifest),
+        **_summarize_manifest_with_requests(manifest),
         "migrated_results": len(reusable),
         "seeded_batches": sum(
             bool(batch.get("results"))
@@ -1541,7 +2189,8 @@ def _round_two_serial(
     source_language: str = "en",
 ) -> dict[int, dict]:
     """Review risk subtitles using strict JSON and an independent manifest."""
-    active_items = list(items)
+    active_items = [item for item in _aggregate_round_two_items(items)
+                    if not item.get("review_input_conflict")]
     glossary = (
         _load_glossary(game, data_dir)
         if source_language == "en" else _load_glossary(
@@ -1556,6 +2205,7 @@ def _round_two_serial(
             max_tokens=Config.LLM_MAX_TOKENS,
             base_url=base_url,
             proxy=proxy,
+            cancel_check=cancel_check,
         )
     options = {
         "stage": "round2",
@@ -1574,6 +2224,12 @@ def _round_two_serial(
             manifest = load_manifest(manifest_path)
             try:
                 validate_resume(manifest, input_path, options)
+                active_by_id = {int(item["subtitle_id"]): item for item in active_items}
+                if any(entry.get("review_input_fingerprint")
+                       and int(entry["id"]) in active_by_id
+                       and entry["review_input_fingerprint"] != _review_input_fingerprint(active_by_id[int(entry["id"])])
+                       for entry in manifest.get("entries", [])):
+                    raise ValueError("复核内容或证据已变化，需要按单元重新绑定")
             except ValueError:
                 reusable = _round_two_reusable_results(manifest, active_items)
                 backup = Path(manifest_path).with_suffix(
@@ -1603,10 +2259,18 @@ def _round_two_serial(
         range(0, len(active_items), ROUND_TWO_BATCH_SIZE),
         start=1,
     ):
-        raise_if_cancelled(cancel_check)
+        try:
+            raise_if_cancelled(cancel_check)
+        except PipelineCancelled:
+            if manifest:
+                manifest["status"] = "cancelled"
+                manifest["metrics"] = _summarize_manifest_with_requests(manifest)
+                save_manifest(manifest_path, manifest)
+            raise
         batch = active_items[offset:offset + ROUND_TWO_BATCH_SIZE]
         batch_id = str(batch_index - 1)
         expected_ids = {int(item["subtitle_id"]) for item in batch}
+        previous_metrics = dict((manifest or {}).get("batches", {}).get(batch_id, {}).get("metrics") or {})
         if manifest:
             saved = successful_batch_results(manifest, batch_id)
             if saved:
@@ -1620,6 +2284,8 @@ def _round_two_serial(
                         ),
                         "text": str(item["translated"]),
                         "confidence": float(item.get("confidence", 0.0) or 0.0),
+                    "source_span": str(item.get("source_span", "")),
+                    "errors": item.get("errors", []),
                         "reason": str(
                             item.get("reason", "旧版 Round 2 候选，仅供人工比较")
                         ),
@@ -1638,6 +2304,8 @@ def _round_two_serial(
                     ),
                     "text": str(item["translated"]),
                     "confidence": float(item.get("confidence", 0.0) or 0.0),
+                    "source_span": str(item.get("source_span", "")),
+                    "errors": item.get("errors", []),
                     "reason": str(
                         item.get("reason", "旧版 Round 2 候选，仅供人工比较")
                     ),
@@ -1657,6 +2325,8 @@ def _round_two_serial(
                         "decision": result["decision"],
                         "confidence": result["confidence"],
                         "reason": result["reason"],
+                        "source_span": result.get("source_span", ""),
+                        "errors": result.get("errors", []),
                     }
                     for subtitle_id, result in sorted(batch_corrections.items())
                 ],
@@ -1667,10 +2337,14 @@ def _round_two_serial(
 
         relevant_terms = _relevant_glossary(batch, glossary)
         last_error: Exception | None = None
-        tokens_in = 0
-        tokens_out = 0
-        response_attempts = 0
+        tokens_in = int(previous_metrics.get("tokens_in") or 0)
+        tokens_out = int(previous_metrics.get("tokens_out") or 0)
+        response_attempts = int(previous_metrics.get("response_attempts") or 0)
         batch_started = time.time()
+        previous_elapsed = float(previous_metrics.get("elapsed_seconds") or 0)
+        request_observations, legacy_request_stats = _previous_request_metrics(previous_metrics)
+        budget_factory = getattr(translator, "new_batch_budget", None)
+        batch_budget = budget_factory() if callable(budget_factory) else None
         for attempt in range(2):
             pending = [
                 item for item in batch
@@ -1686,7 +2360,25 @@ def _round_two_serial(
             )
             try:
                 response_attempts += 1
-                response, call_tokens_in, call_tokens_out = translator._call_api(prompt)
+                budgeted_call = getattr(translator, "call_with_batch_budget", None)
+                before_observation = _request_observation_marker(translator)
+                try:
+                    if batch_budget is not None and callable(budgeted_call):
+                        response, call_tokens_in, call_tokens_out = budgeted_call(prompt, batch_budget)
+                    else:
+                        response, call_tokens_in, call_tokens_out = translator._call_api(prompt)
+                finally:
+                    request_observations.append(_capture_request_observation(translator, before_observation))
+                    if manifest:
+                        set_batch(manifest, batch_id, "running", metrics={
+                            **previous_metrics,
+                            **_request_metrics(request_observations, legacy_request_stats),
+                            "tokens_in": tokens_in, "tokens_out": tokens_out,
+                            "response_attempts": response_attempts,
+                            "elapsed_seconds": round(previous_elapsed + time.time() - batch_started, 3),
+                        })
+                        manifest["metrics"] = _summarize_manifest_with_requests(manifest)
+                        save_manifest(manifest_path, manifest)
                 tokens_in += int(call_tokens_in)
                 tokens_out += int(call_tokens_out)
                 raise_if_cancelled(cancel_check)
@@ -1749,6 +2441,8 @@ def _round_two_serial(
                                 "decision": result["decision"],
                                 "confidence": result["confidence"],
                                 "reason": result["reason"],
+                                "source_span": result.get("source_span", ""),
+                                "errors": result.get("errors", []),
                             }
                             for subtitle_id, result
                             in sorted(batch_corrections.items())
@@ -1773,6 +2467,21 @@ def _round_two_serial(
                     last_error = None
                     break
             except PipelineCancelled:
+                if manifest:
+                    set_batch(
+                        manifest, batch_id, "pending", error="任务已取消",
+                        error_code="cancelled",
+                        metrics={
+                            **_request_metrics(request_observations, legacy_request_stats),
+                            "tokens_in": tokens_in, "tokens_out": tokens_out, "cost": 0.0,
+                            "elapsed_seconds": round(previous_elapsed + time.time() - batch_started, 3),
+                            "glossary_terms": len(relevant_terms),
+                            "response_attempts": response_attempts,
+                        },
+                    )
+                    manifest["status"] = "cancelled"
+                    manifest["metrics"] = _summarize_manifest_with_requests(manifest)
+                    save_manifest(manifest_path, manifest)
                 raise
             except LLMAPIError as error:
                 fields = error.public_fields()
@@ -1789,6 +2498,8 @@ def _round_two_serial(
                                 "decision": result["decision"],
                                 "confidence": result["confidence"],
                                 "reason": result["reason"],
+                                "source_span": result.get("source_span", ""),
+                                "errors": result.get("errors", []),
                             }
                             for subtitle_id, result
                             in sorted(batch_corrections.items())
@@ -1797,18 +2508,19 @@ def _round_two_serial(
                         error_code=fields["error_code"],
                         upstream_status=fields["upstream_status"],
                         metrics={
+                            **_request_metrics(request_observations, legacy_request_stats),
                             "tokens_in": tokens_in,
                             "tokens_out": tokens_out,
                             "cost": 0.0,
                             "elapsed_seconds": round(
-                                time.time() - batch_started, 3
+                                previous_elapsed + time.time() - batch_started, 3
                             ),
                             "glossary_terms": len(relevant_terms),
                             "response_attempts": response_attempts,
                         },
                     )
                     manifest["status"] = "failed"
-                    manifest["metrics"] = summarize_manifest_metrics(manifest)
+                    manifest["metrics"] = _summarize_manifest_with_requests(manifest)
                     save_manifest(manifest_path, manifest)
                 raise
             except Exception as error:
@@ -1824,7 +2536,7 @@ def _round_two_serial(
         missing_ids = sorted(expected_ids - set(batch_corrections))
         if missing_ids:
             if manifest:
-                fields = public_error_fields("round2_invalid_response")
+                fields = TranslationIncompleteError("round2", batch_id, missing_ids).public_fields()
                 set_batch(
                     manifest,
                     batch_id,
@@ -1837,6 +2549,8 @@ def _round_two_serial(
                             "decision": result["decision"],
                             "confidence": result["confidence"],
                             "reason": result["reason"],
+                            "source_span": result.get("source_span", ""),
+                            "errors": result.get("errors", []),
                         }
                         for subtitle_id, result
                         in sorted(batch_corrections.items())
@@ -1844,12 +2558,14 @@ def _round_two_serial(
                     error=fields["message"],
                     error_code=fields["error_code"],
                     upstream_status=fields["upstream_status"],
+                    diagnostic=fields["diagnostic"],
                     metrics={
+                        **_request_metrics(request_observations, legacy_request_stats),
                         "tokens_in": tokens_in,
                         "tokens_out": tokens_out,
                         "cost": 0.0,
                         "elapsed_seconds": round(
-                            time.time() - batch_started, 3
+                            previous_elapsed + time.time() - batch_started, 3
                         ),
                         "glossary_terms": len(relevant_terms),
                         "response_attempts": response_attempts,
@@ -1879,15 +2595,18 @@ def _round_two_serial(
                         "decision": batch_corrections[subtitle_id]["decision"],
                         "confidence": batch_corrections[subtitle_id]["confidence"],
                         "reason": batch_corrections[subtitle_id]["reason"],
+                        "source_span": batch_corrections[subtitle_id].get("source_span", ""),
+                        "errors": batch_corrections[subtitle_id].get("errors", []),
                     }
                     for subtitle_id in sorted(batch_corrections)
                 ],
                 metrics={
+                    **_request_metrics(request_observations, legacy_request_stats),
                     "tokens_in": int(tokens_in),
                     "tokens_out": int(tokens_out),
                     "cost": round(batch_cost, 8),
                     "elapsed_seconds": round(
-                        time.time() - batch_started, 3
+                        previous_elapsed + time.time() - batch_started, 3
                     ),
                     "glossary_terms": len(relevant_terms),
                     "response_attempts": response_attempts,
@@ -1903,7 +2622,7 @@ def _round_two_serial(
         )
         manifest["status"] = "partial" if failed else "completed"
         manifest["metrics"] = {
-            **summarize_manifest_metrics(manifest),
+            **_summarize_manifest_with_requests(manifest),
             "parallelism": 1,
             "wall_seconds": round(
                 time.time() - stage_started, 3
@@ -1927,9 +2646,11 @@ def _round_two(
     resume: bool = False,
     evidence_fingerprint: str = "",
     source_language: str = "en",
+    parallelism: int | None = None,
 ) -> dict[int, dict]:
-    """Run independent Round 2 batches two-at-a-time with safe 429 fallback."""
-    active_items = list(items)
+    """Run independent Round 2 batches concurrently (2..4 workers) with safe 429 fallback."""
+    active_items = [item for item in _aggregate_round_two_items(items)
+                    if not item.get("review_input_conflict")]
     if len(active_items) <= ROUND_TWO_BATCH_SIZE:
         return _round_two_serial(
             active_items, model, api_key, game,
@@ -1944,6 +2665,32 @@ def _round_two(
             source_language=source_language,
         )
 
+    prior_manifest = None
+    prior_decisions = {}
+    if resume and manifest_path and input_path and Path(manifest_path).exists():
+        prior_manifest = load_manifest(manifest_path)
+        prior_decisions = _round_two_reusable_results(prior_manifest, active_items)
+        expected_options = {
+            "stage": "round2", "schema": ROUND_TWO_SCHEMA, "model": model,
+            "provider": Config.provider_fingerprint(base_url), "game": game,
+            "source_language": source_language, "batch_size": ROUND_TWO_BATCH_SIZE,
+            "evidence_fingerprint": evidence_fingerprint,
+            "llm_disable_thinking": thinking_policy_report(None),
+        }
+        try:
+            validate_resume(prior_manifest, input_path, expected_options)
+        except ValueError:
+            backup = Path(manifest_path + ".before-rebase.bak")
+            if not backup.exists():
+                shutil.copy2(manifest_path, backup)
+        else:
+            if (set(prior_decisions) == {int(item["subtitle_id"]) for item in active_items}
+                    and all(batch.get("state") == "success"
+                            for batch in prior_manifest.get("batches", {}).values())):
+                log.info("Round 2 restored entirely from manifest; no API preflight required")
+                raise_if_cancelled(cancel_check)
+                return prior_decisions
+
     # One translator owns one thread-safe httpx.Client, so all Round 2
     # requests share keep-alive connections instead of handshaking per batch.
     shared_translator = create_translator(
@@ -1953,28 +2700,12 @@ def _round_two(
         max_tokens=Config.LLM_MAX_TOKENS,
         base_url=base_url,
         proxy=proxy,
+        cancel_check=cancel_check,
     )
     preflight = getattr(shared_translator, "preflight", None)
     if callable(preflight):
         log.info("Round 2 API/model permission preflight")
         preflight()
-
-    # A combined checkpoint already contains the authoritative ordering and
-    # reusable results. Resume it serially to avoid reshuffling old work.
-    if resume and manifest_path and Path(manifest_path).exists():
-        return _round_two_serial(
-            active_items, model, api_key, game,
-            base_url=base_url,
-            proxy=proxy,
-            cancel_check=cancel_check,
-            data_dir=data_dir,
-            manifest_path=manifest_path,
-            input_path=input_path,
-            resume=True,
-            evidence_fingerprint=evidence_fingerprint,
-            translator=shared_translator,
-            source_language=source_language,
-        )
 
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -1982,18 +2713,67 @@ def _round_two(
         active_items[offset:offset + ROUND_TWO_BATCH_SIZE]
         for offset in range(0, len(active_items), ROUND_TWO_BATCH_SIZE)
     ]
-    decisions: dict[int, dict] = {}
+    decisions: dict[int, dict] = dict(prior_decisions)
     batch_metrics: dict[int, dict] = {}
     part_paths: dict[int, Path] = {}
     rate_limited = False
     fatal_error: BaseException | None = None
     stage_started = time.time()
+    options = {
+        "stage": "round2", "schema": ROUND_TWO_SCHEMA, "model": model,
+        "provider": Config.provider_fingerprint(base_url), "game": game,
+        "source_language": source_language, "batch_size": ROUND_TWO_BATCH_SIZE,
+        "evidence_fingerprint": evidence_fingerprint,
+        "llm_disable_thinking": thinking_policy_report(shared_translator),
+    }
+    if prior_manifest:
+        for index, batch in enumerate(batches):
+            ids = {int(item["subtitle_id"]) for item in batch}
+            previous = prior_manifest.get("batches", {}).get(str(index), {})
+            if set(previous.get("ids") or []) == ids:
+                batch_metrics[index] = dict(previous.get("metrics") or {})
+    work_indices = [index for index, batch in enumerate(batches)
+                    if any(int(item["subtitle_id"]) not in decisions for item in batch)]
+    if len(work_indices) > 1:
+        # Coarse 200-char bucketed LPT: dispatch substantially heavier Round 2
+        # batches first to cut tail latency while preserving chronological order
+        # across similarly sized batches.
+        work_indices.sort(
+            key=lambda idx: (
+                -(
+                    sum(
+                        len(str(item.get("english") or item.get("source_text") or ""))
+                        + len(str(item.get("translated") or ""))
+                        for item in batches[idx]
+                    )
+                    // 200
+                ),
+                idx,
+            )
+        )
 
     def part_manifest(index: int) -> str | None:
         if not manifest_path:
             return None
         path = Path(f"{manifest_path}.part-{index:04d}")
         part_paths[index] = path
+        if prior_manifest and input_path:
+            # Seed this original batch, including accepted partial IDs. Each
+            # worker writes a private checkpoint; only the coordinator writes
+            # the combined manifest, so there is no concurrent JSON writer.
+            seed_decisions = dict(decisions)
+            if path.exists():
+                old_part = load_manifest(str(path))
+                try:
+                    validate_resume(old_part, input_path, options)
+                except ValueError:
+                    pass
+                else:
+                    seed_decisions.update(_round_two_reusable_results(old_part, batches[index]))
+            seed = _create_round_two_manifest(input_path, options, batches[index], seed_decisions)
+            if index in batch_metrics:
+                seed["batches"]["0"]["metrics"] = dict(batch_metrics[index])
+            save_manifest(str(path), seed)
         return str(path)
 
     def run_batch(index: int) -> tuple[int, dict[int, dict], dict]:
@@ -2022,18 +2802,21 @@ def _round_two(
             )
         return index, result, metrics
 
-    pool = ThreadPoolExecutor(max_workers=2)
+    r2_workers = 2 if parallelism is None else max(2, min(4, int(parallelism)))
+    pool = ThreadPoolExecutor(max_workers=r2_workers)
     pending = {}
     next_index = 0
     try:
-        while next_index < len(batches) and len(pending) < 2:
-            future = pool.submit(run_batch, next_index)
-            pending[future] = next_index
+        while next_index < len(work_indices) and len(pending) < r2_workers:
+            index = work_indices[next_index]
+            future = pool.submit(run_batch, index)
+            pending[future] = index
             next_index += 1
         while pending:
             raise_if_cancelled(cancel_check)
             completed, _ = wait(
                 pending,
+                timeout=0.2,
                 return_when=FIRST_COMPLETED,
             )
             for future in completed:
@@ -2054,20 +2837,35 @@ def _round_two(
                 except BaseException as error:
                     fatal_error = error
             if not rate_limited and fatal_error is None:
-                while next_index < len(batches) and len(pending) < 2:
-                    future = pool.submit(run_batch, next_index)
-                    pending[future] = next_index
+                while next_index < len(work_indices) and len(pending) < 2:
+                    index = work_indices[next_index]
+                    future = pool.submit(run_batch, index)
+                    pending[future] = index
                     next_index += 1
+    except BaseException as error:
+        fatal_error = error
     finally:
         for future in pending:
             future.cancel()
         pool.shutdown(wait=True, cancel_futures=True)
 
+    # Workers can finish while cancellation/failure is being handled. Their
+    # checkpoints are authoritative and include accepted partial ID results.
+    part_records: dict[int, dict] = {}
+    for index, part_path in part_paths.items():
+        if part_path.exists():
+            part = load_manifest(str(part_path))
+            part_records[index] = dict(part.get("batches", {}).get("0") or {})
+            decisions.update(_round_two_reusable_results(part, batches[index]))
+            batch_metrics[index] = dict(part_records[index].get("metrics") or {})
+
     options = {
         "stage": "round2",
         "schema": ROUND_TWO_SCHEMA,
         "model": model,
+        "provider": Config.provider_fingerprint(base_url),
         "game": game,
+        "source_language": source_language,
         "batch_size": ROUND_TWO_BATCH_SIZE,
         "evidence_fingerprint": evidence_fingerprint,
         "llm_disable_thinking": thinking_policy_report(shared_translator),
@@ -2086,19 +2884,39 @@ def _round_two(
             batch = combined.get("batches", {}).get(str(index))
             if batch is not None:
                 batch["metrics"] = dict(metrics)
+                part = part_records.get(index, {})
+                if part.get("state") in {"failed", "pending"}:
+                    batch["state"] = part["state"]
+                for key in ("error", "error_code", "upstream_status", "diagnostic", "attempts"):
+                    if key in part:
+                        batch[key] = part[key]
         combined["metrics"] = {
-            **summarize_manifest_metrics(combined),
+            **_summarize_manifest_with_requests(combined),
             "parallelism": 2,
             "rate_limit_downgraded": rate_limited,
             "wall_seconds": round(time.time() - stage_started, 3),
+            "cumulative_wall_seconds": round(
+                float((prior_manifest or {}).get("metrics", {}).get(
+                    "cumulative_wall_seconds", (prior_manifest or {}).get("metrics", {}).get("wall_seconds", 0),
+                )) + time.time() - stage_started, 3,
+            ),
+            "resumed_batches_skipped": len(batches) - len(work_indices),
         }
+        combined["status"] = (
+            "cancelled" if isinstance(fatal_error, PipelineCancelled) else
+            "failed" if fatal_error is not None else
+            "completed" if all(
+                batch.get("state") == "success"
+                for batch in combined["batches"].values()
+            ) else "partial"
+        )
         save_manifest(manifest_path, combined)
 
     save_combined_manifest()
     if fatal_error is not None:
         raise fatal_error
 
-    if rate_limited or next_index < len(batches):
+    if rate_limited or next_index < len(work_indices):
         result = _round_two_serial(
             active_items,
             model,
@@ -2140,6 +2958,8 @@ def _collect_local_evidence(
     cancel_check=None,
     include_keys: set[str] | None = None,
     source_language: str = "en",
+    media_offset_ms: int = 0,
+    media_end_ms: int | None = None,
 ) -> None:
     """Load Whisper once and transcribe all audio-dependent risk windows."""
     generated_items = load_generated_risks(risk_path)
@@ -2165,27 +2985,42 @@ def _collect_local_evidence(
 
     evidence_path = Path(evidence_dir)
     evidence_path.mkdir(parents=True, exist_ok=True)
+    import uuid
+    from pipeline.local_transcribe import window_evidence
+    attempt_id = uuid.uuid4().hex
+    items_by_key = {item["key"]: item for item in evidence_items}
     windows_path = evidence_path / "windows.json"
     specifications = []
+    selected_windows = []
     for index, window in enumerate(windows, start=1):
+        start_ms = max(window.start_ms, int(media_offset_ms))
+        end_ms = min(window.end_ms, media_end_ms) if media_end_ms is not None else window.end_ms
+        if end_ms <= start_ms:
+            continue
+        selected_windows.append(window)
         specifications.append({
             "index": index,
-            "start": window.start_ms / 1000,
-            "end": window.end_ms / 1000,
-            "output": str(evidence_path / f"risk-window-{index:03d}.whisper.srt"),
+            "start": (start_ms - media_offset_ms) / 1000,
+            "end": (end_ms - media_offset_ms) / 1000,
+            "source_start_ms": start_ms,
+            "source_end_ms": end_ms,
+            "media_offset_ms": media_offset_ms,
+            "output": str(evidence_path / f"risk-window-{index:03d}-{attempt_id}.whisper.srt"),
         })
-    windows_path.write_text(
-        json.dumps(specifications, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
+    if not specifications:
+        log.info("No local audio evidence window overlaps the selected video")
+        return
+    _atomic_json(str(windows_path), specifications)
+    # Keep the shared diagnostic snapshot, but bind the worker to this invocation.
+    request_path = evidence_path / f"windows-{attempt_id}.json"
+    _atomic_json(str(request_path), specifications)
     script = PROJECT_ROOT / "pipeline" / "tools" / "whisper_transcribe.py"
     command = [
         sys.executable,
         str(script),
         video_path,
         "--windows-json",
-        str(windows_path),
+        str(request_path),
         "--model",
         model,
         "--language",
@@ -2195,26 +3030,58 @@ def _collect_local_evidence(
         "--beam-size",
         "5",
     ]
-    returncode = _run_cancellable(command, cancel_check)
+    try:
+        returncode = _run_cancellable(command, cancel_check)
+    finally:
+        request_path.unlink(missing_ok=True)
     raise_if_cancelled(cancel_check)
 
-    for window, specification in zip(windows, specifications):
+    collected = {}
+    for window, specification in zip(selected_windows, specifications):
         output = Path(specification["output"])
-        evidence = str(output) if returncode == 0 and output.exists() else ""
-        evidence_text = ""
-        if evidence:
+        raise_if_cancelled(cancel_check)
+        rows = []
+        if output.is_file():
             try:
-                evidence_text = " ".join(
-                    subtitle.text for subtitle in parse_srt(evidence)
-                )
+                rows = parse_srt(str(output))
+                if media_offset_ms:
+                    for row in rows:
+                        row.start = ms_to_timestamp(timestamp_to_ms(row.start) + media_offset_ms)
+                        row.end = ms_to_timestamp(timestamp_to_ms(row.end) + media_offset_ms)
+                    staging = output.with_suffix(".tmp")
+                    try:
+                        save_srt(str(staging), rows)
+                        os.replace(staging, output)
+                    finally:
+                        staging.unlink(missing_ok=True)
             except (OSError, ValueError):
-                evidence = ""
-        for key in window.keys:
-            item = result_by_key.setdefault(key, {"key": key})
-            item["local_evidence"] = evidence
-            item["local_evidence_text"] = evidence_text
-            item["state"] = "pending" if evidence else "failed"
-            item["local_error"] = "" if evidence else f"local whisper exit {returncode}"
+                rows = []
+        for key, matched in window_evidence(rows, items_by_key, window.keys):
+            group = collected.setdefault(key, [])
+            group.append((output, matched, rows if len(window.keys) == 1 else []))
+    for index, (key, group) in enumerate(collected.items()):
+        item = result_by_key.setdefault(key, {"key": key})
+        matched = [row for _, part, _ in group for row in part]
+        output, _, context = group[0]
+        nearby = not matched and len(group) == 1 and any(r.text.strip() for r in context)
+        incomplete = len(group) > 1 and any(not part for _, part, _ in group)
+        if len(group) > 1 and matched:
+            # Keep the complete evidence artifact per key, including partial recovery.
+            output = evidence_path / f"risk-key-{index:03d}-{attempt_id}.srt"
+            staging = output.with_suffix(".tmp")
+            try:
+                save_srt(str(staging), [Subtitle(i, r.start, r.end, r.text)
+                                        for i, r in enumerate(matched, 1)])
+                os.replace(staging, output)
+            finally:
+                staging.unlink(missing_ok=True)
+        item["local_evidence"] = str(output) if matched or nearby else ""
+        item["local_evidence_text"] = " ".join(r.text for r in (context if nearby else matched))
+        item["state"] = "pending" if matched and not incomplete else "failed"
+        item["local_error"] = ("local whisper partial" if incomplete else "" if matched
+                               else "local whisper context only" if nearby
+                               else f"local whisper exit {returncode}" if returncode
+                               else "local whisper empty")
     save_round2_results(
         results_path,
         result_by_key.values(),
@@ -2238,18 +3105,21 @@ def _run_cancellable(command: list[str], cancel_check=None, emit=None) -> int:
     else:
         options["start_new_session"] = True
     process = subprocess.Popen(command, **options)
-    lines: queue.Queue[str | None] = queue.Queue()
+    from pipeline.process_output import OutputBuffer
+    lines = OutputBuffer()
 
     def read_output() -> None:
         try:
             assert process.stdout is not None
             for line in process.stdout:
-                lines.put(line)
+                if not lines.offer(line):
+                    break
         finally:
-            lines.put(None)
+            lines.offer(None)
+            if process.stdout is not None:
+                process.stdout.close()
 
     reader = threading.Thread(target=read_output, daemon=True)
-    reader.start()
 
     def stop_process() -> None:
         if process.poll() is not None:
@@ -2261,30 +3131,64 @@ def _run_cancellable(command: list[str], cancel_check=None, emit=None) -> int:
                 os.killpg(process.pid, signal.SIGTERM)
             process.wait(timeout=3)
         except (OSError, subprocess.TimeoutExpired):
-            process.kill()
-            process.wait()
+            try:
+                if os.name != "nt":
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                log.warning("Whisper 子进程未确认退出")
 
-    while True:
-        if cancel_check and cancel_check():
-            stop_process()
-            raise PipelineCancelled("Task cancelled")
-        try:
-            line = lines.get(timeout=0.2)
-        except queue.Empty:
-            if process.poll() is not None and not reader.is_alive():
+    try:
+        reader.start()
+        while True:
+            raise_if_cancelled(cancel_check)
+            try:
+                line = lines.get(timeout=0.2)
+            except queue.Empty:
+                if process.poll() is not None:
+                    # A descendant can inherit the pipe after the worker exits.
+                    reader.join(timeout=1)
+                    if reader.is_alive() or lines.empty():
+                        break
+                continue
+            if line is None:
                 break
-            continue
-        if line is None:
-            break
-        if line.strip():
-            message = f"Whisper: {line.strip()}"
-            log.info(message)
-            if emit is not None:
-                emit(message)
+            message = _whisper_progress(line)
+            if message:
+                log.info(message)
+                if emit is not None:
+                    emit(message)
+        process.wait(timeout=5)
+        return process.returncode
+    except BaseException:
+        stop_process()
+        raise
+    finally:
+        lines.stopped.set()
+        if reader.ident is not None:
+            reader.join(timeout=1)
+        if process.stdout is not None and not reader.is_alive():
+            process.stdout.close()
 
-    process.wait()
-    reader.join(timeout=1)
-    return process.returncode
+
+def _whisper_progress(line: str) -> str:
+    """Only publish known status messages. Tracebacks can contain local paths."""
+    status = re.sub(r"^\d\d:\d\d:\d\d \[(?:INFO|WARNING|ERROR)\]\s*", "", line.strip()).strip()
+    if re.fullmatch(
+        r"Whisper loading complete|Whisper 语音识别|音频提取完成 \(16kHz, mono, WAV\)"
+        r"|\[1/3\] 加载模型\.\.\.|\[2/3\] 开始识别\.\.\.|\[2/3\] 识别进度: \d{1,3}%"
+        r"|模型加载耗时: [\d.]+s|识别耗时: [\d.]+s|字幕条数: \d+|完成!"
+        r"|Loading Whisper model once for \d+ risk windows|Risk window \d+/\d+: [\d.]+s-[\d.]+s",
+        status,
+    ):
+        return f"Whisper: {status}"
+    if "out of memory" in status.lower():
+        return "Whisper: 显存或内存不足"
+    return ""
 
 
 def _atomic_json(path: str, payload: dict) -> None:
@@ -2297,12 +3201,20 @@ def _atomic_json(path: str, payload: dict) -> None:
     os.replace(temp, target)
 
 
-def _evidence_fingerprint(items: list[dict]) -> str:
+def _evidence_fingerprint(items: list[dict], video_context: dict | None = None) -> str:
     evidence = [{
         "key": item.get("key", ""),
+        "source_text": item.get("source_text", item.get("english", "")),
+        "translated": item.get("translated", ""),
+        "context_evidence": item.get("context_evidence") or {},
         "local_evidence_text": item.get("local_evidence_text", ""),
         "local_error": item.get("local_error", ""),
+        "term_hints": item.get("term_hints") or {},
+        "entity_candidates": item.get("entity_candidates") or [],
     } for item in items]
+    if video_context:
+        evidence.append({"scope": {key: video_context.get(key)
+                                    for key in ("clip_start_ms", "clip_end_ms", "task_evidence_sha256")}})
     encoded = json.dumps(
         evidence,
         ensure_ascii=False,
@@ -2315,7 +3227,9 @@ def _evidence_fingerprint(items: list[dict]) -> str:
 def _manifest_metrics(path: str) -> dict:
     if not Path(path).exists():
         return {}
-    return dict(load_manifest(path).get("metrics") or {})
+    manifest = load_manifest(path)
+    return {**(manifest.get("metrics") or {}),
+            "request_stats": _summarize_manifest_with_requests(manifest)["request_stats"]}
 
 
 def _write_pipeline_metrics(
@@ -2386,10 +3300,26 @@ def _write_pipeline_metrics(
             ),
             "untranslated_source_cues": untranslated_source_cues,
         }
+    request_observations = []
+    legacy_request_batches = 0
+    for stage in ("round1_manifest", "round2_manifest"):
+        if Path(paths[stage]).is_file():
+            stage_manifest = load_manifest(paths[stage])
+            stage_stats = _summarize_manifest_with_requests(stage_manifest)["request_stats"]
+            legacy_request_batches += stage_stats["legacy_batches_without_stats"]
+            for batch in (stage_manifest.get("batches") or {}).values():
+                observations, _ = _previous_request_metrics(batch.get("metrics"))
+                request_observations.extend(observations)
+    round2_metrics = _manifest_metrics(paths['round2_manifest'])
+    if paths.get('round2_results') and Path(paths['round2_results']).is_file():
+        result_metrics = load_round2_results(paths['round2_results']).get('metrics') or {}
+        if 'round2_summary' in result_metrics:
+            round2_metrics['round2_summary'] = result_metrics['round2_summary']
     payload = {
         "schema_version": 1,
         "round1": _manifest_metrics(paths["round1_manifest"]),
-        "round2": _manifest_metrics(paths["round2_manifest"]),
+        "round2": round2_metrics,
+        "request_stats": _aggregate_request_observations(request_observations, legacy_request_batches),
         "quality": {
             "primary_subtitles": primary_count,
             "secondary_subtitles": secondary_count,
@@ -2466,6 +3396,14 @@ def run_long_video(
     video_context: dict | None = None,
     source_language: str = "en",
     target_language: str = "zh-CN",
+    progress_detail_callback=None,
+    diagnostic_callback=None,
+    translation_parallelism: int = 3,
+    segment_ready_callback=None,
+    segment_seconds: float = 900,
+    source_locator: dict | None = None,
+    manifest_storage: str | None = None,
+    display_layout: str = "legacy",
 ) -> int:
     language_pair = normalize_language_pair({
         "source_language": source_language,
@@ -2475,25 +3413,78 @@ def run_long_video(
     target_language = language_pair["target_language"]
     round2_model = str(round2_model or model).strip()
     paths = _stage_paths(output, source_language)
+    if display_layout not in ("legacy", "balanced-v1"):
+        raise ValueError("unsupported display layout")
+    try:
+        manifest_storage = manifest_storage_for_job(
+            paths["round1_manifest"], manifest_storage, resume=resume)
+    except (OSError, ValueError) as error:
+        raise ValueError("源输入已冻结或清单存储格式不匹配；请用原快照和原格式续跑。") from error
     raise_if_cancelled(cancel_check)
+    # A local clipped download is zero-based, while canonical cues use the
+    # original coordinates. Never authorize bounds from title metadata.
+    from pipeline.media_timeline import probe_media_duration_ms
+    duration_ms = probe_media_duration_ms(video)
+    video_context = dict(video_context or {})
+    video_context.pop('_media_end_ms', None)
+    if duration_ms is not None:
+        video_context['_media_end_ms'] = duration_ms + int(video_context.get('clip_start_ms', 0) or 0)
+    primary_source_srt = capcut_en
+    task_pack = (video_context or {}).get("task_evidence")
+    frozen_paid_source = False
+    source_resume_checked = False
+    if task_pack:
+        from pipeline.task_evidence import validate_pack, apply_source_patches, pack_sha256
+        original_primary = parse_srt(capcut_en)
+        task_pack = validate_pack(task_pack, original_primary, source_language)
+        patched_primary, patch_records = apply_source_patches(original_primary, task_pack)
+        video_context = {**(video_context or {}), "task_evidence": task_pack,
+                         "task_evidence_sha256": pack_sha256(task_pack)}
+        if patch_records:
+            task_source = str(Path(output).with_suffix(".task-source.srt"))
+            same_source = Path(capcut_en).resolve() == Path(whisper_en).resolve()
+            effective_secondary = task_source if same_source else whisper_en
+            if resume:
+                frozen_paid_source = _validate_paid_source_resume(
+                    paths, task_source, effective_secondary, source_language, data_dir, video_context)
+                source_resume_checked = True
+            if frozen_paid_source:
+                # Reuse the frozen patch artifact; never rewrite it or its audit.
+                if parse_srt(task_source) != patched_primary:
+                    raise ValueError("付费任务的源输入已冻结；请用原快照续跑，或新建任务。")
+            else:
+                # A separate atomic source version keeps original media evidence intact.
+                temporary = task_source + f".{os.getpid()}.tmp"
+                save_srt(temporary, patched_primary)
+                os.replace(temporary, task_source)
+                _atomic_json(task_source + ".audit.json", {"patches": patch_records,
+                    "evidence_sha256": pack_sha256(task_pack), "global_data_changed": False,
+                    "human_gold": False})
+            capcut_en = task_source
+            if same_source:
+                whisper_en = task_source
+    if resume and not source_resume_checked:
+        frozen_paid_source = _validate_paid_source_resume(
+            paths, capcut_en, whisper_en, source_language, data_dir, video_context)
     candidates, primary_count, secondary_count = _write_union(
         capcut_en, whisper_en, paths["union"], source_language=source_language,
         display_map_path=paths["display_map"],
+        resume=resume, data_dir=data_dir, video_context=video_context,
+        **({"frozen_paid_source": frozen_paid_source} if frozen_paid_source else {}),
     )
     log.info(
         "%s union completed: %d entries -> %s",
         source_language, len(candidates), Path(paths["union"]).name,
     )
-
-    from pipeline.main import run_pipeline
+    from pipeline.main import run_pipeline, _round_one_entity_policy
 
     # 阶段 D：高风险源文本重建（仅 unresolved/低置信冲突句；en/dry-run/resume 保护）
-    if source_language in {"ja", "ko"} and not dry_run and (
+    if source_language in {"ja", "ko"} and not dry_run and not frozen_paid_source and (
         not resume or not Path(paths["round1"]).exists()
     ):
         from pipeline.preprocess.source_arbitration import arbitrate_candidates
         from pipeline.preprocess.source_reconstruction import (
-            reconstruct_sources, should_reconstruct, update_trace_applied,
+            reconstruct_sources, should_reconstruct,
         )
         from pipeline.translate.llm import OpenAICompatibleTranslator
         units = arbitrate_candidates(
@@ -2505,23 +3496,28 @@ def run_long_video(
                 "Source reconstruction: %d high-risk units (cap %d)",
                 len(high_risk), 25,
             )
+            from pipeline import reconstruction_binding
+            preparation = reconstruction_binding.begin(paths, source_language, _atomic_json)
             translator = OpenAICompatibleTranslator(
-                api_key=api_key, model=model,
-                base_url=base_url, proxy=proxy,
+                api_key=api_key, model=model, base_url=base_url,
+                proxy=proxy, cancel_check=cancel_check,
             )
-            rebuilt = reconstruct_sources(
-                units, candidates, source_language=source_language,
-                data_dir=data_dir, translator=translator, max_units=25,
-                trace_path=paths["reconstruction_trace"],
+            try:
+                rebuilt = reconstruct_sources(
+                    units, candidates, source_language=source_language,
+                    data_dir=data_dir, translator=translator, max_units=25,
+                    trace_path=paths["reconstruction_trace"],
+                    cancel_check=cancel_check,
+                )
+            finally:
+                close = getattr(translator, "close", None)
+                if close is not None:
+                    close()
+            replaced = reconstruction_binding.publish(
+                paths, source_language, preparation, units, rebuilt,
+                _apply_accepted_reconstructions, _atomic_json,
             )
             if rebuilt:
-                replaced, applied_keys = _apply_accepted_reconstructions(
-                    paths["union"], units, rebuilt,
-                )
-                # 更新 trace 中的 applied 字段
-                update_trace_applied(
-                    paths["reconstruction_trace"], applied_keys,
-                )
                 log.info(
                     "Source reconstruction: replaced %d/%d union rows",
                     replaced, len(rebuilt),
@@ -2535,12 +3531,19 @@ def run_long_video(
         else:
             log.info("Source reconstruction: 0 high-risk units eligible")
 
+    if task_pack:
+        from pipeline.task_evidence import rebind_terms_to_canonical
+        task_pack = rebind_terms_to_canonical(task_pack, parse_srt(paths["union"]), source_language)
+        video_context = {**video_context, "task_evidence": task_pack}
+        _atomic_json(paths["final"] + ".task-evidence.json", task_pack)
+
     cue_classes: dict[int, CueClass] = {}
     round1_input = paths["union"]
     round1_output = paths["round1"]
     if source_language == "en":
         cue_classes = _prepare_en_translation_input(
             paths["union"], paths["translation_input"], data_dir=data_dir,
+            **({"preserve_existing": True} if frozen_paid_source else {}),
         )
         round1_input = paths["translation_input"]
         round1_output = paths["round1_translation"]
@@ -2552,11 +3555,71 @@ def run_long_video(
         }
         log.info("English cue classification: %s", class_counts)
 
+    if source_locator is not None:
+        from tools.source_concerns import write_source_concerns
+        report_terms = _load_glossary(game, data_dir, source_language=source_language)
+        report_binding = {'source_sha256': file_sha256(paths['union']),
+            'cue_classes_sha256': hashlib.sha256(json.dumps(cue_classes,sort_keys=True).encode('utf-8')).hexdigest(),
+            'official_terms_sha256': hashlib.sha256(json.dumps(report_terms, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest(),
+            'source_url': source_locator.get('source_url', ''),
+            'generation': source_locator.get('generation'),
+            'clip_start_ms': (video_context or {}).get('clip_start_ms', 0),
+            'entity_policy': _round_one_entity_policy(paths['round1_manifest'], resume, False)}
+        report_id = hashlib.sha256(json.dumps(report_binding, sort_keys=True).encode('utf-8')).hexdigest()
+        report_path = Path(str(output) + '.source-concerns.' + report_id + '.json')
+        write_source_concerns(paths['union'], report_path, source_language=source_language,
+            source_url=report_binding['source_url'], generation=report_binding['generation'],
+            clip_start_ms=report_binding['clip_start_ms'], entity_policy=report_binding['entity_policy'],
+            official_terms=report_terms, reuse_existing=True, cue_classes=cue_classes)
+        on_report = source_locator.get('report_ready_callback')
+        if callable(on_report):
+            on_report([str(report_path), str(report_path.with_suffix('.html'))])
+
+    segment_collector = None
+    if segment_ready_callback and not dry_run:
+        from pipeline.segment_review import SegmentReviewCollector
+        canonical_rows = parse_srt(paths["union"])
+        segment_translation_rows = parse_srt(round1_input)
+        segment_classes = dict(cue_classes)
+        if source_language in {"ja", "ko"}:
+            from pipeline.main import clean_japanese_source
+            detector = load_music_detector(data_dir)
+            active_rows = []
+            for row in segment_translation_rows:
+                source = clean_japanese_source(row.text)
+                if Config.ENABLE_MUSIC_DETECTION:
+                    source = detector.strip_markers(source)
+                if source.strip():
+                    active_rows.append(row)
+                else:
+                    segment_classes[row.id] = CueClass.MUSIC_SFX
+            segment_translation_rows = active_rows
+
+        def finalize_segment(segment_paths, rows, source_ids):
+            return _finalize_translation(
+                segment_paths, candidates, primary_count, secondary_count,
+                source_language=source_language, game=game, data_dir=data_dir,
+                task_pack=task_pack, canonical_rows=canonical_rows,
+                cue_classes=cue_classes, display_layout=display_layout,
+                target_ids=set(source_ids), cancel_check=cancel_check,
+                video_context=video_context,
+            )
+
+        segment_collector = SegmentReviewCollector(
+            canonical_rows, segment_translation_rows, paths, segment_classes,
+            segment_seconds, video_context, finalize_segment,
+            segment_ready_callback, _stage_paths,
+        )
+        segment_collector.emit_ready()
+
     has_translatable_cues = (
         source_language != "en"
         or CueClass.ENGLISH_REACTION in cue_classes.values()
+        or CueClass.MIXED in cue_classes.values()
     )
     if has_translatable_cues:
+        if frozen_paid_source:
+            frozen_paid_source.validate()
         status = run_pipeline(
             round1_input,
             round1_output,
@@ -2566,6 +3629,7 @@ def run_long_video(
             game=game,
             term_anchor=True,
             manifest_path=paths["round1_manifest"],
+            manifest_storage=manifest_storage,
             resume=resume,
             dry_run=dry_run,
             dedupe=False,
@@ -2575,9 +3639,15 @@ def run_long_video(
             cancel_check=cancel_check,
             progress_callback=progress_callback,
             data_dir=data_dir,
-            video_context=video_context,
+            # Media proof is an output constraint, not a paid prompt change.
+            video_context={key: value for key, value in (video_context or {}).items()
+                           if key != '_media_end_ms'},
             source_language=source_language,
             target_language=target_language,
+            progress_detail_callback=progress_detail_callback,
+            diagnostic_callback=diagnostic_callback,
+            translation_parallelism=translation_parallelism,
+            batch_ready_callback=(segment_collector.batch_ready if segment_collector else None),
         )
         if status:
             return status
@@ -2590,9 +3660,56 @@ def run_long_video(
             cue_classes,
         )
 
+    asr_conf = None
+    if primary_source_srt:
+        sidecar = Path(str(primary_source_srt) + ".whisper-confidence.json")
+        if sidecar.exists():
+            from pipeline.risk_queue import load_whisper_confidence
+            asr_conf = load_whisper_confidence(
+                sidecar, source_path=primary_source_srt, source_language=source_language,
+            ) or None
+    return _finalize_translation(
+        paths, candidates, primary_count, secondary_count,
+        source_language=source_language, game=game, data_dir=data_dir,
+        task_pack=task_pack, resume=resume, local_whisper=local_whisper,
+        cue_classes=cue_classes, display_layout=display_layout,
+        video=video, video_context=video_context, dry_run=dry_run,
+        cancel_check=cancel_check, asr_confidence=asr_conf,
+    )
+
+def _canonical_risk_candidates(candidates, canonical_rows):
+    """Keep raw tracks as evidence. Never guess when timing keys collide."""
+    from collections import Counter
+    from dataclasses import replace
+    by_time = {(r.start, r.end): r for r in canonical_rows}
+    counts = Counter((r.start, r.end) for r in canonical_rows)
+    counts.update((r.start, r.end) for r in candidates)
+    result = []
+    for candidate in candidates:
+        stamp = (candidate.start, candidate.end)
+        row = by_time.get(stamp)
+        if row and counts[stamp] == 2 and row.text.strip():
+            candidate = replace(candidate, canonical_source_text=row.text)
+        result.append(candidate)
+    return result
+
+
+def _finalize_translation(
+    paths, candidates, primary_count, secondary_count, *,
+    source_language="en", game="wuwa", data_dir=None, task_pack=None,
+    resume=False, local_whisper=False, video=None, video_context=None,
+    dry_run=False, cancel_check=None, canonical_rows=None, target_ids=None,
+    cue_classes=None, display_layout="legacy", asr_confidence=None,
+) -> int:
+    """Shared risk, evidence correction and display stage for full and candidate output."""
+    from pipeline.main import _round_one_entity_policy
     raise_if_cancelled(cancel_check)
+    cue_classes = cue_classes or {}
     round1_subtitles = parse_srt(paths["round1"])
     music_detector = load_music_detector(data_dir)
+    canonical_rows = canonical_rows if canonical_rows is not None else parse_srt(paths['union'])
+    if source_language in {"ja", "ko"}:
+        candidates = _canonical_risk_candidates(candidates, canonical_rows)
     risk_evidence = _all_source_risk_evidence(candidates)
     if source_language == "en":
         risk_glossary = _add_fuzzy_name_hints(
@@ -2633,6 +3750,8 @@ def run_long_video(
         music_detector.is_pure_music,
         music_detector.strip_markers,
         source_language=source_language,
+        context_glossary=_load_glossary(game, data_dir, source_language=source_language),
+        asr_confidence=asr_confidence,
     )
     if source_language == "en":
         risks = _merge_cue_classification_risks(
@@ -2646,6 +3765,8 @@ def run_long_video(
             source_language=source_language,
             game=game,
             is_pure_music=music_detector.is_pure_music,
+            entity_policy=_round_one_entity_policy(
+                paths['round1_manifest'], True, False),
         )
     # ja/ko：仲裁风险接入（source_unresolved / unknown_entity / hallucinated_entity）
     if source_language in {"ja", "ko"}:
@@ -2653,6 +3774,33 @@ def run_long_video(
             risks, candidates, round1_subtitles, data_dir, source_language,
             is_pure_music=music_detector.is_pure_music,
         )
+    if target_ids is not None:
+        risks = [risk for risk in risks if risk.subtitle_id in target_ids]
+    from pipeline.translate.context_evidence import build_context_evidence
+    canonical_context = build_context_evidence(canonical_rows, canonical_rows, source_language)
+    by_time_context = {(row.start,row.end):canonical_context[row.id] for row in canonical_rows}
+    positions = {(row.start, row.end): index for index, row in enumerate(canonical_rows)}
+    round1_by_time = {(row.start, row.end): row.text for row in round1_subtitles}
+    def neighbor(index):
+        if not 0 <= index < len(canonical_rows):
+            return None
+        row = canonical_rows[index]
+        return {'id': row.id, 'source_text': row.text, 'start': row.start, 'end': row.end,
+                'round1_chinese': round1_by_time.get((row.start, row.end), '')}
+    for risk in risks:
+        risk.context_evidence = by_time_context.get((risk.start,risk.end), risk.context_evidence)
+        position = positions.get((risk.start, risk.end))
+        if position is not None:
+            risk.neighbor_before = neighbor(position-1)
+            risk.neighbor_after = neighbor(position+1)
+        if task_pack:
+            from pipeline.task_evidence import term_evidence_for_cues
+            cue = Subtitle(risk.subtitle_id, risk.start, risk.end, risk.source_text or risk.english)
+            risk.task_term_evidence = term_evidence_for_cues(task_pack, [cue], source_language)[cue.id]
+            task_keys = {proof['source'].casefold() for proof in risk.task_term_evidence}
+            risk.term_hints = {**{term: target for term, target in (risk.term_hints or {}).items()
+                                 if term.casefold() not in task_keys},
+                               **{proof['source']: proof['target'] for proof in risk.task_term_evidence}}
     save_generated_risks(paths["risk_generated"], risks)
     ensure_review_state(paths["review_state"])
     if not resume or not Path(paths["round2_results"]).exists():
@@ -2680,6 +3828,8 @@ def run_long_video(
             cancel_check=cancel_check,
             include_keys=blocking_keys,
             source_language=source_language,
+            media_offset_ms=int((video_context or {}).get("clip_start_ms", 0) or 0),
+            media_end_ms=(video_context or {}).get("clip_end_ms"),
         )
 
     if dry_run:
@@ -2702,7 +3852,9 @@ def run_long_video(
         save_srt(paths["round2"], round1_subtitles)
         _publish_final(
             paths["round2"], paths["final"], paths["display_map"],
-            allow_source_residue=True,
+            allow_source_residue=True, display_layout=display_layout,
+            protected_terms=tuple(risk_glossary.values()) if display_layout != "legacy" else (),
+            media_end_ms=(video_context or {}).get('_media_end_ms'),
         )
         _write_pipeline_metrics(
             paths, candidates, risks, primary_count, secondary_count
@@ -2716,31 +3868,23 @@ def run_long_video(
         generated_items,
         round2_payload.get("items", []),
     )
-    strong_queue_items = [
-        item for item in queue_items
-        if _requires_blocking_round_two(item)
-    ]
-    deferred_count = len(queue_items) - len(strong_queue_items)
+    review_queue_items = _aggregate_round_two_items(queue_items)
+    aggregated_by_id = {int(item["subtitle_id"]): item for item in review_queue_items}
+    route_by_id = {int(item['subtitle_id']): _review_application_route(item) for item in review_queue_items}
+    strong_queue_items = [item for item in review_queue_items
+                          if route_by_id[int(item['subtitle_id'])] == 'proven_patch']
+    deferred_count = len(review_queue_items) - len(strong_queue_items)
     log.info(
-        "Round 2 blocking queue: %d strong risks; %d weak risks deferred",
+        "证据修正: %d 条可验证补丁；%d 条保留诊断/原文待确认；不自动进行整批模型二审",
         len(strong_queue_items),
         deferred_count,
     )
-    decisions = _round_two(
-        strong_queue_items,
-        round2_model,
-        api_key,
-        game,
-        base_url=base_url,
-        proxy=proxy,
-        cancel_check=cancel_check,
-        data_dir=data_dir,
-        manifest_path=paths["round2_manifest"],
-        input_path=paths["risk_generated"],
-        resume=resume,
-        evidence_fingerprint=_evidence_fingerprint(strong_queue_items),
-        source_language=source_language,
-    )
+    from pipeline.translate.review_policy import deterministic_decision, POLICY_VERSION
+    decisions = {}
+    for item in strong_queue_items:
+        decision = deterministic_decision(item)
+        if decision is not None:
+            decisions[int(item['subtitle_id'])] = decision
     raise_if_cancelled(cancel_check)
 
     glossary = (
@@ -2756,7 +3900,7 @@ def run_long_video(
         decision = decisions.get(subtitle_id)
         if decision is None:
             continue
-        outcome = _evaluate_round_two_decision(item, decision, glossary)
+        outcome = _evaluate_evidence_review_decision(aggregated_by_id[subtitle_id], decision, glossary)
         decision_outcomes[subtitle_id] = outcome
         if outcome["applied"] in {"round2", "round2_review"}:
             publishable_replacements[subtitle_id] = outcome["text"]
@@ -2773,7 +3917,6 @@ def run_long_video(
         for subtitle in round1_subtitles
     ]
     save_srt(paths["round2"], round2_subtitles)
-    _publish_final(paths["round2"], paths["final"], paths["display_map"])
 
     active_keys = {
         str(item.get("key")) for item in generated_items if item.get("key")
@@ -2787,17 +3930,26 @@ def run_long_video(
         result = result_by_key.setdefault(item["key"], {"key": item["key"]})
         subtitle_id = int(item["subtitle_id"])
         is_blocking = _requires_blocking_round_two(item)
+        result['review_route'] = route_by_id[subtitle_id]
+        result['application_policy'] = POLICY_VERSION
         if subtitle_id in decisions:
             decision = decisions[subtitle_id]
             outcome = decision_outcomes[subtitle_id]
             result.update({
-                "round2_text": decision["text"],
+                "round2_text": outcome['text'] if outcome['applied'] in {'round2','round2_review'} else decision["text"],
+                "raw_model_text": decision["text"],
+                "discarded_unmapped_rewrite": outcome.get('discarded_unmapped_rewrite', False),
                 "decision": decision["decision"],
                 "confidence": decision["confidence"],
                 "reason": decision["reason"],
+                "source_span": decision.get("source_span", ""),
+                "errors": decision.get("errors", []),
                 "accepted": outcome["accepted"],
                 "applied": outcome["applied"],
                 "validation_reasons": outcome["validation_reasons"],
+                "patch_proofs": outcome['patch_proofs'],
+                "suggestion_text": outcome['suggestion_text'],
+                "decision_origin": decision.get('origin', 'model'),
             })
             result["state"] = (
                 "resolved" if outcome["accepted"] else "review"
@@ -2811,22 +3963,14 @@ def run_long_video(
                 result["round2_status"] = "replace_rejected"
             else:
                 result["round2_status"] = "unresolved"
-        elif is_blocking:
-            # Item was eligible for Round 2 but got no result (parse/API error)
-            result["state"] = (
-                result.get("state", "resolved")
-                if result.get("round2_text")
-                else "on_demand"
-            )
-            result["round2_status"] = "no_result"
         else:
-            # Weak risk: not eligible for Round 2, deferred to human review
-            result["state"] = (
-                result.get("state", "resolved")
-                if result.get("round2_text")
-                else "on_demand"
-            )
-            result["round2_status"] = "deferred_weak_risk"
+            # Preserve prior paid proposals for comparison, but their old
+            # resolved flag cannot authorize publication under a new policy.
+            result['accepted'] = False
+            result['applied'] = 'round1'
+            result['state'] = 'review' if is_blocking else 'on_demand'
+            result['round2_status'] = route_by_id[subtitle_id]
+            result['validation_reasons'] = [route_by_id[subtitle_id]]
 
     if Path(paths["round2_manifest"]).exists():
         manifest = load_manifest(paths["round2_manifest"])
@@ -2843,11 +3987,13 @@ def run_long_video(
         status = r.get("round2_status", "deferred_weak_risk")
         status_counts[status] = status_counts.get(status, 0) + 1
     round2_metrics["round2_summary"] = {
+        "application_policy": POLICY_VERSION,
+        "new_automatic_model_calls": 0,
+        "deterministic_patch_units": len(decisions),
+        "source_evidence_needed": sum(route == 'source_evidence_needed' for route in route_by_id.values()),
+        "diagnostic_only": sum(route == 'diagnostic_only' for route in route_by_id.values()),
         "risk_total": len(generated_items),
-        "round2_eligible": sum(
-            1 for item in generated_items
-            if _requires_blocking_round_two(item)
-        ),
+        "round2_eligible": len(strong_queue_items),
         **{k: status_counts.get(k, 0) for k in [
             "keep", "replace", "replace_rejected",
             "unresolved", "no_result", "deferred_weak_risk",
@@ -2859,6 +4005,15 @@ def run_long_video(
         metrics=round2_metrics,
         risk_sha256=file_sha256(paths["risk_generated"]),
     )
+    _publish_final(
+        paths["round2"], paths["final"], paths["display_map"],
+        display_layout=display_layout,
+        protected_terms=tuple(risk_glossary.values()) if display_layout != "legacy" else (),
+        review_items=[dict(item, state=result_by_key.get(str(item.get("key", "")), {}).get("state"))
+                      for item in generated_items],
+        media_end_ms=(video_context or {}).get('_media_end_ms'),
+    )
+
     _write_pipeline_metrics(
         paths, candidates, risks, primary_count, secondary_count
     )
@@ -2908,6 +4063,9 @@ def main() -> None:
     parser.add_argument("--source-language", choices=("en", "ja"), default="en")
     parser.add_argument("--target-language", choices=("zh-CN",), default="zh-CN")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--manifest-storage", choices=MANIFEST_STORAGE_CHOICES,
+                        help="Round 1: legacy for new jobs unless selected; resume preserves storage")
+    parser.add_argument("--display-layout", choices=("legacy", "balanced-v1"), default="legacy")
     parser.add_argument("--video", help="Video/audio used for local risk evidence")
     parser.add_argument(
         "--local-whisper",

@@ -1,0 +1,4 @@
+# Preserve the installed and previously validated GPU compatibility chain.
+faster-whisper==1.2.1
+ctranslate2==4.5.0
+setuptools==80.10.2

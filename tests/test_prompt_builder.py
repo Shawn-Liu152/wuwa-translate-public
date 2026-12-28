@@ -275,6 +275,7 @@ def test_established_terms_do_not_duplicate_batch_glossary():
 
 def test_context_lookup_keeps_timeline_order_without_duplicates():
     builder = _make_builder()
+    builder.output_scope_layout = 'legacy-inline-v1'
     all_subs = [
         Subtitle(
             id=index,
@@ -294,6 +295,28 @@ def test_context_lookup_keeps_timeline_order_without_duplicates():
     ]
     assert formatted.count("[4]") == 1
     assert formatted.count("[6]") == 1
+
+
+def test_new_layout_separates_sparse_targets_from_readonly_context():
+    builder = _make_builder()
+    all_subs = [Subtitle(index, '', '', f'line {index}') for index in range(1, 11)]
+    prompt = builder.build([all_subs[3], all_subs[5]], all_subs=all_subs)
+    assert '仅输出 2 条，ID 顺序为：4, 6' in prompt
+    readonly, targets = prompt.split('【本批待译原文】', 1)
+    assert '仅供理解的相邻原文，不输出' in readonly
+    assert '参考 ID=2：line 2' in readonly and '参考 ID=8：line 8' in readonly
+    assert '[2] line 2' not in prompt and '[8] line 8' not in prompt
+    assert '>>> [4] line 4 <<<' in targets and '>>> [6] line 6 <<<' in targets
+    assert 'line 5' not in targets
+
+
+def test_context_lookup_never_replaces_or_drops_current_batch_source():
+    builder = _make_builder()
+    all_subs = [Subtitle(1, '', '', 'old text'), Subtitle(2, '', '', 'context')]
+    batch = [Subtitle(1, '', '', 'current text'), Subtitle(9, '', '', 'missing from context')]
+    prompt = builder._format_subtitles_with_context(batch, all_subs)
+    assert '[1] current text' in prompt and '[9] missing from context' in prompt
+    assert '[1] old text' not in prompt
 
 
 def test_prompt_includes_wider_context_global_memory_and_only_approved_edits():
@@ -350,11 +373,12 @@ def test_english_v2_prompt_renders_new_and_existing_contract_rules():
     )
 
     # Prompt V2: canonical source, unknown entities, and Reaction controls.
-    assert "source_text` 已经过 canonicalization" in prompt
+    assert "source_text` 是经过现有规范化后选定的当前 ID canonical source" in prompt
+    assert "这不保证所有听写和名字身份都已确认" in prompt
     assert "canonical source" in prompt
     assert "不得根据相邻 raw ASR" in prompt
-    assert "不得自行创造中文名字" in prompt
-    assert "不得随意音译" in prompt
+    assert "不得自行创造中文名、随意音译" in prompt
+    assert "不允许普通英文漏译" in prompt and "不表示名字已获确认" in prompt
     assert "不要每条都译成“卧槽”" in prompt
     assert "保持 source intensity" in prompt
     assert "不得自行增加不存在的角色关系" in prompt

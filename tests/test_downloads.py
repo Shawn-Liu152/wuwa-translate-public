@@ -19,12 +19,157 @@ from web.downloads import (
 )
 
 
+def test_range_download_keeps_full_source_and_scopes_before_media(tmp_path,monkeypatch):
+    import json
+    output=tmp_path/'output';commands=[]
+    class Process:
+        returncode=0
+        def __init__(self,command,**kwargs):
+            commands.append(command);output.mkdir(exist_ok=True)
+            self.stdout=io.StringIO(json.dumps({'duration':10,'filesize':1000})+'\n' if '--dump-single-json' in command else '')
+            if '--write-auto-subs' in command:
+                save_srt(str(output/'abcdefghijk.en.srt'),[
+                    Subtitle(1,'00:00:01,000','00:00:03,000','Hello there.'),
+                    Subtitle(2,'00:00:05,000','00:00:08,000','Goodbye.')])
+            if '-f' in command and '--dump-single-json' not in command:
+                (output/'abcdefghijk.mp4').write_bytes(b'selected-media')
+        def poll(self):return 0
+        def wait(self,timeout=None):return 0
+    monkeypatch.setattr('web.downloads.subprocess.Popen',Process)
+    result=run_download('https://www.youtube.com/watch?v=abcdefghijk',str(output),
+        download_thumbnail=False,clip_options={'clip_start':'00:02','clip_end':'00:06'})
+    ranged=parse_srt(result['youtube_source'])
+    assert ranged[0].start=='00:00:02,000' and ranged[-1].end=='00:00:06,000'
+    assert parse_srt(result['youtube_source_full'])[0].start=='00:00:01,000'
+    subtitle_index=next(i for i,c in enumerate(commands) if '--write-auto-subs' in c)
+    media_index=next(i for i,c in enumerate(commands) if '--download-sections' in c)
+    assert subtitle_index<media_index
+    assert commands[media_index][commands[media_index].index('--download-sections')+1]=='*2.000-6.000'
+    assert '--force-keyframes-at-cuts' in commands[media_index]
+    assert json.loads(Path(result['clip_scope']).read_text())['source_duration_ms']==10000
+
+
 def test_video_format_selector_supports_quality_caps():
     assert video_format_selector("1080") == (
         "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
     )
     assert video_format_selector("480").endswith("best[height<=480]")
     assert video_format_selector("best") == "bestvideo+bestaudio/best"
+
+
+def test_closed_range_hook_uses_resolved_bounds_and_safe_metadata(tmp_path, monkeypatch):
+    import json
+    from web.range_media import RangeMediaResult
+    commands, checks, captured = [], [], {}
+    class Process:
+        returncode = 0
+        def __init__(self, command, **kwargs):
+            commands.append(command)
+            self.stdout = io.StringIO('')
+        def poll(self): return 0
+        def wait(self, timeout=None): return 0
+    def fast(info, output, start, end, **kwargs):
+        captured.update(start=start, end=end)
+        kwargs['storage_guard']()
+        output.write_bytes(b'validated-clip')
+        return RangeMediaResult(output, end-start, 'test-encoder', {})
+    monkeypatch.setattr('web.downloads.subprocess.Popen', Process)
+    monkeypatch.setattr('web.downloads._installed_tool', lambda *args: 'installed-tool')
+    monkeypatch.setattr('web.range_media.try_download_range_clip', fast)
+    info = {'id': 'abcdefghijk', 'duration': 10, 'title': 'Fixture', 'filesize': 1000,
+        'url': 'https://cdn.invalid/?signed=private', 'http_headers': {'Cookie': 'private'},
+        'formats': [{'url': 'https://cdn.googlevideo.com/media?token=private',
+            'protocol': 'https', 'ext': 'mp4', 'vcodec': 'avc1', 'acodec': 'mp4a',
+            'height': 720, 'filesize': 1000}]}
+    result = run_download('https://www.youtube.com/watch?v=abcdefghijk', str(tmp_path),
+        download_subtitles=False, download_thumbnail=False, storage_metadata=info,
+        clip_options={'clip_start': '00:02', 'clip_end': '00:06'},
+        storage_check=lambda estimate: checks.append(estimate.additional_bytes))
+    assert captured == {'start': 2, 'end': 6}
+    assert checks[0] > 0 and checks[1] == 0  # No double-charge of growing output.
+    assert not commands
+    saved = json.loads(Path(result['metadata_json']).read_text(encoding='utf-8'))
+    assert saved == {'id': 'abcdefghijk', 'title': 'Fixture', 'duration': 10}
+    assert 'private' not in Path(result['metadata_json']).read_text(encoding='utf-8')
+
+
+def test_supported_closed_range_failure_does_not_restart_full_download(tmp_path, monkeypatch):
+    from web.range_media import RangeMediaError
+    from types import SimpleNamespace
+    monkeypatch.setattr('web.downloads._installed_tool', lambda *args: 'installed-tool')
+    monkeypatch.setattr('web.downloads.subprocess.Popen', lambda *a, **kw: pytest.fail('No yt-dlp fallback after supported transport failure'))
+    def fail(*a, **kw): raise RangeMediaError('range_response_invalid')
+    monkeypatch.setattr('web.range_media.try_download_range_clip', fail)
+    monkeypatch.setattr('web.range_media.select_http_mp4_sources',
+        lambda *args: {'video': SimpleNamespace(filesize=1000)})
+    with pytest.raises(RangeMediaError, match='range_response_invalid'):
+        run_download('https://www.youtube.com/watch?v=abcdefghijk', str(tmp_path),
+            download_subtitles=False, download_thumbnail=False,
+            storage_metadata={'duration': 10, 'filesize': 1000},
+            clip_options={'clip_start': '00:02', 'clip_end': '00:06'})
+
+
+def test_monitor_io_failure_is_nonfatal_and_progress_is_redacted(tmp_path, monkeypatch):
+    events, instances = [], []
+    class Process:
+        returncode = 0
+        def __init__(self, command, **kwargs):
+            self.stdout = io.StringIO('ERROR: HTTP 403 https://cdn.googlevideo.com/media?signature=fixture-value\n')
+            (tmp_path/'abcdefghijk.mp4').write_bytes(b'video')
+            instances.append(self)
+        def poll(self): return 0
+        def wait(self, timeout=None): return 0
+    def monitoring(message):
+        events.append(message)
+        raise PermissionError('synthetic sharing lock')
+    monkeypatch.setattr('web.downloads.subprocess.Popen', Process)
+    result = run_download('https://www.youtube.com/watch?v=abcdefghijk', str(tmp_path),
+        download_subtitles=False, download_thumbnail=False, emit=monitoring)
+    assert result['video']
+    assert all(instance.stdout.closed for instance in instances)
+    assert 'HTTP 403' in '\n'.join(events)
+    assert 'fixture-value' not in '\n'.join(events)
+
+
+def test_unexpected_observer_failure_reaps_started_process(tmp_path, monkeypatch):
+    from web import downloads
+    stopped, instances = [], []
+    class Process:
+        returncode = 0
+        def __init__(self, command, **kwargs):
+            self.stdout = io.StringIO('download-line\n')
+            instances.append(self)
+        def poll(self): return 0
+        def wait(self, timeout=None): return 0
+    def callback(message):
+        if message == 'download-line': raise RuntimeError('synthetic observer crash')
+    monkeypatch.setattr(downloads.subprocess, 'Popen', Process)
+    monkeypatch.setattr(downloads, '_stop_download_process_tree', lambda process: stopped.append(process))
+    with pytest.raises(RuntimeError, match='observer crash'):
+        run_download('https://www.youtube.com/watch?v=abcdefghijk', str(tmp_path),
+            download_subtitles=False, download_thumbnail=False, emit=callback)
+    assert stopped == instances and instances[0].stdout.closed
+
+
+def test_eof_before_exit_remains_cancellable(tmp_path, monkeypatch):
+    from web import downloads
+    from pipeline.pipeline_manifest import PipelineCancelled
+    checks = [0]
+    stopped = []
+    class Process:
+        returncode = 0
+        def __init__(self, command, **kwargs): self.stdout = io.StringIO('')
+        def poll(self): return None
+        def wait(self, timeout=None): pytest.fail('Unbounded wait on a living child')
+    def cancelled():
+        checks[0] += 1
+        return checks[0] >= 4
+    monkeypatch.setattr(downloads.subprocess, 'Popen', Process)
+    monkeypatch.setattr(downloads, '_stop_download_process_tree', lambda process: stopped.append(process))
+    with pytest.raises(PipelineCancelled):
+        run_download('https://www.youtube.com/watch?v=abcdefghijk', str(tmp_path),
+            download_subtitles=False, download_thumbnail=False, cancel_check=cancelled)
+    assert stopped and checks[0] >= 4
 
 
 def test_video_format_selector_rejects_unknown_quality():
@@ -154,7 +299,7 @@ def test_download_converts_native_webvtt_without_ffmpeg(tmp_path, monkeypatch):
         ("00:00:01,000", "00:00:02,500", "Hello world & friends"),
         ("00:01:02,250", "00:01:04,000", "Second line"),
     ]
-    assert not list(output.glob("*.vtt"))
+    assert list(output.glob("*.vtt")), "Original non-equivalent timing track must be retained"
 
 
 def test_japanese_subtitle_track_selection_prefers_exact_manual_track(tmp_path):
@@ -306,17 +451,14 @@ def test_portable_download_uses_bundled_yt_dlp_module(tmp_path, monkeypatch):
         download_thumbnail=True,
     )
 
-    assert commands[0][:3] == [sys.executable, "-m", "yt_dlp"]
+    assert commands[0][:2] == [sys.executable, "-I"]
+    assert "--ignore-config" in commands[0]
+    assert "--no-plugin-dirs" in commands[0]
     assert r"C:\untrusted\yt-dlp.exe" not in commands[0]
 
 
-def test_download_child_env_prepends_project_runtime_deps(tmp_path, monkeypatch):
-    """The download child must resolve yt_dlp like the launcher environment.
-
-    start_web.bat prefers the bundled runtime + PYTHONPATH=.runtime_deps, where
-    yt_dlp is not in site-packages.  When the project's .runtime_deps exists it
-    is prepended (deduplicated); otherwise the inherited environment is kept.
-    """
+def test_download_child_env_excludes_inherited_pythonpath(tmp_path, monkeypatch):
+    """Runtime dependencies are passed explicitly, never via caller environment."""
     import os
 
     import web.downloads as downloads
@@ -326,18 +468,16 @@ def test_download_child_env_prepends_project_runtime_deps(tmp_path, monkeypatch)
     monkeypatch.setattr(downloads, "_project_runtime_deps_dir", lambda: deps)
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["existing", "other"]))
     env = downloads._download_child_env()
-    entries = env["PYTHONPATH"].split(os.pathsep)
-    assert entries[0] == str(deps)
-    assert "existing" in entries and "other" in entries
-    assert env["PYTHONPATH"].count("existing") == 1
+    assert "PYTHONPATH" not in env
+    assert str(deps.resolve()) == downloads._download_module_command()[-1]
 
-    # 无 runtime_deps 时继承原环境不变
+    # 无 runtime_deps 时仍不能继承外部 Python 搜索路径。
     monkeypatch.setattr(
         downloads, "_project_runtime_deps_dir",
         lambda: tmp_path / "missing",
     )
     env = downloads._download_child_env()
-    assert env["PYTHONPATH"] == os.pathsep.join(["existing", "other"])
+    assert "PYTHONPATH" not in env
 
 
 def test_download_missing_yt_dlp_module_reports_root_cause(tmp_path, monkeypatch):
@@ -544,7 +684,7 @@ def test_summary_prefers_last_error_line():
     )
 
 
-def test_summary_redacts_filesystem_paths_but_keeps_urls():
+def test_summary_redacts_filesystem_paths_and_signed_media_urls():
     # 夹具刻意用虚构盘符与虚构目录：仓库的隐私扫描（tests/
     # test_secret_hygiene.py）会把形如个人主目录的路径判为泄露，
     # 连注释里出现的字面量也会命中。
@@ -561,7 +701,8 @@ def test_summary_redacts_filesystem_paths_but_keeps_urls():
         "https://rr1---sn-abc.googlevideo.com/videoplayback?id=1"
     )
     url_summary = _summarize_yt_dlp_error([url_line])
-    assert "https://rr1---sn-abc.googlevideo.com/videoplayback?id=1" in url_summary
+    assert 'googlevideo.com' not in url_summary
+    assert '<媒体地址已省略>' in url_summary
 
 
 def test_quality_strategies_degrade_to_a_merge_free_single_stream():
@@ -648,8 +789,8 @@ def test_video_download_merges_with_ffmpeg_when_yt_dlp_merge_crashes(
     }])
     monkeypatch.setattr("web.downloads.subprocess.Popen", fake)
     monkeypatch.setattr(
-        "web.downloads.shutil.which",
-        lambda name: "ffmpeg" if name == "ffmpeg" else None,
+        "web.downloads._installed_tool",
+        lambda name, excluded_dir=None: str(tmp_path / "tools" / "ffmpeg.exe") if name == "ffmpeg" else None,
     )
     ffmpeg_calls = []
 
@@ -735,8 +876,8 @@ def test_download_declares_the_local_js_runtime(tmp_path, monkeypatch):
     fake = _FakeProcess([{"returncode": 0, "files": ["abcdefghijk.mp4"]}])
     monkeypatch.setattr("web.downloads.subprocess.Popen", fake)
     monkeypatch.setattr(
-        "web.downloads.shutil.which",
-        lambda name: "/opt/bin/deno" if name == "deno" else None,
+        "web.downloads._installed_tool",
+        lambda name, excluded_dir=None: str(tmp_path / "tools" / "deno.exe") if name == "deno" else None,
     )
 
     run_download(
@@ -748,7 +889,9 @@ def test_download_declares_the_local_js_runtime(tmp_path, monkeypatch):
 
     command = fake.calls[0]
     assert "--js-runtimes" in command
-    assert command[command.index("--js-runtimes") + 1] == "deno"
+    assert command[command.index("--js-runtimes") + 1] == f"deno:{tmp_path / 'tools' / 'deno.exe'}"
+    assert "--no-js-runtimes" in command
+    assert "--ffmpeg-location" in command
 
 
 def test_download_accepts_video_containers_other_than_mp4(tmp_path, monkeypatch):

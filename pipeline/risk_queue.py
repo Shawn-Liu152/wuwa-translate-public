@@ -7,12 +7,23 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass, asdict
+from pathlib import Path
 from statistics import median
 from typing import Callable, Dict, Iterable, List, Sequence
 
 from pipeline.candidates import SourceCandidate, preferred_source_text
 from pipeline.config import Config
+from pipeline.preprocess.glossary import _english_term_pattern
 from pipeline.entity_resolution import resolve_entity_candidates
+from pipeline.translate.term_senses import (
+    literal_term_bindings, has_term_translation, unconfirmed_compound_variants,
+    kinship_gender_unverified, scoped_term_hints,
+)
+from pipeline.translate.semantic_review import (
+    _SHORT_ASR_FRAGMENT,
+    semantic_review_signals,
+)
+from pipeline.translate.context_evidence import build_context_evidence, context_resolution_unverified, context_term_bindings
 from pipeline.parser.srt_parser import Subtitle, timestamp_to_ms
 
 
@@ -40,6 +51,11 @@ class RiskItem:
     state: str = "pending"
     needs_audio_evidence: bool = False
     contextual_entities: List[str] | None = None
+    semantic_evidence: List[dict] | None = None
+    context_evidence: dict | None = None
+    task_term_evidence: List[dict] | None = None
+    neighbor_before: dict | None = None
+    neighbor_after: dict | None = None
 
     def to_dict(self) -> dict:
         payload = asdict(self)
@@ -66,12 +82,7 @@ def _contains_term(text: str, term: str, source_language: str = "en") -> bool:
     if source_language == "ja":
         return unicodedata.normalize("NFKC", term) in unicodedata.normalize("NFKC", text)
     if re.search(r"[A-Za-z0-9]", term):
-        escaped_term = re.escape(term).replace(r"\ ", r"\s+")
-        return re.search(
-            rf"(?<![A-Za-z0-9]){escaped_term}(?![A-Za-z0-9])",
-            text,
-            re.IGNORECASE,
-        ) is not None
+        return _english_term_pattern(term).search(text) is not None
     return term in text
 
 
@@ -207,6 +218,27 @@ def _has_noise_command(text: str) -> bool:
     return bool(_NOISE_COMMAND_RE.search(text or ""))
 
 
+def _secondary_repeats_boundary(candidates, index):
+    """Flag a secondary-only cue replaying the end of an overlapping primary."""
+    current = candidates[index]
+    if index == 0 or current.primary_evidence or not current.secondary_evidence:
+        return False
+    previous = candidates[index - 1]
+    if not previous.primary_evidence:
+        return False
+    overlap = min(timestamp_to_ms(previous.end), timestamp_to_ms(current.end)) - max(
+        timestamp_to_ms(previous.start), timestamp_to_ms(current.start),
+    )
+    if overlap < 1000:
+        return False
+    left = re.findall(r"[a-z0-9]+", previous.primary_evidence.casefold())
+    right = re.findall(r"[a-z0-9]+", current.secondary_evidence.casefold())
+    return any(
+        left[-size:] == right[:size] and len(set(right[:size])) >= 4
+        for size in range(6, min(len(left), len(right), 32) + 1)
+    )
+
+
 def _has_repeated_clause(text: str) -> bool:
     """Detect one cue that is the same clause echoed back to back.
 
@@ -283,6 +315,19 @@ MANUAL_REVIEW_REASONS = {
     # but only a human can confirm the brand identity and desired house style.
     "contextual_entity_preserved",
     "contextual_entity_unverified",
+    "term_variant_unverified",
+    "kinship_gender_unverified",
+    "gacha_attempt_ambiguous",
+    "imperative_mood_changed",
+    "possessive_relation_unverified",
+    "context_resolution_unverified",
+    "subject_object_unverified",
+    "kinship_specificity_unverified",
+    "action_direction_unverified",
+    "spatial_relation_unverified", "unsupported_detail_unverified", "unfinished_clause_unverified",
+    "exclusive_scope_added", "ungrounded_title_added", "question_mood_dropped",
+    "epistemic_hedge_dropped", "ungrounded_character_added",
+    "asr_low_confidence", "asr_context_unverified",
 }
 
 _SOURCE_FRAGMENT_RE = re.compile(
@@ -293,9 +338,34 @@ _SOURCE_FRAGMENT_RE = re.compile(
 )
 _TRANSLATION_FRAGMENT_RE = re.compile(
     r"(?:一个|一种|这个|那个|还挺|非常|有点|是个|为了|因为|如果|"
-    r"关于|作为|或者|以及|并且|但是|不过|而且|或|和|跟|但|"
+    r"关于|作为|或者|以及|并且|但是|不过|而且|或|和|与|跟|但|"
     r"对|在|从|向|把|被|给|比|很|第|的)$"
 )
+_VALID_ONE_CHAR_ZH_REPLIES = frozenset(
+    "啊哦嗯喂咦诶呀唉哈哼嘿呜哇嘶嘘行好对是不走停来看等快冲操草靠干赢输谁哪啥吗呢吧嘛哟耶"
+)
+_KO_DANGLING_TAIL_RE = re.compile(
+    r"(?:의|을|를|은|는|에|에서|으로|로|와|과|이|가)\s*$"
+)
+_JA_FRAGMENT_TARGET_RE = re.compile(
+    r"(?:的|和|与|在|对|把|让|如果|因为|为了)$"
+)
+_KO_FRAGMENT_TARGET_RE = re.compile(
+    r"(?:(?<!目)的|如果|因为|为了|(?:^|[\s，,、；;])(?:和|与|在|对|把|让|从|向|给))$"
+)
+
+
+def _is_single_char_orphan(source: str, target: str) -> bool:
+    """Detect a 1-character mid-word/prefix split (e.g. お→各, 이→这) without flagging replies."""
+    if re.search(r"[!?！？…]", source + target):
+        return False
+    src_clean = re.sub(r"""[\s.,，。、；;：:‘’“”'"\-—~～]+""", "", source)
+    tgt_clean = re.sub(r"""[\s.,，。、；;：:‘’“”'"\-—~～]+""", "", target)
+    return (
+        len(src_clean) == 1
+        and len(tgt_clean) == 1
+        and tgt_clean not in _VALID_ONE_CHAR_ZH_REPLIES
+    )
 
 
 def _is_incomplete_fragment(english: str, translated: str,
@@ -303,18 +373,33 @@ def _is_incomplete_fragment(english: str, translated: str,
     source = re.sub(r"(?:>>+|\[[^\]]+\])", " ", english).strip()
     if source_language == "ja":
         target = translated.strip()
+        if not source or not target:
+            return False
+        if _is_single_char_orphan(source, target):
+            return True
         return bool(
-            source and target
-            and re.search(r"(?:\u306e|\u3068|\u306b|\u3066|\u304c|\u3092|\u306f|\u3082|\u304b\u3089|\u306a\u306e)\s*$", source)
-            and re.search(r"(?:的|和|与|在|对|把|让|如果|因为|为了)$", target)
+            re.search(r"(?:\u306e|\u3068|\u306b|\u3066|\u304c|\u3092|\u306f|\u3082|\u304b\u3089|\u306a\u306e)\s*$", source)
+            and _JA_FRAGMENT_TARGET_RE.search(target)
+        )
+    if source_language == "ko":
+        target = translated.strip()
+        if not source or not target:
+            return False
+        if _is_single_char_orphan(source, target):
+            return True
+        return bool(
+            _KO_DANGLING_TAIL_RE.search(source)
+            and _KO_FRAGMENT_TARGET_RE.search(target)
         )
     target = translated.strip().rstrip("，,、；;：:")
-    return bool(
-        source
-        and target
-        and _SOURCE_FRAGMENT_RE.search(source)
-        and _TRANSLATION_FRAGMENT_RE.search(target)
-    )
+    if not source or not target:
+        return False
+    if _SOURCE_FRAGMENT_RE.search(source) and _TRANSLATION_FRAGMENT_RE.search(target):
+        return True
+    if (not re.search(r"[.!?。！？…]\s*$", source)
+            and re.search(r"[，,]\s*(?:与|和|向|对|把|被|给)$", target)):
+        return True
+    return False
 
 
 def _has_suspected_forgotten_name(english: str) -> bool:
@@ -333,19 +418,76 @@ def _has_suspected_forgotten_name(english: str) -> bool:
     return re.match(r"[A-Z][A-Za-z]{2,}(?:\s+something)?\b", after_marker) is not None
 
 
+# Bare -면 can be a noun or a discourse marker (정리하면, 따르면).
+# Only an explicit hypothetical or a marked -다면 clause warrants escalation.
+_KO_EXPLICIT_CONDITION = re.compile(
+    r"(?<![가-힣])만약(?:에)?(?![가-힣])[^.!?。！？]*[가-힣](?:면|거든)(?![가-힣])"
+    r"|[가-힣]다면(?![가-힣])"
+)
+_KO_CONDITION_TRANSLATION = re.compile(
+    r"如果|(?<!主)要是|只要|若是|万一|一旦|除非|的话|假如|假使|倘若|假若"
+    r"|(?:^|[\s，,。！？]|但|不过|可是)若(?!干)"
+)
+
+
+def _requires_condition_review(language: str, source: str, reasons: set[str]) -> bool:
+    return (
+        language == "ko"
+        and "condition_marker_missing" in reasons
+        and bool(_KO_EXPLICIT_CONDITION.search(source))
+    )
+
+
 def _semantic_marker_issues(english: str, translated: str,
                             source_language: str = "en") -> set[str]:
     if source_language == "ja":
+        # Exclude common non-negating lexical compounds containing なく/ぬ/非/不,
+        # while preserving real negations (時間もなく / 驚く間もなく / 逆らぬ / できぬ).
+        negative_source = re.sub(
+            r"(?<!ひ)まもなく|(?<![時期空仲るくぐすつぬぶむ])間もなく"
+            r"|少なくとも|非常に|非常口|非常時|不思議"
+            r"|死ぬ|往ぬ|去ぬ|たぬき|ぬくもり|ぬるい|ぬれる|ぬぐ|ぬく|ぬすむ|ぬける|ぬけ"
+            r"|(?<![\u3040-\u309f\u4e00-\u9fff])(?:いぬ|きぬ|ぬる|ぬし|ぬま|ぬの)",
+            " ",
+            english,
+        )
+        # Consume at most one matched lexical negation pair; a second negation still triggers.
+        if re.search(r"只有|仅有|唯有|只剩", translated):
+            negative_source = re.sub(
+                r"しか(?:いない|いません)", " ", negative_source, count=1,
+            )
+        if "失控" in translated:
+            negative_source = re.sub(
+                r"(?:制御できな(?:い|く)|コントロールできな(?:い|く)|抑えられな(?:い|く))",
+                " ",
+                negative_source,
+                count=1,
+            )
+        if re.search(r"失去(?:了)?意识|昏迷", translated):
+            negative_source = re.sub(r"意識がな(?:い|く)", " ", negative_source, count=1)
+        if "失效" in translated:
+            negative_source = re.sub(r"効果がな(?:い|く)", " ", negative_source, count=1)
         has_negative = bool(re.search(
-            r"(?:\u306a\u3044|\u306a\u304f|\u306c|\u307e\u305b\u3093|\u7121\u3057|\u4e0d|\u975e)",
-            english,
+            r"(?:\u306a\u3044|\u306a\u304f"
+            r"|(?<=[\u3040-\u309f\u4e00-\u9fff])(?<![死往去し])\u306c(?![くぐするれけっ])"
+            r"|\u307e\u305b\u3093|\u7121\u3057|\u4e0d|\u975e)",
+            negative_source,
         ))
-        has_condition = bool(re.search(
-            r"(?:\u3082\u3057|\u306a\u3089|\u3070|\u305f\u3089|\u306a\u3051\u308c\u3070|\u9664\u3044\u3066|\u5834\u5408)",
+        # Conditional 〜ば always attaches to an e-row stem (or なら+ば); passive/lexical
+        # ば (呼ばれた, 選ばれ, 飛ばす, ばかり, ことば, やばい, がんばって) is excluded.
+        condition_source = re.sub(
+            r"(?<![\w])(?:もしもし|たとえば|例えば)(?![\w])|ばらばら",
+            " ",
             english,
+        )
+        has_condition = bool(re.search(
+            r"(?:\u3082\u3057|\u306a\u3089"
+            r"|(?<=[えけげせぜてでねへべめれら])\u3070(?!かり|っか)"
+            r"|\u305f\u3089|\u306a\u3051\u308c\u3070|\u9664\u3044\u3066|\u5834\u5408)",
+            condition_source,
         ))
         negative_markers = ("不", "没", "无", "非", "别", "未", "莫", "休想")
-        condition_markers = ("如果", "要是", "除非", "只要", "一旦", "的话", "是否", "能不能", "会不会")
+        condition_markers = ("如果", "若", "如有", "要是", "除非", "只要", "一旦", "的话", "是否", "能不能", "会不会")
         issues = set()
         if has_negative and not any(marker in translated for marker in negative_markers):
             issues.add("negation_missing")
@@ -353,9 +495,16 @@ def _semantic_marker_issues(english: str, translated: str,
             issues.add("condition_marker_missing")
         return issues
     if source_language == "ko":
+        # Match the attributive expression once. Other negatives in the same
+        # cue still require independent evidence in the target.
+        negative_source = english
+        if re.search(r"失去(?:了)?意识的", translated):
+            negative_source = re.sub(
+                r"(?<!\w)의식이\s+없는(?=\s)", " ", english, count=1,
+            )
         has_negative = bool(re.search(
             r"(?:^|\s)(?:안|못)(?:\s|$)|지\s*않|는\s*건\s*아니|절대.{0,8}않|없",
-            english,
+            negative_source,
         ))
         has_condition = bool(re.search(
             r"(?:면|다면|거든|니까|지만|는데)(?:\s|[,，.]|$)", english,
@@ -365,8 +514,14 @@ def _semantic_marker_issues(english: str, translated: str,
             "不", "没", "无", "非", "别", "未", "绝不", "不会", "不能",
         )):
             issues.add("negation_missing")
-        if has_condition and not any(marker in translated for marker in (
-            "如果", "要是", "只要", "因为", "所以", "但是", "不过", "的话",
+        if _KO_EXPLICIT_CONDITION.search(english):
+            if not _KO_CONDITION_TRANSLATION.search(translated):
+                issues.add("condition_marker_missing")
+        elif has_condition and not any(marker in translated for marker in (
+            "如果", "要是", "只要", "若是", "万一", "一旦", "除非",
+            "因为", "由于", "既然", "所以",
+            "但是", "但", "不过", "却", "而", "然而", "可是", "反而", "虽然", "虽",
+            "的话",
         )):
             issues.add("condition_marker_missing")
         return issues
@@ -374,9 +529,43 @@ def _semantic_marker_issues(english: str, translated: str,
     negative_source = re.sub(
         r"\b(?:no wonder|no doubt|not only)\b", "", lowered
     )
+    # A complete invitation can be affirmative in Chinese. Require both
+    # utterances to match, so an additional negative clause stays visible.
+    if (
+        re.fullmatch(r"won['’]t you (?:have|take) a seat\s*[?？]", lowered.strip())
+        and re.fullmatch(r"请(?:您)?坐(?:下)?(?:吧)?[？?。！!]?", translated.strip())
+    ):
+        negative_source = ""
+    if re.match(r"^\s*it (?:wasn['’]t|was not) until\b.+\bthat\b", lowered, re.S) and re.search(
+        r"直到[^。？！!?]+才", translated,
+    ):
+        negative_source = re.sub(r"^\s*it (?:wasn['’]t|was not) until\b", "", negative_source)
+    # Consume the inverted delay, not any independent negative in the clause.
+    if (
+        re.match(r"^\s*not\s+until\s+[^.!?;。！？；]+\bdid\s+\w", lowered)
+        and re.match(r"^\s*直到[^.!?;。！？；]+才\s*\w", translated)
+    ):
+        negative_source = re.sub(r"^\s*not\s+until\b", "", negative_source)
+    # English negative tag question paired with a Chinese confirmation tag;
+    # consume only the trailing tag so any main-clause negation remains checked.
+    _tag_q = r",\s*(?:haven|hasn|hadn|isn|aren|wasn|weren|don|doesn|didn|won|wouldn|can|couldn|shouldn)['’]t\s+(?:you|we|they|he|she|it|there)\s*[?？]\s*$"
+    if (
+        re.search(_tag_q, negative_source)
+        and re.search(r"(?:对吧|是吧|不是吗|对不对|是不是|对吗|是吗|吧)[？?]*\s*$", translated.strip())
+    ):
+        negative_source = re.sub(_tag_q, "?", negative_source, count=1)
     condition_source = re.sub(r"\bas if\b", "", lowered)
+    # Consume only a leading conditional with its corresponding Chinese form.
+    if re.match(r"^\s*一旦", translated):
+        condition_source = re.sub(r"^\s*if\b", "", condition_source)
+    elif re.match(r"^\s*(?:哪怕|就算|即使|即便)", translated):
+        condition_source = re.sub(r"^\s*even if\b", "", condition_source)
+    elif re.match(r"^\s*当且仅当\s*\w", translated):
+        condition_source = re.sub(r"^\s*if\s+and\s+only\s+if\b", "", condition_source)
     has_negative = re.search(
-        r"\b(no|not|never|without|neither|nor)\b", negative_source
+        r"\b(?:no|not|never|without|neither|nor|cannot|"
+        r"(?:ca|could|do|does|did|is|are|was|were|have|has|had|wo|would|"
+        r"should|must|need|sha|ai)n['’]t)\b", negative_source
     )
     has_condition = re.search(
         r"\b(if|unless|whether)\b", condition_source
@@ -386,7 +575,7 @@ def _semantic_marker_issues(english: str, translated: str,
         "免", "缺", "少", "零", "休想", "不曾",
     )
     condition_markers = (
-        "如果", "若", "要是", "除非", "只要", "是否", "的话",
+        "如果", "若", "如有", "要是", "除非", "只要", "是否", "的话",
         "能不能", "会不会", "到底", "取决于",
     )
     issues = set()
@@ -410,6 +599,106 @@ def _semantic_marker_missing(english: str, translated: str,
     return bool(_semantic_marker_issues(english, translated, source_language))
 
 
+def is_low_confidence_asr(meta: dict | None) -> bool:
+    """Detect acoustically degraded ASR cues without tripping on single onset tokens."""
+    if not isinstance(meta, dict):
+        return False
+    mean_wp = meta.get("mean_word_prob")
+    nsp = meta.get("no_speech_prob")
+    avg_lp = meta.get("avg_logprob")
+    non_init_min = meta.get("non_initial_min_prob")
+    consec = meta.get("consecutive_low_words")
+    if isinstance(consec, str) and re.fullmatch(r"[0-9]{1,9}", consec):
+        consec = int(consec)
+    if type(consec) is not int:
+        consec = 0
+    if isinstance(mean_wp, (int, float)) and mean_wp < 0.65:
+        return True
+    if (isinstance(nsp, (int, float)) and nsp >= 0.80
+            and isinstance(mean_wp, (int, float)) and mean_wp < 0.72):
+        return True
+    if consec >= 2:
+        return True
+    if (isinstance(avg_lp, (int, float)) and avg_lp < -0.45
+            and isinstance(non_init_min, (int, float)) and non_init_min < 0.20):
+        return True
+    return False
+
+
+def load_whisper_confidence(
+    path: str | Path,
+    *,
+    source_path: str | Path | None = None,
+    source_language: str | None = None,
+) -> dict[tuple[str, str], dict]:
+    """Read an optional Whisper confidence sidecar (private regular file only)."""
+    import stat
+    from pipeline.parser.srt_parser import parse_srt
+
+    target = Path(path)
+    try:
+        info = target.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+            return {}
+        payload = json.loads(target.read_bytes().decode("utf-8"))
+        if (not isinstance(payload, dict)
+                or type(payload.get("schema_version")) is not int
+                or payload["schema_version"] != 1
+                or (source_language is not None and payload.get("language") != source_language)):
+            return {}
+        cues = payload.get("cues")
+        if not isinstance(cues, list):
+            return {}
+        originals = None
+        if source_path is not None:
+            originals = {}
+            for row in parse_srt(str(source_path)):
+                stamp = (row.start, row.end)
+                originals[stamp] = None if stamp in originals else (row.id, row.text)
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return {}
+    index: dict[tuple[str, str], dict] = {}
+    for entry in cues:
+        if not isinstance(entry, dict):
+            continue
+        stamp = (entry.get("start"), entry.get("end"))
+        if not all(isinstance(v, str) and v for v in stamp):
+            continue
+        if originals is not None and (
+            type(entry.get("id")) is not int
+            or originals.get(stamp) != (entry["id"], entry.get("text"))
+        ):
+            continue
+        if stamp not in index or is_low_confidence_asr(entry):
+            index[stamp] = entry
+    return index
+
+
+_EN_RECIPIENT_MISMATCH = re.compile(
+    r"\b(?:(?P<singular>I)|we)(?:['’](?:ll|d))?\s+"
+    r"(?:(?:can|could|would|will|may|might|must|should|ever|only|just|still|really|never)\s+){0,3}"
+    r"(?:give|gave|offer|offered|lend|lent|send|sent|show|showed|tell|told)\s+"
+    r"(?(singular)me|us)\b",
+    re.IGNORECASE,
+)
+
+
+def _asr_context_signal(rows: Sequence[Subtitle], index: int, language: str) -> dict | None:
+    """Flag universal source pronoun-recipient mismatch for human audio listening."""
+    if language != "en":
+        return None
+    row = rows[index]
+    match = _EN_RECIPIENT_MISMATCH.search(row.text)
+    if not match:
+        return None
+    return {
+        "reason": "asr_context_unverified",
+        "source_span": match.group(),
+        "explanation": "主语和受词为同一人称却未用反身代词，请回听动作对象。",
+    }
+
+
 def build_risk_queue(
     candidates: Iterable[SourceCandidate],
     translated_subs: Iterable[Subtitle],
@@ -418,21 +707,35 @@ def build_risk_queue(
     is_pure_music: Callable[[str], bool] | None = None,
     clean_music: Callable[[str], str] | None = None,
     source_language: str | None = None,
+    context_glossary: Dict[str, str] | None = None,
+    asr_confidence: dict | None = None,
 ) -> List[RiskItem]:
     """Create a stable list of subtitles deserving a second LLM pass."""
     glossary = glossary or {}
+    context_glossary = context_glossary if context_glossary is not None else glossary
     person_glossary = person_glossary or {}
+    person_keys_by_target: Dict[str, List[str]] = {}
+    for term, chinese in person_glossary.items():
+        target = str(chinese).strip()
+        if len(re.sub(r"\s+", "", target)) >= 2:
+            person_keys_by_target.setdefault(target, []).append(term)
+    entity_glossary = {**glossary, **person_glossary}
     candidate_list = list(candidates)
     by_time = {(sub.start, sub.end): sub for sub in translated_subs}
     items: List[RiskItem] = []
+    canonical_subs = [Subtitle(by_time[(row.start, row.end)].id if (row.start, row.end) in by_time else -i,
+                              row.start, row.end,
+                              clean_music(preferred_source_text(row)) if clean_music else preferred_source_text(row))
+                      for i, row in enumerate(candidate_list, 1)]
+    canonical_context = (build_context_evidence(canonical_subs, canonical_subs,
+                                               source_language or (candidate_list[0].source_language if candidate_list else 'en'))
+                         if len({sub.id for sub in canonical_subs}) == len(canonical_subs) else {})
 
     # 信息密度是相对信号，得先看全片典型水平；口径与主循环一致（同一份
     # preferred_source_text，同样过 clean_music），否则中位数会被标注拉偏。
     densities: List[float] = []
-    for candidate in candidate_list:
-        density_source = preferred_source_text(candidate)
-        if clean_music is not None:
-            density_source = clean_music(density_source)
+    for candidate, source in zip(candidate_list, canonical_subs):
+        density_source = source.text
         rate = _characters_per_minute(
             density_source,
             timestamp_to_ms(candidate.end) - timestamp_to_ms(candidate.start),
@@ -443,16 +746,30 @@ def build_risk_queue(
         median(densities) * _LOW_INFO_DENSITY_RATIO if densities else 0.0
     )
 
+    # A semantic cue can contain several Whisper rows. Only propagate the
+    # bounded local review intervals, never attach the confidence by ordinal.
+    review_windows = [
+        stamp for stamp, meta in (asr_confidence or {}).items()
+        if isinstance(stamp, tuple) and len(stamp) == 2 and isinstance(meta, dict)
+        and all(isinstance(t, str) for t in stamp)
+        and meta.get("window_review") in ("stalled", "preceding_gap", "uncertain", "disputed")
+    ]
+    name_conflicts = {}
+    if asr_confidence and (source_language == "ja" or (
+            not source_language and any(c.source_language == "ja" for c in candidate_list))):
+        from bisect import bisect_left
+        from pipeline.preprocess.asr_normalize import honorific_alias_conflicts
+        name_conflicts = honorific_alias_conflicts(asr_confidence)
+        conflict_times = sorted(name_conflicts)
     for candidate_index, candidate in enumerate(candidate_list):
         translated = by_time.get((candidate.start, candidate.end))
         text = translated.text if translated else ""
         candidate_language = source_language or candidate.source_language or "en"
-        english = preferred_source_text(candidate)
+        english = canonical_subs[candidate_index].text
         capcut_en = candidate.capcut_en
         whisper_en = candidate.whisper_en
         if clean_music is not None:
             text = clean_music(text)
-            english = clean_music(english)
             capcut_en = clean_music(capcut_en)
             whisper_en = clean_music(whisper_en)
         # Empty/punctuation-only source rows and pure music/SFX cues carry no
@@ -473,7 +790,7 @@ def build_risk_queue(
                 item["surface"]
                 for item in resolve_entity_candidates(
                     english,
-                    {**glossary, **person_glossary},
+                    entity_glossary,
                     source_language="en",
                 )
                 if item.get("classification") == "contextual_entity"
@@ -496,7 +813,10 @@ def build_risk_queue(
         if _has_noise_command(english):
             reasons.append("noise_command")
             score += 2
-        if _has_repeated_clause(english):
+        boundary_repeat = candidate_language == "en" and _secondary_repeats_boundary(
+            candidate_list, candidate_index,
+        )
+        if boundary_repeat or _has_repeated_clause(english):
             reasons.append("repeated_clause")
             score += 4
         english_numbers = _numbers(english)
@@ -532,30 +852,54 @@ def build_risk_queue(
             for term, chinese in glossary.items()
             if _contains_term(source_for_term_matching, term, candidate_language)
         }
+        term_hints = scoped_term_hints(english, term_hints, candidate_language)
+        term_hints.update(literal_term_bindings(english, context_glossary, candidate_language))
+        term_hints.update(context_term_bindings(english, canonical_context.get(canonical_subs[candidate_index].id), context_glossary, candidate_language))
+        variants = unconfirmed_compound_variants(english, context_glossary, candidate_language)
+        if variants:
+            reasons.append("term_variant_unverified")
+            score += 4
+        if kinship_gender_unverified(english, text, candidate_language):
+            reasons.append("kinship_gender_unverified")
+            score += 4
+        evidence_texts = _effective_source_evidence(english, capcut_en, whisper_en)
         person_hints = {
             term: chinese
             for term, chinese in person_glossary.items()
-            if any(
-                _contains_term(evidence, term, candidate_language)
-                for evidence in _effective_source_evidence(
-                    english, capcut_en, whisper_en
-                )
-            )
+            if any(_contains_term(evidence, term, candidate_language) for evidence in evidence_texts)
         }
-        matched_person_targets = set(person_hints.values())
-        for term, chinese in person_glossary.items():
-            target = str(chinese).strip()
-            if (
-                len(re.sub(r"\s+", "", target)) >= 2
-                and target in text
-                and target not in matched_person_targets
-            ):
-                person_hints[term] = target
+        source_matched_person_targets = set(person_hints.values())
+        matched_person_targets = set(source_matched_person_targets)
+        prev_source_text = (
+            preferred_source_text(candidate_list[candidate_index - 1])
+            if candidate_index
+            else ""
+        )
+        has_short_asr_fragment = bool(
+            candidate_language == "en" and _SHORT_ASR_FRAGMENT.search(english)
+        )
+        ungrounded_person_targets: list[str] = []
+        for target, aliases in person_keys_by_target.items():
+            if target in text and target not in matched_person_targets:
+                # Preserve the first registered spelling for target-only hints.
+                person_hints[aliases[0]] = target
                 matched_person_targets.add(target)
+                if candidate_language in {"en", "ja", "ko"} and target not in source_matched_person_targets:
+                    in_prev = bool(
+                        prev_source_text
+                        and any(
+                            _contains_term(prev_source_text, k, candidate_language)
+                            for k in aliases
+                        )
+                    )
+                    if has_short_asr_fragment or not in_prev:
+                        ungrounded_person_targets.append(target)
         if person_hints:
             reasons.append("person_name_present")
             score += 3
-        if any(chinese not in text for chinese in term_hints.values()):
+        if any(not has_term_translation(term, chinese, text, english, candidate_language,
+                                       canonical_context.get(canonical_subs[candidate_index].id))
+               for term, chinese in term_hints.items()):
             reasons.append("term_mismatch")
             score += 5
         if not term_hints and _has_suspected_forgotten_name(english):
@@ -588,16 +932,68 @@ def build_risk_queue(
         if "condition_marker_missing" in semantic_issues:
             reasons.append("condition_marker_missing")
             score += 2
+        source_title_targets = {
+            str(target).strip()
+            for term, target in {**context_glossary, **glossary}.items()
+            if _contains_term(source_for_term_matching, term, candidate_language)
+        } if '《' in text else ()
+        semantic_evidence = semantic_review_signals(
+            english, text, candidate_language,
+            source_title_targets=source_title_targets,
+            ungrounded_person_targets=tuple(ungrounded_person_targets),
+        )
+        acoustic_signal = _asr_context_signal(canonical_subs, candidate_index, candidate_language)
+        if acoustic_signal:
+            semantic_evidence.append(acoustic_signal)
+        if candidate_language == "ja" and name_conflicts:
+            lo = bisect_left(conflict_times, (candidate.start,))
+            hi = bisect_left(conflict_times, (candidate.end,))
+            for stamp in conflict_times[lo:hi]:
+                raw, normalized = name_conflicts[stamp]
+                if stamp[1] <= candidate.end and normalized in english:
+                    semantic_evidence.append({
+                        "reason": "asr_context_unverified", "source_span": normalized,
+                        "explanation": f"首遍听写为「{raw}」，短别名可能只匹配了姓名尾部，请回听核对。",
+                    })
+                    break
+        window_notes = []
+        for start, end in review_windows:
+            if start < candidate.end and candidate.start < end:
+                meta = asr_confidence[(start, end)]
+                note = "本句前可能漏听" if meta["window_review"] == "preceding_gap" else "局部听写分歧或词长异常"
+                alternative = meta.get("alternative")
+                if isinstance(alternative, str) and alternative.strip():
+                    note += "，待核对候选 " + " ".join(alternative.split())[:600]
+                if note not in window_notes:
+                    window_notes.append(note)
+        if window_notes:
+            semantic_evidence.append({
+                "reason": "asr_context_unverified", "source_span": english,
+                "explanation": "请回听原声后确认。" + "。".join(window_notes),
+            })
+        if context_resolution_unverified(english, text, canonical_context.get(canonical_subs[candidate_index].id), candidate_language):
+            reasons.append('context_resolution_unverified')
+            score += 4
+        for reason in dict.fromkeys(signal['reason'] for signal in semantic_evidence):
+            reasons.append(reason)
+            score += 4
         if _is_incomplete_fragment(english, text, candidate_language):
             reasons.append("incomplete_fragment")
             score += 7
+        if asr_confidence:
+            conf_meta = asr_confidence.get((candidate.start, candidate.end))
+            if conf_meta is None and translated is not None:
+                conf_meta = asr_confidence.get(translated.id)
+            if is_low_confidence_asr(conf_meta):
+                reasons.append("asr_low_confidence")
+                score += 6
 
         if reasons:
             reason_set = set(reasons)
             review_required = bool(
                 reason_set.intersection(
                     AUTOMATIC_REVIEW_REASONS | MANUAL_REVIEW_REASONS
-                )
+                ) or _requires_condition_review(candidate_language, english, reason_set)
             )
             severity = (
                 "high" if review_required and score >= 6
@@ -605,7 +1001,10 @@ def build_risk_queue(
                 else "advisory"
             )
             needs_audio = bool(
-                "text_conflict" in source_flags
+                boundary_repeat
+                or "asr_low_confidence" in reason_set
+                or "asr_context_unverified" in reason_set
+                or "text_conflict" in source_flags
                 or ("empty_translation" in reasons and source_flags)
                 or (
                     "incomplete_fragment" in reasons
@@ -636,6 +1035,8 @@ def build_risk_queue(
                 context_after=after,
                 needs_audio_evidence=needs_audio,
                 contextual_entities=contextual_entities,
+                semantic_evidence=semantic_evidence,
+                context_evidence=canonical_context.get(canonical_subs[candidate_index].id),
             ))
 
     return sorted(items, key=lambda item: (-item.score, item.start, item.key))
@@ -665,6 +1066,18 @@ TRIAGE_UNKNOWN_ENTITY = "unknown_entity"
 TRIAGE_TRUST_NAME_REASONS = frozenset({
     "unknown_entity", "person_name_present",
     "contextual_entity_preserved", "contextual_entity_unverified",
+})
+TRIAGE_REQUIRED_HUMAN_REASONS = frozenset({
+    "context_resolution_unverified",
+    "term_variant_unverified", "kinship_gender_unverified",
+    "gacha_attempt_ambiguous", "imperative_mood_changed",
+    "possessive_relation_unverified",
+    "subject_object_unverified", "kinship_specificity_unverified",
+    "action_direction_unverified",
+    "spatial_relation_unverified", "unsupported_detail_unverified", "unfinished_clause_unverified",
+    "exclusive_scope_added", "ungrounded_title_added", "question_mood_dropped",
+    "epistemic_hedge_dropped", "ungrounded_character_added",
+    "asr_low_confidence", "asr_context_unverified",
 })
 
 TRIAGE_SPOT_CHECK_SEED = "subtitle-pipeline-o1-triage-v1"
@@ -741,7 +1154,10 @@ def split_risk_reasons(reasons: Sequence[object] | None) -> tuple[set, dict]:
         if payload:
             found = [p.strip() for p in payload.split(",") if p.strip()]
             if found:
-                surfaces[kind] = found
+                existing = surfaces.setdefault(kind, [])
+                for surface in found:
+                    if surface not in existing:
+                        existing.append(surface)
     return kinds, surfaces
 
 
@@ -792,6 +1208,14 @@ def triage_risk_item(item: object, whitelist: dict | None = None) -> tuple[bool,
         return False, ""
     kinds, surfaces = split_risk_reasons(_item_value(item, "reasons", []) or [])
     if not kinds:
+        return False, ""
+    # Explicit Korean conditions share the advisory reason code, but a keep
+    # cannot verify them, even under the aggressive trust-all option.
+    if kinds & TRIAGE_REQUIRED_HUMAN_REASONS or _requires_condition_review(
+        _item_value(item, "source_language", ""),
+        _item_value(item, "source_text", "") or _item_value(item, "english", "") or "",
+        kinds,
+    ):
         return False, ""
     extra = kinds - TRIAGE_ADVISORY_REASONS
     if not extra:

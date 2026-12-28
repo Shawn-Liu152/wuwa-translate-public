@@ -24,6 +24,8 @@ class _CredentialStore:
 
 @pytest.fixture
 def burn_api(tmp_path, monkeypatch):
+    from pipeline import media_timeline
+    monkeypatch.setattr(media_timeline, 'probe_media_duration_ms', lambda *a, **k: 2000)
     root = tmp_path / "jobs"
     root.mkdir()
     monkeypatch.setattr(jobs_module, "JOBS_ROOT", root)
@@ -66,6 +68,7 @@ def burn_api(tmp_path, monkeypatch):
         )
         assert response.status_code == 200
         client.headers["X-Subtitle-CSRF"] = csrf_token
+        client.headers["X-Subtitle-Proof"] = response.json()["proof_token"]
         yield client, manager, root, submissions
 
 
@@ -100,6 +103,47 @@ def _write_deliverable_job(manager, root, *, delivery_status="deliverable"):
     return job_id
 
 
+def test_cancelled_burn_waits_for_worker_before_retry_or_delete(burn_api):
+    from concurrent.futures import Future
+    client, manager, root, submissions = burn_api
+    job_id = _write_deliverable_job(manager, root)
+    client.post(f'/api/jobs/{job_id}/exports/burned-video')
+    client.post(f'/api/jobs/{job_id}/exports/burned-video/cancel')
+    prior = Future()
+    manager.burn_futures[job_id] = prior
+    with pytest.raises(ValueError, match='仍在停止'):
+        manager.request_burned_video(job_id)
+    with pytest.raises(ValueError, match='仍在停止'):
+        manager.delete(job_id)
+    with pytest.raises(ValueError, match='仍在停止'):
+        manager.cleanup_preview(job_id, 'video')
+    assert (root / job_id / 'source.mp4').exists()
+    prior.set_result(None)
+    assert manager.request_burned_video(job_id)['exports']['burned_video']['status'] == 'queued'
+
+
+def test_burn_space_failure_preserves_completed_subtitles(burn_api, monkeypatch):
+    from pipeline import subtitle_burner
+    client, manager, root, submissions = burn_api
+    job_id = _write_deliverable_job(manager, root)
+    payload = manager.request_burned_video(job_id)
+    fingerprint = payload['exports']['burned_video']['input_fingerprint']
+    monkeypatch.setattr(jobs_module, 'MAX_JOB_DISK_BYTES', 1000)
+    invoked = []
+    def burn(request, **kwargs):
+        kwargs['storage_check']({'source_bytes': 600, 'source_staged': False})
+        invoked.append('started')
+    monkeypatch.setattr(subtitle_burner, 'burn_subtitles', burn)
+    folder = root / job_id
+    manager._run_burned_video.__wrapped__(manager, job_id, fingerprint, folder/'source.mp4', folder/'final.zh.srt')
+    current = manager.get(job_id)
+    assert current['status'] == 'completed'
+    assert current['exports']['burned_video']['status'] == 'failed'
+    assert current['exports']['burned_video']['error_code'] == 'disk_budget_insufficient'
+    assert invoked == []
+    assert (folder/'final.zh.srt').exists()
+
+
 def test_burn_api_queues_once_and_never_exposes_local_paths(burn_api):
     client, manager, root, submissions = burn_api
     job_id = _write_deliverable_job(manager, root)
@@ -114,7 +158,73 @@ def test_burn_api_queues_once_and_never_exposes_local_paths(burn_api):
     assert payload["exports"]["burned_video"]["status"] == "queued"
     assert payload["exports"]["burned_video"]["style"] == "black-outline-white-2-v1"
     assert str(root) not in first.text
+    assert str(root) not in repr(payload)
+    assert 'location_label' in payload['storage']
     assert len(submissions) == 1
+
+
+def test_delivery_timing_waits_for_current_reviewed_downloadable_video(burn_api, monkeypatch):
+    from web.delivery_timing import new_timing
+    client, manager, root, _ = burn_api
+    job_id = _write_deliverable_job(manager, root)
+    job = manager._load(job_id)
+    job.update(created_at="2026-10-05T08:00:00+08:00",
+               completed_at="2026-10-05T08:10:00+08:00")
+    job["delivery_timing"] = new_timing(job["created_at"])
+    manager._save(job)
+    queued = manager.request_burned_video(job_id)
+    assert queued["delivery_metrics"]["end_to_end_seconds"] is None
+    job = manager._load(job_id)
+    job["exports"]["burned_video"].update(status="completed",
+        queued_at="2026-10-05T08:12:00+08:00", started_at="2026-10-05T08:15:00+08:00",
+        completed_at="2026-10-05T08:20:00+08:00")
+    output = root / job_id / "final.zh.burned.mp4"
+    output.write_bytes(b"output")
+    job["artifacts"][output.name] = str(output)
+    manager._save(job)
+    payload = client.get(f"/api/jobs/{job_id}").json()
+    assert payload["elapsed_seconds"] == 600  # Compatible subtitle ETA field.
+    assert payload["delivery_metrics"]["end_to_end_seconds"] is None
+    assert payload["delivery_metrics"]["video_ready"]
+    assert payload["delivery_metrics"]["speed_target_verified"] is False
+    assert str(root) not in repr(payload)
+    # Real permission observation is later than encode completion, and cannot
+    # be synthesized by polling a completed export.
+    monkeypatch.setattr(jobs_module, 'now', lambda: '2026-10-05T08:30:00+08:00')
+    assert manager.artifact_path(job_id, output.name) == output
+    payload = client.get(f"/api/jobs/{job_id}").json()
+    assert payload['delivery_metrics']['end_to_end_seconds'] == 1800
+    # Artifact remains on disk but becomes stale as soon as subtitle input changes.
+    (root / job_id / "final.zh.srt").write_text("edited", encoding="utf-8")
+    payload = client.get(f"/api/jobs/{job_id}").json()
+    assert payload["delivery_metrics"]["end_to_end_seconds"] is None
+    assert not payload["delivery_metrics"]["video_ready"]
+    assert not client.get(f"/api/jobs/{job_id}").json()["burned_video_current"]
+
+
+def test_range_burn_uses_zero_based_subtitle_and_tracks_edits(burn_api):
+    client,manager,root,submissions=burn_api
+    job_id=_write_deliverable_job(manager,root)
+    job=manager._load(job_id)
+    folder=root/job_id
+    clip=folder/'final.clip.zh.srt'
+    clip.write_text('1\n00:00:00,500 --> 00:00:01,000\n你好\n',encoding='utf-8')
+    job['options'].update(clip_enabled=True,clip_start_ms=5000,clip_end_ms=7000)
+    job['artifacts'][clip.name]=str(clip)
+    manager._save(job)
+    assert manager.request_burned_video(job_id)['exports']['burned_video']['status']=='queued'
+    assert submissions[-1][-1]==clip
+    job=manager._load(job_id)
+    job['exports']['burned_video']['status']='completed'
+    burned=folder/'final.zh.burned.mp4';burned.write_bytes(b'output')
+    job['artifacts'][burned.name]=str(burned)
+    manager._save(job)
+    assert manager._burn_export_current(job)
+    clip.write_text('1\n00:00:00,500 --> 00:00:01,000\n改文\n',encoding='utf-8')
+    assert not manager._burn_export_current(job)
+    reviewed=folder/'final.reviewed.zh.srt';reviewed.write_text('original reviewed',encoding='utf-8')
+    job['artifacts'][reviewed.name]=str(reviewed)
+    assert manager._burn_subtitle_value(job,job['artifacts']) is None
 
 
 def test_burn_api_rejects_review_blocked_subtitles_with_conflict(burn_api):

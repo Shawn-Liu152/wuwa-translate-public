@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "human_gold": false,
+  "authorship": "machine-authored/unreviewed",
+  "version": "synthetic-translation-quality-v2-en",
+  "frozen_date": "2026-10-01",
+  "regression": 12,
+  "holdout": 20,
+  "files_sha256": {
+    "regression.json": "40706d199772fd331562e99b06330ef1b1a7dd46a7edf4b24e71cde0ab083ed6",
+    "holdout.json": "4df73860f317cba818990cbc4568a52b8fe51f42b0003e473946645703e2b235",
+    "pack.json": "89484bfbfeb665d72184ea26c1beedc86a61318d475a557dc97dc380ba9ea004"
+  },
+  "holdout_used_for_prompt_tuning": false,
+  "quality_accuracy": null
+}

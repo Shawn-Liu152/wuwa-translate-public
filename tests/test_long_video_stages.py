@@ -3,6 +3,8 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -17,6 +19,36 @@ from pipeline.risk_queue_store import (
     save_generated_risks,
     save_round2_results,
 )
+
+
+def test_source_change_sidecar_binds_input_and_union_versions(tmp_path, monkeypatch):
+    import hashlib
+    from pipeline.preprocess import asr_normalize, en_entity_normalize
+    monkeypatch.setattr(asr_normalize, 'load_asr_corrections', lambda **kwargs: {})
+    monkeypatch.setattr(asr_normalize, 'normalize_asr_text', lambda text, _: text.replace('misheard', 'fixed'))
+    actual_normalize = en_entity_normalize.normalize_en_entities
+    monkeypatch.setattr(en_entity_normalize, 'normalize_en_entities',
+        lambda text: actual_normalize(text, glossary={'Cartethyia': '卡缇希娅'}, data_dir=str(tmp_path)))
+    primary, secondary, union = (tmp_path / name for name in ('primary.srt', 'secondary.srt', 'union.srt'))
+    save_srt(str(primary), [Subtitle(7, '00:00:00,000', '00:00:02,000', "misheard Cartethya we're gonna win")])
+    save_srt(str(secondary), [])
+    original_bytes = primary.read_bytes()
+    long_video._write_union(str(primary), str(secondary), str(union))
+    record = json.loads(Path(str(union) + '.source-changes.json').read_text(encoding='utf-8'))
+    assert record['inputs']['primary']['sha256'] == hashlib.sha256(original_bytes).hexdigest()
+    assert record['union_sha256'] == hashlib.sha256(union.read_bytes()).hexdigest()
+    assert record['binding_stage'] == 'pre_reconstruction_union'
+    assert record['records'][0]['cue_space'] == 'primary_post_rolling_repair'
+    assert record['records'][0]['cue_id'] == 7
+    assert record['records'][0]['start'] == '00:00:00,000'
+    assert primary.read_bytes() == original_bytes
+    before = Path(str(union) + '.source-changes.json').read_bytes()
+    old_union = union.read_bytes()
+    monkeypatch.setattr(long_video, 'save_srt', lambda *_: (_ for _ in ()).throw(OSError('synthetic write failure')))
+    with pytest.raises(OSError):
+        long_video._write_union(str(primary), str(secondary), str(union))
+    assert Path(str(union) + '.source-changes.json').read_bytes() == before
+    assert union.read_bytes() == old_union
 
 
 def test_stage_paths_keep_round_outputs_independent(tmp_path):
@@ -645,6 +677,7 @@ def test_round_two_gate_keeps_weak_risk_and_accepts_verified_replace():
             "text": "漂泊者不在这里",
             "confidence": 0.96,
             "reason": "补回否定含义",
+            "errors": [{"type":"negation","severity":"major","source_span":"not here","translation_span":"在","replacement":"不在"}],
         },
         {"Rover": "漂泊者"},
     )
@@ -750,6 +783,7 @@ def test_round_two_gate_strips_reintroduced_music_annotation():
         {
             "decision": "replace",
             "text": "\u6211\u4ece\u6ca1\u89c1\u8fc7\u8fd9\u4e2a\u5973\u5b69\u3002\uff08\u97f3\u4e50\uff09",
+            "errors": [{"type":"negation","severity":"minor","source_span":"not seen","translation_span":"没见过","replacement":"从没见过"}],
             "confidence": 0.99,
             "reason": "\u8865\u56de\u5426\u5b9a\u542b\u4e49",
         },
@@ -793,8 +827,9 @@ def test_round_two_gate_requires_fragment_replacement_to_finish_the_sentence():
     assert "incomplete_fragment_validation_failed" in rejected[
         "validation_reasons"
     ]
-    assert accepted["accepted"] is True
-    assert accepted["applied"] == "round2"
+    assert accepted["accepted"] is False
+    assert accepted["applied"] == "round1"
+    assert "missing_error_evidence" in accepted["validation_reasons"]
 
 
 def test_round_two_gate_rejects_unrelated_rewrite_and_new_negation():

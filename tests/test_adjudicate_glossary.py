@@ -198,12 +198,11 @@ def test_help_never_creates_or_opens_database(tmp_path):
 
 
 def test_versioned_evidence_records_every_asr_candidate_with_required_fields():
-    import pytest
-    pytest.skip("Private historical evidence report is not distributed")
     root = Path(__file__).resolve().parents[1]
-    payload = json.loads((
-        root / "reports" / "automated_official_evidence_20260821.json"
-    ).read_text(encoding="utf-8"))
+    evidence_path = root / "reports" / "automated_official_evidence_20260821.json"
+    if not evidence_path.is_file():
+        pytest.skip("private local reports/ archive omitted in public repository")
+    payload = json.loads(evidence_path.read_text(encoding="utf-8"))
     required = {
         "candidate_id", "language", "source_variant",
         "proposed_canonical_source", "proposed_chinese_target", "decision",

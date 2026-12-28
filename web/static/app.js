@@ -59,7 +59,17 @@ const {
   debounce,
   createScheduler,
   createTransport,
+  createEventStream,
+  fetchThumbnail,
+  fetchMediaClip,
+  downloadArtifact,
 } = window.SubtitleWorkbenchCore;
+const thumbnailRequests = new Map();
+const riskClipResources = new Map();
+const riskClipPrefetchCache = new Map();
+const RISK_CLIP_PREFETCH_MAX = 4;
+let riskClipPlaybackRate = 1;
+let riskClipLoop = false;
 
 /* 渲染调度器：同帧内的多次状态更新合并为一次渲染。
    SSE progress/status 高频事件不再排队重复 DOM 工作。 */
@@ -73,6 +83,8 @@ function showSessionRecovery() {
   stopJobsPolling();
   globalJobEventSource?.close();
   eventSource?.close();
+  thumbnailRequests.forEach((_state, image) => releaseThumbnail(image));
+  releaseAllRiskClips();
   $('#health').textContent = '会话已失效';
   const dialog = $('#session-recovery');
   if (!dialog.open) dialog.showModal();
@@ -80,18 +92,27 @@ function showSessionRecovery() {
 
 window.addEventListener('subtitle-session-expired', showSessionRecovery);
 $('#session-recovery').addEventListener('cancel', event => event.preventDefault());
+
+async function reconnectPageSession() {
+  await window.SubtitleWorkbenchCore.reconnectLocalSession();
+  localSessionExpired = false;
+  $('#session-recovery').close();
+  await Promise.all([loadJobs({ silent: true }), refreshSelectedJob(), refreshHealth()]);
+  if (localSessionExpired) return;
+  startGlobalJobStream();
+  if (selectedJob && ['queued', 'running'].includes(selectedJob.status)) startStream(selectedJob.id);
+}
+
 $('#session-reconnect').addEventListener('click', async event => {
   const button = event.currentTarget;
   if (button.disabled) return;
   button.disabled = true;
   try {
-    await window.SubtitleWorkbenchCore.reconnectLocalSession();
-    // Reload the same URL; never replay the rejected mutation.
-    window.location.reload();
+    await reconnectPageSession();
   } catch (error) {
     $('#session-recovery-note').textContent = error.status === 401
-      ? '连接仍未恢复。请关闭工作台服务后重新启动，并使用新打开的页面。'
-      : '暂时无法连接。请使用启动工作台后新打开的页面。';
+      ? '页面安全凭据已失效。请等待任务结束，或在仍有效的页面暂停任务后退出工作台，再正常启动。'
+      : '暂时无法连接。请确认本地工作台仍在运行，再尝试重新连接。';
   } finally {
     button.disabled = false;
   }
@@ -140,6 +161,8 @@ newTaskDialog.addEventListener('close', () => {
 const STAGE_LABELS = {
   'Queued': '任务已排队',
   'Sources ready': '源语言证据已就绪',
+  'Source requires review': '原文待确认',
+  'Clip source confirmed': '裁切片段原文已确认',
   'Downloading YouTube assets': '正在获取 YouTube 素材',
   'Waiting for CapCut English SRT': '等待上传剪映主字幕',
   'Translation queued': '翻译任务已排队',
@@ -161,6 +184,7 @@ const STAGE_LABELS = {
 };
 
 const ARTIFACT_LABELS = {
+  source_boundary_audit: '裁切边界核对报告',
   whisper_en: '自适应 Whisper 字幕',
   'final.zh.risk.generated.json': '算法风险快照（只读）',
   'final.zh.round2.results.json': 'Round 2 自动结果',
@@ -181,7 +205,9 @@ const ARTIFACT_LABELS = {
   'final.zh.en.union.final.srt': '双源英文合并字幕',
   'final.zh.risk-queue.json': '风险审校队列',
   'final.zh.srt': '中文翻译字幕',
-  'final.reviewed.zh.srt': '已审校中文字幕',
+  'final.reviewed.zh.srt': '已审校中文字幕（原视频时间轴）',
+  'final.clip.zh.srt': '片段中文字幕（从零开始）',
+  'final.reviewed.clip.zh.srt': '已审校片段字幕（从零开始）',
   'final.zh.burned.mp4': '带字幕视频（黑框白字2）',
   'final.zh.srt.manifest.json': '断点恢复记录',
 };
@@ -193,6 +219,8 @@ function isDeliveryArtifact(name) {
     'thumbnail',
     'final.zh.srt',
     'final.reviewed.zh.srt',
+    'final.clip.zh.srt',
+    'final.reviewed.clip.zh.srt',
   ].includes(name)
     || ['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v'].includes(extension)
     || ['.jpg', '.jpeg', '.png', '.webp'].includes(extension);
@@ -223,6 +251,9 @@ const DEFAULTS = {
 };
 
 const USER_SETTINGS_DEFAULTS = {
+  translation_parallelism: 3, fragment_concurrency: 3, segment_pipeline: false,
+  segment_seconds: 900, max_part_gb: 16, burn_profile: 'balanced', hardware_decode: false,
+  task_root: '', task_disk_limit_gb: 20,
   proxy: "http://127.0.0.1:7890",
   base_url: "",
   model: "",
@@ -234,7 +265,6 @@ const USER_SETTINGS_DEFAULTS = {
   credential_warning: "",
 };
 let userSettings = { ...USER_SETTINGS_DEFAULTS };
-const subtitlePreviewCache = new Map();
 let subtitleBurnCapability = {
   available: false,
   error_code: 'checking',
@@ -275,6 +305,12 @@ function applyCapabilityLimits(health) {
     videoToggle.disabled = true;
     videoToggle.closest('label').title = '安装 FFmpeg 并重启工作台后可下载视频';
   }
+  const burnToggle = document.querySelector('#url-form input[name="burn_after_translation"]');
+  if (burnToggle && !subtitleBurnCapability.available) {
+    burnToggle.checked = false;
+    burnToggle.disabled = true;
+    burnToggle.closest('label').title = subtitleBurnCapability.message || '当前环境不能生成带字幕视频';
+  }
 
   if (selectedJob) renderDetail();
 }
@@ -296,6 +332,23 @@ const RISK_REASON_LABELS = {
   suspected_name: '疑似人名未被正确识别',
   name_mismatch: '人名未使用官方译名',
   person_name_present: '包含人物名，请确认识别与译名',
+  term_variant_unverified: '专名组合未确认，请核对原文与译名',
+  kinship_gender_unverified: '亲属称谓性别未确认，请核对上下文',
+  kinship_specificity_unverified: '亲属的性别、长幼或堂表关系需要核对原文依据',
+  subject_object_unverified: '见闻的主语可能被换成说话人，请核对原文片段',
+  action_direction_unverified: '让人进入或放入的动作方向可能改变，请核对原文',
+  spatial_relation_unverified: '下方等空间关系可能漏译，请核对当前原文片段',
+  unsupported_detail_unverified: '译文可能补入原文未说明的姿态，请核对对应依据',
+  unfinished_clause_unverified: '未完句的焦点可能被猜成原因或目的，请核对原文',
+  gacha_attempt_ambiguous: '抽卡尝试与获得结果可能混淆，请核对原文',
+  context_resolution_unverified: '指代或称谓被细化，但原文依据不足，请人工核对',
+  imperative_mood_changed: '指令或请求可能被改成事实，请核对语气',
+  possessive_relation_unverified: '人物关系的所有格未确认，请核对对应人物',
+  exclusive_scope_added: '译文可能擅自增加了“只为/唯一”等排他限定，请核对原文',
+  ungrounded_title_added: '译文出现原文未锚定的书名号作品名，请核对来源',
+  question_mood_dropped: '原文包含问句但译文缺少疑问语气，请核对',
+  epistemic_hedge_dropped: '原文明示说话人不确定/说不准但译文可能漏译，请核对',
+  ungrounded_character_added: '译文补出了当前原文未出现的角色名，请核对是否误猜',
   missing_translation: '疑似漏译',
   empty_translation: '译文为空',
   numeric_mismatch: '数字与原文不一致',
@@ -326,10 +379,9 @@ const STATUS_LABELS = {
 function showToast(message, kind = 'success') {
   const toast = $('#toast');
   if (!toast) return;
-  const normalizedKind = ['info', 'error', 'warning'].includes(kind) ? kind : 'success';
+  const normalizedKind = ['error', 'warning'].includes(kind) ? kind : 'success';
   const presentation = {
     success: { mark: '✓', title: '操作已完成' },
-    info: { mark: 'i', title: '提示' },
     warning: { mark: '!', title: '还需要确认' },
     error: { mark: '×', title: '操作未完成' },
   }[normalizedKind];
@@ -421,6 +473,28 @@ const ERROR_GUIDANCE = {
     actionView: 'settings',
     faqCode: 'configuration_error',
   },
+  provider_session_required: {
+    reason: '当前网关要求 Session ID，此接口不能直接用于字幕翻译。',
+    action: '去设置切换或配置兼容的服务地址；重试或重新输入 Key 无法解决此问题',
+    actionView: 'settings',
+    faqCode: 'provider_session_required',
+  },
+  disk_budget_exceeded: {
+    action: '整理或清理旧任务释放空间，再从原任务继续失败批次；已有恢复文件已保留',
+    faqCode: 'disk_budget_exceeded',
+  },
+  disk_budget_insufficient: {
+    action: '预计峰值超过任务目录总配额；清理旧任务、降低清晰度或调整启动配额后继续',
+    faqCode: 'disk_budget_exceeded',
+  },
+  disk_space_insufficient: {
+    action: '清理任务所在磁盘；也可在下次启动时指定空间充足的任务目录，再重试',
+    faqCode: 'disk_budget_exceeded',
+  },
+  disk_space_unknown: {
+    action: '检查任务磁盘连接和目录权限，确认可读取可用空间后重试',
+    faqCode: 'disk_budget_exceeded',
+  },
   provider_unavailable: {
     action: '稍后重试，或换一个模型接口',
     faqCode: 'provider_unavailable',
@@ -439,6 +513,10 @@ const ERROR_GUIDANCE = {
   },
   translation_batch_error: {
     action: '点“继续失败批次”，不用从头重跑',
+    faqCode: 'translation_batch',
+  },
+  translation_incomplete: {
+    action: '先核对下方字幕编号对应的原始两路文本，修正来源后从原任务继续失败批次',
     faqCode: 'translation_batch',
   },
   round2_invalid_response: {
@@ -490,7 +568,7 @@ function errorGuidance(job) {
   const upstreamStatus = Number(job.upstream_status);
   return {
     code: ERROR_GUIDANCE[code] ? code : 'internal_error',
-    reason: String(job.error || '').split('\n')[0].trim(),
+    reason: guidance.reason || String(job.error || '').split('\n')[0].trim(),
     action: guidance.action,
     actionView: guidance.actionView || '',
     faqCode: guidance.faqCode,
@@ -509,9 +587,19 @@ function renderErrorBanner(job) {
   const action = guidance.actionView
     ? `<button type="button" class="job-error-action" data-error-view="${escapeHtml(guidance.actionView)}">${escapeHtml(guidance.action)}</button>`
     : `<span class="job-error-action-text">建议：${escapeHtml(guidance.action)}</span>`;
+  const diagnostic = job.diagnostic;
+  const batchId = Number(diagnostic?.batch_id);
+  const missing = Array.isArray(diagnostic?.missing_ids)
+    ? diagnostic.missing_ids.filter(id => Number.isInteger(id) && id > 0).slice(0, 128)
+    : [];
+  const location = ['round1', 'round2'].includes(diagnostic?.stage)
+      && Number.isInteger(batchId) && batchId >= 0
+    ? `<span class="job-error-reason">${diagnostic.stage === 'round2' ? 'Round 2' : 'Round 1'} 第 ${batchId + 1} 批${missing.length ? ` · 缺失字幕编号 ${missing.join('、')}` : ''}</span>`
+    : '';
   return `<div class="job-error-banner">
     <code class="job-error-code">${escapeHtml(guidance.code)}</code>${status}
     <span class="job-error-reason">${escapeHtml(guidance.reason)}</span>
+    ${location}
     ${action}
     <button type="button" class="job-error-faq" data-faq-code="${escapeHtml(guidance.faqCode)}">查看处理办法</button>
   </div>`;
@@ -549,6 +637,9 @@ function taskPresentation(job) {
     return { icon: 'Ⅱ', title: '任务已经暂停', message: '所有阶段产物都已保留，可以随时继续', bubble: '先休息一下也没关系' };
   }
   if (job.status === 'waiting_capcut') {
+    if (job.source_preflight?.status === 'review_required') {
+      return { icon: '＋', title: '原文待确认', message: '请核对并上传源语言 SRT', bubble: '确认原文后可以开始翻译' };
+    }
     return { icon: '＋', title: '旧任务等待选择', message: '可直接使用自动字幕继续，也可补充剪映字幕', bubble: '素材已经准备好啦' };
   }
   if (job.status === 'ready_for_translation') {
@@ -662,16 +753,30 @@ function updatePhoebeAssistant(job) {
   document.body.dataset.phoebeMood = job?.status || 'idle';
 }
 
-function renderProgressView(job) {
+function translationProgress(job) {
   const progress = job.progress || { completed: 0, total: 0 };
-  if (!progress.total) return '';
-  const progressPercent = Math.round(progress.completed / progress.total * 100);
-  const etaSeconds = progress.completed > 0 && progress.total > progress.completed
-    ? Math.round((job.elapsed_seconds || 0) / progress.completed * (progress.total - progress.completed))
+  const number = value => Number.isFinite(Number(value)) ? Math.max(0, Math.floor(Number(value))) : 0;
+  const total = number(progress.total);
+  const successful = Number.isInteger(progress.successful) && progress.successful >= 0
+    ? Math.min(total, progress.successful) : null;
+  const processed = Math.min(total, number(progress.processed ?? progress.completed));
+  const value = Math.min(total, successful ?? number(progress.completed));
+  const progressPercent = total ? Math.min(job.status === 'failed' ? 99 : 100, Math.round(value / total * 100)) : 0;
+  const counts = successful === null
+    ? `已处理 ${processed} / ${total}${job.status === 'failed' ? ' · 尚未完成' : ''}`
+    : `成功 ${successful} / ${total} · 失败 ${number(progress.failed)} · 待处理 ${number(progress.pending)}`;
+  const etaSeconds = job.status === 'running' && value > 0 && total > value
+    ? Math.round(number(job.elapsed_seconds) / value * (total - value))
     : 0;
-  return `<div class="job-progress" aria-label="翻译进度 ${progress.completed}/${progress.total}">
-    <div><span>翻译批次</span><b>${progress.completed} / ${progress.total} · ${progressPercent}%${etaSeconds ? ` · 预计剩余 ${formatDuration(etaSeconds)}` : ''}</b></div>
-    <progress max="${progress.total}" value="${progress.completed}">${progressPercent}%</progress>
+  return {total, value, progressPercent, counts, etaSeconds};
+}
+
+function renderProgressView(job) {
+  const {total, value, progressPercent, counts, etaSeconds} = translationProgress(job);
+  if (!total) return '';
+  return `<div class="job-progress" aria-label="翻译进度 ${escapeHtml(counts)}">
+    <div><span>翻译批次</span><b>${escapeHtml(counts)} · ${progressPercent}%${etaSeconds ? ` · 预计剩余 ${formatDuration(etaSeconds)}` : ''}</b></div>
+    <progress max="${total}" value="${Math.min(value, total * progressPercent / 100)}">${progressPercent}%</progress>
   </div>`;
 }
 
@@ -744,12 +849,9 @@ function updateSelectedJobCardProgress(job) {
   if (!card) return;
   const stageNode = card.querySelector('.job-stage-line > span');
   if (stageNode) stageNode.textContent = stageLabel(job);
-  const progress = job.progress || { completed: 0, total: 0 };
-  const progressPercent = progress.total
-    ? Math.round(progress.completed / progress.total * 100)
-    : 0;
+  const {total, progressPercent} = translationProgress(job);
   const progressText = card.querySelector('.job-stage-line > b');
-  if (progressText) progressText.textContent = progress.total ? `${progressPercent}%` : '';
+  if (progressText) progressText.textContent = total ? `${progressPercent}%` : '';
   const bar = card.querySelector('.job-mini-progress > span');
   if (bar) bar.style.width = `${progressPercent}%`;
 }
@@ -866,7 +968,7 @@ function setCredentialStatus() {
   const persistence = userSettings.api_key_persistence;
   const text = configured
     ? (persistence === "session" ? "API Key 仅本次会话有效" : "API Key 已安全保存")
-    : "尚未配置 API Key";
+    : "尚未保存 API Key";
   ["#url-api-key-status", "#settings-api-key-status"].forEach(selector => {
     const status = $(selector);
     if (status) status.textContent = userSettings.credential_warning || text;
@@ -875,14 +977,16 @@ function setCredentialStatus() {
 
 function applyUserSettingsToForms() {
   [$("#url-form"), $("#app-settings-form")].filter(Boolean).forEach(form => {
-    ["proxy", "base_url", "model", "round2_model", "batch_size", "local_whisper"]
+    ["proxy", "base_url", "model", "round2_model", "batch_size", "local_whisper",
+      'translation_parallelism', 'fragment_concurrency', 'segment_pipeline', 'segment_seconds',
+      'max_part_gb', 'burn_profile', 'hardware_decode', 'task_root', 'task_disk_limit_gb']
       .forEach(key => setFormValue(form, key, userSettings[key]));
     const keyInput = form.querySelector('[name="api_key"]');
     if (keyInput) keyInput.value = "";
-    const storage = form.querySelector('[name="api_key_storage"]');
-    if (storage) storage.value = userSettings.api_key_persistence === "secure" ? "secure" : "session";
   });
   setCredentialStatus();
+  const activeRoot = $('#active-task-root');
+  if (activeRoot) activeRoot.textContent = `当前存储：${userSettings.active_task_root || '启动时确定'}${userSettings.task_root_environment_override ? '（启动环境优先）' : ''}`;
 }
 
 async function loadUserSettings() {
@@ -902,11 +1006,20 @@ function collectUserSettings(form) {
   if (batch) payload.batch_size = Number(batch.value || 28);
   const localWhisper = form.querySelector('[name="local_whisper"]');
   if (localWhisper) payload.local_whisper = Boolean(localWhisper.checked);
+  ['translation_parallelism', 'fragment_concurrency', 'segment_seconds', 'max_part_gb', 'task_disk_limit_gb'].forEach(key => {
+    const input = form.querySelector(`[name="${key}"]`);
+    if (input) payload[key] = Number(input.value);
+  });
+  ['segment_pipeline', 'hardware_decode'].forEach(key => {
+    const input = form.querySelector(`[name="${key}"]`);
+    if (input) payload[key] = Boolean(input.checked);
+  });
+  ['burn_profile', 'task_root'].forEach(key => {
+    const input = form.querySelector(`[name="${key}"]`);
+    if (input) payload[key] = input.value.trim();
+  });
   const keyInput = form.querySelector('[name="api_key"]');
-  if (keyInput?.value.trim()) {
-    payload.api_key = keyInput.value.trim();
-    payload.api_key_storage = form.querySelector('[name="api_key_storage"]')?.value || "session";
-  }
+  if (keyInput?.value.trim()) payload.api_key = keyInput.value.trim();
   return payload;
 }
 
@@ -996,7 +1109,7 @@ async function saveAppSettings(event) {
   riskPage = 1;
   if ($("#review")?.classList.contains("active")) loadRisks();
   if (selectedJob) renderDetail();
-  $("#settings-note").textContent = userSettings.credential_warning || "设置已保存。";
+  $("#settings-note").textContent = userSettings.credential_warning || "设置已保存。存储目录与空间预算下次启动生效。";
   showToast("工作台设置已保存");
 }
 
@@ -1036,9 +1149,11 @@ function renderTranslationSettings(job) {
   const batchSize = options.batch_size || userSettings.batch_size || 28;
   const hasVideo = Boolean(job.inputs?.video || job.artifacts?.video);
   const burnRequested = Boolean(options.burn_after_translation);
+  const hasBurnSource = hasVideo || Boolean(job.artifacts?.prepared_video)
+    || Boolean(job.url && options.download_video && burnRequested);
   const burnAvailable = Boolean(subtitleBurnCapability.available);
-  const burnDisabled = !hasVideo || !burnAvailable;
-  const burnTitle = !hasVideo
+  const burnDisabled = !hasBurnSource || !burnAvailable;
+  const burnTitle = !hasBurnSource
     ? '当前任务没有视频，无法生成带字幕视频'
     : burnAvailable
       ? '翻译和必审风险处理完成后自动生成'
@@ -1058,6 +1173,7 @@ function renderTranslationSettings(job) {
     <details class="translation-advanced">
       <summary>高级设置</summary>
       <form id="translation-advanced-form">
+        ${renderTaskPerformanceControls(options)}
         <label>Round 2 模型（可选）<input name="round2_model" value="${escapeHtml(round2Model)}" autocomplete="off" spellcheck="false"><small>留空沿用主模型</small></label>
         <label>批次大小<input required name="batch_size" type="number" inputmode="numeric" value="${escapeHtml(batchSize)}" min="1" max="100"></label>
         <label title="${hasVideo ? "使用视频复核高风险片段" : "任务没有视频，无法启用"}"><input type="checkbox" name="local_whisper" ${options.local_whisper && hasVideo ? "checked" : ""} ${hasVideo ? "" : "disabled"}> 风险段局部 Whisper</label>
@@ -1072,34 +1188,30 @@ function renderTranslationConfigRepair(job) {
   const model = options.model || userSettings.model || "";
   const baseUrl = options.base_url || userSettings.base_url || "";
   const keyStatus = userSettings.api_key_configured
-    ? "留空继续使用当前 API Key"
-    : "请输入 API Key";
-  const keyStorage = userSettings.api_key_persistence === "secure" ? "secure" : "session";
+    ? "API Key 已安全保存；留空继续使用"
+    : "请输入并安全保存 API Key";
   return `<form class="translation-config-repair" id="translation-config-repair-form">
     <h4>${job.error_code === "authentication_error" ? "更新失效的 API 配置" : "补齐 API 配置"}</h4>
     <label>模型名称<input required name="model" value="${escapeHtml(model)}" autocomplete="off" spellcheck="false"></label>
     <label>API Base URL<input required name="base_url" type="url" value="${escapeHtml(baseUrl)}" autocomplete="off" spellcheck="false"></label>
     <label>API Key<input name="api_key" type="password" autocomplete="off" spellcheck="false"><small>${escapeHtml(keyStatus)}</small></label>
-    <label>新 Key 的保存方式<select name="api_key_storage">
-      <option value="session" ${keyStorage === "session" ? "selected" : ""}>仅本次程序会话</option>
-      <option value="secure" ${keyStorage === "secure" ? "selected" : ""}>安全保存到此 Windows 用户</option>
-    </select></label>
   </form>`;
 }
 
 function renderOptionalCapcutSource(job) {
   if (!job.url) return "";
+  const required = job.status === 'waiting_capcut' && job.source_preflight?.status === 'review_required';
   const label = sourceLanguageLabel(job.options?.source_language || "en");
   return `<div class="optional-capcut-source">
-    <label class="optional-capcut-label"><input type="checkbox" class="optional-capcut-toggle"> 补充剪映源语言字幕（可选）</label>
-    <div class="optional-capcut-controls" hidden>
+    ${required ? '' : '<label class="optional-capcut-label"><input type="checkbox" class="optional-capcut-toggle"> 补充剪映源语言字幕（可选）</label>'}
+    <div class="optional-capcut-controls" ${required ? '' : 'hidden'}>
       <div class="capcut-launch">
-        <span>可打开剪映生成${label}字幕，再作为补充来源上传。</span>
+        <span>${required ? `请上传已核对的${label}主字幕。` : `可打开剪映生成${label}字幕，再作为补充来源上传。`}</span>
         <button type="button" class="open-capcut-app">打开剪映</button>
       </div>
       <p class="form-note capcut-launch-note" aria-live="polite"></p>
       <form class="capcut-form" data-job="${job.id}">
-        <label>剪映${label}字幕<input required type="file" name="capcut_en" accept=".srt"></label>
+        <label>${required ? '' : '剪映'}${label}字幕<input required type="file" name="capcut_en" accept=".srt"></label>
         <button type="submit" class="run-button"><span class="button-label">上传字幕</span><span aria-hidden="true">→</span></button>
         <p class="form-note" aria-live="polite"></p>
       </form>
@@ -1117,6 +1229,9 @@ function collectTranslationSettings({ requireFreshKey = false } = {}) {
   }
   if (!payload.has("local_whisper")) payload.set("local_whisper", "false");
   if (!payload.has("burn_after_translation")) payload.set("burn_after_translation", "false");
+  ['segment_pipeline', 'hardware_decode'].forEach(key => {
+    if (!payload.has(key)) payload.set(key, 'false');
+  });
   payload.set("dry_run", "false");
   if (requireFreshKey && !String(payload.get("api_key") || "").trim()) {
     $("#translation-config-repair-form [name=api_key]")?.focus();
@@ -1132,15 +1247,22 @@ function displayStatus(status) {
 
 /* ---- 任务列表 ---- */
 
+function deliveryTimingLabel(job) {
+  const timing = job.delivery_metrics || {};
+  if (timing.video_ready && Number.isFinite(timing.end_to_end_seconds)) {
+    return `成片总耗时 ${formatDuration(timing.end_to_end_seconds)}`;
+  }
+  if (Number.isFinite(timing.elapsed_to_now_seconds)) {
+    return `成片尚未就绪 · 已用 ${formatDuration(timing.elapsed_to_now_seconds)}`;
+  }
+  return timing.video_ready ? '成片总耗时未记录' : '';
+}
+
 function renderJobCard(job) {
-      const progress = job.progress || { completed: 0, total: 0 };
-      const progressPercent = progress.total ? Math.round(progress.completed / progress.total * 100) : 0;
+      const {total, progressPercent, etaSeconds} = translationProgress(job);
       const thumbnail = job.artifacts?.thumbnail
         ? `/api/jobs/${job.id}/artifacts/thumbnail`
         : '';
-      const etaSeconds = progress.completed > 0 && progress.total > progress.completed
-        ? Math.round((job.elapsed_seconds || 0) / progress.completed * (progress.total - progress.completed))
-        : 0;
       const jobLanguagePair = `${sourceLanguageLabel(job.options?.source_language || 'en')} → 简体中文`;
       const batchChecked = selectedJobIds.has(job.id);
       return `
@@ -1151,13 +1273,13 @@ function renderJobCard(job) {
       </label>
       <button type="button" class="job job-${escapeHtml(job.status)} ${selectedJob?.id === job.id ? 'selected' : ''}" data-id="${escapeHtml(job.id)}" data-status="${escapeHtml(job.status)}" aria-pressed="${selectedJob?.id === job.id}">
         ${thumbnail
-          ? `<img class="job-thumbnail" src="${thumbnail}" alt="" width="112" height="63" loading="lazy">`
+          ? `<img class="job-thumbnail" data-thumbnail="${thumbnail}" alt="" width="112" height="63" loading="lazy">`
           : '<span class="job-thumbnail job-thumbnail-placeholder" aria-hidden="true">菲</span>'}
         <span class="job-card-copy"><span class="job-top"><span class="job-title">${escapeHtml(jobTitle(job))}</span>${displayStatus(job.status)}</span>
         <span class="job-meta"><span>${escapeHtml(jobLanguagePair)} · ${escapeHtml(job.metadata?.channel || stageLabel(job))}</span><time datetime="${escapeHtml(job.created_at)}">${escapeHtml(formatDate(job.created_at))}</time></span>
-        <span class="job-facts">${job.metadata?.duration ? `${formatDuration(job.metadata.duration)} · ` : ''}${job.disk_bytes == null ? '大小见详情' : formatBytes(job.disk_bytes)}${job.metrics?.quality?.union_subtitles ? ` · ${metricNumber(job.metrics.quality.union_subtitles)} 条字幕` : ''}${job.status === 'completed' ? ` · 总耗时 ${formatDuration(job.elapsed_seconds)} · 完成于 ${formatDate(job.completed_at || job.updated_at)}` : ''}</span>
-        <span class="job-stage-line"><span>${escapeHtml(stageLabel(job))}</span>${progress.total ? `<b>${progressPercent}%${etaSeconds ? ` · 约 ${formatDuration(etaSeconds)}` : ''}</b>` : ''}</span>
-        ${progress.total ? `<span class="job-mini-progress" aria-hidden="true"><span style="width:${progressPercent}%"></span></span>` : ''}
+        <span class="job-facts">${job.metadata?.duration ? `${formatDuration(job.metadata.duration)} · ` : ''}${job.disk_bytes == null ? '大小见详情' : formatBytes(job.disk_bytes)}${job.metrics?.quality?.union_subtitles ? ` · ${metricNumber(job.metrics.quality.union_subtitles)} 条字幕` : ''}${job.status === 'completed' ? ` · 字幕耗时 ${formatDuration(job.elapsed_seconds)} · 字幕完成于 ${formatDate(job.completed_at || job.updated_at)}` : ''}</span>
+        <span class="job-stage-line"><span>${escapeHtml(stageLabel(job))}</span>${total ? `<b>${progressPercent}%${etaSeconds ? ` · 约 ${formatDuration(etaSeconds)}` : ''}</b>` : ''}</span>
+        ${total ? `<span class="job-mini-progress" aria-hidden="true"><span style="width:${progressPercent}%"></span></span>` : ''}
         </span>
       </button>
       ${renderErrorBanner(job)}
@@ -1224,11 +1346,15 @@ function patchJobWrap(existing, replacement) {
 
   const currentThumbnail = currentCard.querySelector(':scope > .job-thumbnail');
   const nextThumbnail = nextCard.querySelector(':scope > .job-thumbnail');
-  if (currentThumbnail && nextThumbnail && currentThumbnail.outerHTML !== nextThumbnail.outerHTML) {
+  const sameThumbnail = currentThumbnail?.tagName === 'IMG' && nextThumbnail?.tagName === 'IMG'
+    && currentThumbnail.dataset.thumbnail === nextThumbnail.dataset.thumbnail;
+  if (currentThumbnail && nextThumbnail && !sameThumbnail && currentThumbnail.outerHTML !== nextThumbnail.outerHTML) {
+    releaseThumbnail(currentThumbnail);
     currentThumbnail.replaceWith(nextThumbnail);
   } else if (!currentThumbnail && nextThumbnail) {
     currentCard.prepend(nextThumbnail);
   } else if (currentThumbnail && !nextThumbnail) {
+    releaseThumbnail(currentThumbnail);
     currentThumbnail.remove();
   }
 
@@ -1252,9 +1378,35 @@ function patchJobWrap(existing, replacement) {
   return existing;
 }
 
+function applySelectedJobRefresh(job) {
+  const previousStatus = selectedJob.status;
+  const previousGeneration = Number(selectedJob.generation || 0);
+  const nextGeneration = Number(job.generation || 0);
+  // An in-flight list or detail GET can still carry a pre-completion snapshot.
+  // Retrying a completed task creates a newer generation.
+  if (nextGeneration < previousGeneration || (nextGeneration === previousGeneration
+      && previousStatus === 'completed' && job.status !== 'completed')) return;
+  selectedJob = job;
+  if (job.status === 'completed' && (previousStatus !== 'completed' || nextGeneration > previousGeneration)) {
+    // The card stream, selected stream and polling can each observe completion first.
+    risksRequestVersion++;
+    allRiskItems = [];
+    riskItems = [];
+    risksLoadedJobId = '';
+    activeRiskKeys.review = '';
+    activeRiskKeys.detail = '';
+    $('#risk-list')?.removeAttribute('aria-busy');
+    celebrateCompletion(job);
+    if (!job.options?.dry_run && (activeDetailTab === 'risk' || $('#review')?.classList.contains('active'))) {
+      loadRisks({ preservePage: true });
+    }
+  }
+  return previousStatus;
+}
+
 function replaceJobCard(job) {
   if (selectedJob?.id === job.id) {
-    selectedJob = job;
+    if (applySelectedJobRefresh(job) === undefined) return;
     renderDetail();
   }
   const index = allJobs.findIndex(candidate => candidate.id === job.id);
@@ -1287,6 +1439,7 @@ function replaceJobCard(job) {
     return;
   }
   patchJobWrap(existing, fragment);
+  hydrateThumbnails(existing);
   updateVisibleJobCount();
   updateBatchBar();
 }
@@ -1310,7 +1463,7 @@ async function refreshJobCard(jobId, generation) {
 function startGlobalJobStream() {
   if (localSessionExpired) return;
   if (globalJobEventSource) globalJobEventSource.close();
-  const es = new EventSource('/api/job-events/stream');
+  const es = createEventStream('/api/job-events/stream');
   globalJobEventSource = es;
   es.addEventListener('job', event => {
     let payload;
@@ -1354,8 +1507,11 @@ async function loadJobs(options = {}) {
       current = selectedJob?.id === currentId ? details : null;
     }
     if (current && JSON.stringify(current) !== JSON.stringify(selectedJob)) {
-      selectedJob = current;
-      renderDetail();
+      if (applySelectedJobRefresh(current) === undefined) {
+        allJobs[jobs.findIndex(job => job.id === current.id)] = selectedJob;
+      } else {
+        renderDetail();
+      }
     }
     document.body.classList.toggle('has-jobs', jobs.length > 0);
     document.body.classList.toggle('empty-state', jobs.length === 0);
@@ -1438,6 +1594,7 @@ function writeJobsListHtml(listHtml, scrollTop) {
   if (!list) return;
   pendingJobsListRender = false;
   reconcileJobsListHtml(list, listHtml);
+  hydrateThumbnails(list);
   list.scrollTop = scrollTop || 0;
 }
 
@@ -1466,6 +1623,77 @@ function applyJobsListHtml(listHtml, scrollTop) {
   writeJobsListHtml(listHtml, scrollTop);
 }
 
+function releaseThumbnail(image) {
+  const state = thumbnailRequests.get(image);
+  if (!state) return;
+  state.controller.abort();
+  if (state.url) URL.revokeObjectURL(state.url);
+  thumbnailRequests.delete(image);
+}
+
+function showThumbnailPlaceholder(image) {
+  releaseThumbnail(image);
+  if (!image.isConnected) return;
+  if (image.classList.contains('job-thumbnail')) {
+    const placeholder = document.createElement('span');
+    placeholder.className = 'job-thumbnail job-thumbnail-placeholder';
+    placeholder.setAttribute('aria-hidden', 'true');
+    placeholder.textContent = '菲';
+    image.replaceWith(placeholder);
+  } else {
+    image.parentElement?.classList.remove('has-cover');
+    image.replaceWith(document.createTextNode('审'));
+  }
+}
+
+function hydrateThumbnails(root) {
+  thumbnailRequests.forEach((_state, image) => {
+    if (!image.isConnected) releaseThumbnail(image);
+  });
+  if (localSessionExpired) return;
+  root?.querySelectorAll('img[data-thumbnail]').forEach(image => {
+    const path = image.dataset.thumbnail;
+    if (thumbnailRequests.get(image)?.path === path) return;
+    releaseThumbnail(image);
+    const state = { path, controller: new AbortController(), url: '' };
+    thumbnailRequests.set(image, state);
+    fetchThumbnail(path, { signal: state.controller.signal }).then(blob => {
+      if (thumbnailRequests.get(image) !== state || !image.isConnected) return;
+      state.url = URL.createObjectURL(blob);
+      const revoke = () => {
+        if (state.url) URL.revokeObjectURL(state.url);
+        state.url = '';
+      };
+      image.addEventListener('load', revoke, { once: true });
+      image.addEventListener('error', () => {
+        revoke();
+        showThumbnailPlaceholder(image);
+      }, { once: true });
+      image.src = state.url;
+    }).catch(() => {
+      if (thumbnailRequests.get(image) === state) showThumbnailPlaceholder(image);
+    });
+  });
+}
+
+async function handleArtifactDownload(event) {
+  const link = event.target.closest('a[download][href^="/api/jobs/"]');
+  if (!link) return;
+  event.preventDefault();
+  if (link.dataset.downloading) return;
+  link.dataset.downloading = 'true';
+  link.setAttribute('aria-busy', 'true');
+  try {
+    await downloadArtifact(link.getAttribute('href'));
+  } catch (error) {
+    showToast(error.message || '下载失败，请重试', 'error');
+  } finally {
+    delete link.dataset.downloading;
+    link.removeAttribute('aria-busy');
+  }
+}
+
+document.addEventListener('click', handleArtifactDownload);
 document.addEventListener('pointerdown', () => { pointerIsDown = true; }, true);
 document.addEventListener('pointerup', () => { pointerIsDown = false; }, true);
 document.addEventListener('pointercancel', () => { pointerIsDown = false; }, true);
@@ -1476,11 +1704,7 @@ $('#jobs-list')?.addEventListener('error', event => {
   const image = event.target;
   if (!(image instanceof HTMLImageElement)) return;
   if (!image.classList.contains('job-thumbnail')) return;
-  const placeholder = document.createElement('span');
-  placeholder.className = 'job-thumbnail job-thumbnail-placeholder';
-  placeholder.setAttribute('aria-hidden', 'true');
-  placeholder.textContent = '菲';
-  image.replaceWith(placeholder);
+  showThumbnailPlaceholder(image);
 }, true);
 
 $('#jobs-list')?.addEventListener('click', event => {
@@ -1648,15 +1872,9 @@ window.batchJobAction = async function batchJobAction(action, ids) {
       showToast(eligibility.reason, 'info');
       return;
     }
-    if (eligibility.needsKey && !userSettings.api_key_configured) {
-      showToast('请先到“设置与帮助”配置 API Key，再批量重试', 'warning');
-      return;
-    }
     const confirmed = await confirmAction({
       title: '重试所选失败任务',
-      message: eligibility.needsKey
-        ? `将按原配置继续 ${ids.length} 个同类失败任务，并复用安全保存的 API Key。`
-        : `将按原配置继续 ${ids.length} 个同类失败任务。`,
+      message: `将按原配置继续 ${ids.length} 个同类失败任务，并复用安全保存的 API Key。`,
       confirmLabel: '开始重试',
     });
     if (!confirmed) return;
@@ -1695,7 +1913,7 @@ window.batchJobAction = async function batchJobAction(action, ids) {
     const artifactNote = stats.hasArtifacts ? '（将同时删除任务产物文件）' : '';
     const confirmed = await confirmAction({
       title: '批量删除任务',
-      message: `删除 ${stats.total} 个任务？\n已完成 ${stats.completed} · 失败 ${stats.failed} · 暂停 ${stats.paused} · 进行中 ${stats.running}${artifactNote}\n${runningIncluded ? '⚠ 进行中的任务会被跳过（需先停止）。' : '进行中的任务不会被删除。'}`,
+      message: `删除 ${stats.total} 个任务？\n已完成 ${stats.completed} · 失败 ${stats.failed} · 暂停 ${stats.paused} · 进行中 ${stats.running}${artifactNote}\n${runningIncluded ? '⚠ 进行中的任务会被跳过（需先停止）。' : '进行中的任务不会被删除。'}\n全局翻译记忆、其他任务快照及自行保存的备份不会清除。`,
       confirmLabel: '删除',
       cancelLabel: '取消',
       danger: true,
@@ -1724,7 +1942,7 @@ window.batchJobAction = async function batchJobAction(action, ids) {
 function startStream(jobId) {
   stopStream();
   const cursor = Math.max(0, ...(selectedJob?.logs || []).map((log, index) => Number(log.seq || index + 1)));
-  const es = new EventSource(`/api/jobs/${jobId}/stream?after=${cursor}`);
+  const es = createEventStream(`/api/jobs/${jobId}/stream?after=${cursor}`);
   eventSource = es;
   /* 连上就说明 SSE 还活着：清掉失败计数并停掉兜底轮询 */
   es.onopen = () => noteStreamSuccess();
@@ -1738,31 +1956,17 @@ function startStream(jobId) {
 
   es.addEventListener('status', async () => {
     try {
-      const previousStatus = selectedJob?.status;
       /* 与 refreshSelectedJob 共用同一资源键：并发触发时只发一次 GET */
       const refreshed = await transport.get(`/api/jobs/${jobId}`, { key: `job:${jobId}` });
       if (selectedJob?.id !== jobId) return;
-      selectedJob = refreshed;
+      const previousStatus = applySelectedJobRefresh(refreshed);
+      if (previousStatus === undefined) return;
       const index = allJobs.findIndex(job => job.id === refreshed.id);
       if (index >= 0) allJobs[index] = refreshed;
-      const completedNow = previousStatus !== 'completed' && refreshed.status === 'completed';
-      if (completedNow) {
-        allRiskItems = [];
-        riskItems = [];
-        risksLoadedJobId = '';
-        activeRiskKeys.review = '';
-        activeRiskKeys.detail = '';
-      }
       if (previousStatus === refreshed.status) {
         render.schedule('progress', () => updateProgressView(refreshed));
       } else {
         render.schedule('detail', () => renderDetail());
-      }
-      if (completedNow) {
-        celebrateCompletion(refreshed);
-        if (activeDetailTab === 'risk' || $('#review')?.classList.contains('active')) {
-          loadRisks({ preservePage: true });
-        }
       }
       if (previousStatus !== refreshed.status) {
         render.schedule('jobs-list', () => loadJobs());
@@ -1788,7 +1992,7 @@ function startStream(jobId) {
   });
 
   es.onerror = () => {
-    // EventSource reconnects automatically after transient server/network errors.
+    // The authenticated fetch stream reconnects after transient network errors.
     if (selectedJob?.id !== jobId || ['completed', 'failed', 'cancelled'].includes(selectedJob.status)) {
       es.close();
       if (eventSource === es) eventSource = null;
@@ -1806,7 +2010,7 @@ function stopStream() {
 }
 
 /* ---- SSE 断线兜底轮询 ----
-   EventSource 自身会重连，但服务端重启或代理长时间断开后可能一直连不上，
+   实时流会携带当前凭据重连，但服务端重启或代理长时间断开后可能一直连不上，
    任务列表就会停在旧状态。连续失败达到阈值后改用自适应轮询兜底。 */
 
 function jobsPollIntervalMs() {
@@ -1860,25 +2064,10 @@ document.addEventListener('visibilitychange', () => {
 async function refreshSelectedJob(expectedId = selectedJob?.id) {
   if (!expectedId || selectedJob?.id !== expectedId) return;
   try {
-    const previousStatus = selectedJob?.status;
     const refreshed = await transport.get(`/api/jobs/${expectedId}`, { key: `job:${expectedId}` });
     if (selectedJob?.id !== expectedId) return;
-    selectedJob = refreshed;
-    const completedNow = previousStatus !== 'completed' && refreshed.status === 'completed';
-    if (completedNow) {
-      allRiskItems = [];
-      riskItems = [];
-      risksLoadedJobId = '';
-      activeRiskKeys.review = '';
-      activeRiskKeys.detail = '';
-    }
+    if (applySelectedJobRefresh(refreshed) === undefined) return;
     renderDetail();
-    if (completedNow) {
-      celebrateCompletion(refreshed);
-      if (activeDetailTab === 'risk' || $('#review')?.classList.contains('active')) {
-        loadRisks({ preservePage: true });
-      }
-    }
   } catch (_) { /* 任务可能已删除 */ }
 }
 
@@ -2025,18 +2214,21 @@ async function selectJob(id, { preserveRiskPage = false } = {}) {
 /* ---- 详情面板渲染 ---- */
 
 function isYoutubeAuthFailure(job) {
-  if (!job?.url || job.status !== 'failed') return false;
-  const evidence = `${job.error_code || ''} ${job.error || ''}`.toLocaleLowerCase('en-US');
+  if (!job?.url) return false;
+  const media = job.exports?.source_video;
+  const mediaFailed = ['failed', 'cancelled'].includes(media?.status);
+  if (mediaFailed && job.options?.youtube_auth === 'file') return true;
+  const evidence = `${job.status === 'failed' ? `${job.error_code || ''} ${job.error || ''}` : ''} ${mediaFailed ? `${media.error_code || ''} ${media.message || ''}` : ''}`.toLocaleLowerCase('en-US');
   return evidence.includes('youtube_auth_required')
     || evidence.includes('sign in to confirm')
-    || evidence.includes('not a bot')
-    || evidence.includes('too many requests')
-    || evidence.includes('http error 429');
+    || evidence.includes('not a bot');
 }
 
 function renderYoutubeRecovery(job) {
   if (!isYoutubeAuthFailure(job)) return '';
   const previous = String(job.options?.youtube_auth || '').toLowerCase();
+  const sourceOnly = ['failed', 'cancelled'].includes(job.exports?.source_video?.status)
+    && (job.status !== 'failed' || Boolean(job.inputs?.primary_srt || job.inputs?.capcut_en));
   const selected = ['chrome', 'file'].includes(previous)
     ? previous
     : 'chrome';
@@ -2052,7 +2244,7 @@ function renderYoutubeRecovery(job) {
         <p>不会新建任务，也不会丢失现有设置。Cookie 只在本次下载期间使用，结束后自动删除。</p>
       </div>
     </div>
-    <form class="youtube-recovery-form" data-job="${escapeHtml(job.id)}">
+    <form class="youtube-recovery-form" data-job="${escapeHtml(job.id)}" data-recovery-target="${sourceOnly ? 'source-video' : 'download'}">
       <label for="retry-youtube-auth">从哪里读取 Cookie</label>
       <select id="retry-youtube-auth" name="youtube_auth">
         ${option('chrome', 'Google Chrome（自动读取登录状态）')}
@@ -2074,11 +2266,64 @@ function renderYoutubeRecovery(job) {
   </section>`;
 }
 
+function renderTaskPerformanceControls(options) {
+  const values = { ...USER_SETTINGS_DEFAULTS, ...userSettings, ...options };
+  return `<fieldset class="performance-options"><legend>速度与分段设置</legend>
+    <label>翻译并发<input name="translation_parallelism" type="number" min="1" max="8" value="${escapeHtml(values.translation_parallelism)}"></label>
+    <label>下载片段并发<input name="fragment_concurrency" type="number" min="1" max="8" value="${escapeHtml(values.fragment_concurrency)}"></label>
+    <label class="setting-toggle"><span>按段处理并导出分P</span><input name="segment_pipeline" type="checkbox" role="switch" ${values.segment_pipeline ? 'checked' : ''}></label>
+    <label>每段目标时长（秒）<input name="segment_seconds" type="number" min="300" max="1800" value="${escapeHtml(values.segment_seconds)}"></label>
+    <label>单P体积上限（GB，十进制）<input name="max_part_gb" type="number" min="1" max="16" step="0.1" value="${escapeHtml(values.max_part_gb)}"></label>
+    <label>成片编码<select name="burn_profile"><option value="balanced" ${values.burn_profile === 'balanced' ? 'selected' : ''}>均衡</option><option value="fast" ${values.burn_profile === 'fast' ? 'selected' : ''}>更快（文件可能更大）</option></select></label>
+    <label class="setting-toggle"><span>尝试硬件解码</span><input name="hardware_decode" type="checkbox" role="switch" ${values.hardware_decode ? 'checked' : ''}></label>
+    <small>并发受供应商和机器限制；分段必审项通过后才生成，体积上限只在分段开启时生效。</small></fieldset>`;
+}
+
+function renderSegmentProgress(job) {
+  const items = job.exports?.processing_segments?.items || [];
+  if (!items.length) return '';
+  return `<div class="segment-progress">${items.map(part => {
+    const progress = Math.max(0, Math.min(100, Number(part.progress) || 0));
+    const label = part.review_required ? '等待审校' : ({completed: '已完成', running: '处理中', queued: '等待处理', failed: '处理失败', cancelled: '已取消'}[part.status] || '等待处理');
+    return `<p>第 ${escapeHtml(Number(part.index))} 段 · ${escapeHtml(label)} <progress max="100" value="${progress}"></progress></p>`;
+  }).join('')}</div>`;
+}
+
+function renderVideoParts(job) {
+  const exported = job.exports?.video_parts || {};
+  if (exported.current === false) return '';
+  const parts = (exported.parts || []).filter(part => part.current !== false
+    && (!part.status || part.status === 'completed') && part.artifact && job.artifacts?.[part.artifact]);
+  return parts.map((part, index) => `<a class="artifact video-part-download" href="/api/jobs/${encodeURIComponent(job.id)}/artifacts/${encodeURIComponent(part.artifact)}" download>分P ${index + 1} · ${escapeHtml(part.filename || part.artifact)}${part.size_bytes ? ` · ${(Number(part.size_bytes) / 1000000000).toFixed(2)} GB` : ''}</a>`).join('');
+}
+
+function renderPerformanceBreakdown(job) {
+  const summary = job.performance_breakdown;
+  if (!summary || !summary.stages) return '';
+  const rows = Object.values(summary.stages).map(row => {
+    const seconds = Number.isFinite(row.active_seconds) && row.active_seconds >= 0
+      ? `${row.active_seconds.toFixed(2)} 秒` : '未记录';
+    const incomplete = Math.max(0, Number(row.unfinished_count) || 0);
+    const failed = Math.max(0, Number(row.failed_count) || 0);
+    return `<tr><td>${escapeHtml(row.label || '')}</td><td>${seconds}</td><td>失败/取消 ${failed} · 未结束 ${incomplete}</td></tr>`;
+  }).join('');
+  return `<details class="performance-breakdown"><summary>查看分阶段耗时</summary>
+    <p class="form-note">当前轮次累计活动时间，各行有重叠，不可相加为交付总耗时。未记录不代表零耗时；最长步骤不等于关键路径。</p>
+    <p class="form-note">首份字幕到本次成片请求间隔：${Number.isFinite(summary.first_subtitle_to_current_burn_request_seconds) ? `${summary.first_subtitle_to_current_burn_request_seconds.toFixed(2)} 秒` : '未记录'}。含审校、素材和人工操作，不是纯审校耗时。</p>
+    ${summary.truncated ? '<p class="form-note">已达容量上限，记录不完整。</p>' : ''}
+    <table><thead><tr><th>步骤</th><th>活动时间</th><th>记录状态</th></tr></thead><tbody>${rows}</tbody></table></details>`;
+}
+
 function renderBurnedVideoExport(job, deliveryBlocked) {
-  if (job.status !== 'completed' || job.options?.dry_run) return '';
+  if (job.options?.dry_run) return '';
+  if (job.status !== 'completed') {
+    const segments = renderSegmentProgress(job);
+    const parts = renderVideoParts(job);
+    return segments || parts ? `<div class="burned-video-export"><b>分段进度</b>${segments}${parts}</div>` : '';
+  }
   const exportState = job.exports?.burned_video || {};
   const status = exportState.status || '';
-  const hasVideo = Boolean(job.inputs?.video || job.artifacts?.video);
+  const hasVideo = Boolean(job.inputs?.video || job.artifacts?.video || job.artifacts?.prepared_video);
   const hasArtifact = Boolean(job.artifacts?.['final.zh.burned.mp4']);
   deliveryBlocked = deliveryBlocked || job.burn_review_ready === false;
   const canGenerate = hasVideo && !deliveryBlocked && subtitleBurnCapability.available;
@@ -2093,7 +2338,7 @@ function renderBurnedVideoExport(job, deliveryBlocked) {
     const progress = Math.max(0, Math.min(100, Number(exportState.progress) || 0));
     body = `<div class="burned-video-progress"><progress max="100" value="${progress}"></progress><span>${status === 'queued' ? '等待生成' : `正在生成 ${progress}%`}</span></div>
       <button type="button" class="cancel-burned-video" data-job="${escapeHtml(job.id)}">取消生成</button>`;
-  } else if (status === 'pending' && job.burn_review_ready !== true) {
+  } else if (status === 'pending') {
     body = `<p class="form-note">${escapeHtml(message || '处理完必审风险后会自动生成带字幕视频')}</p>`;
   } else {
     const unavailable = !hasVideo
@@ -2106,8 +2351,8 @@ function renderBurnedVideoExport(job, deliveryBlocked) {
       <button type="button" class="generate-burned-video" data-job="${escapeHtml(job.id)}" ${canGenerate && !deliveryRequests.has(job.id) ? '' : 'disabled'}>${status === 'failed' || status === 'cancelled' ? '重新生成交付文件' : '生成交付文件'}</button>`;
   }
   return `<div class="burned-video-export">
-    <div><b>黑框白字2 MP4</b><small>字幕可单独下载</small></div>
-    ${body}
+    <div><b>黑框白字2 MP4</b><small>字幕可单独下载</small>${deliveryTimingLabel(job) ? `<small class="delivery-timing">${escapeHtml(deliveryTimingLabel(job))}</small>` : ''}</div>
+    ${renderSegmentProgress(job)}${body}${renderVideoParts(job, deliveryBlocked)}${renderPerformanceBreakdown(job)}
   </div>`;
 }
 
@@ -2143,7 +2388,9 @@ function renderReviewDelivery() {
 function buildDetailContext(job) {
   const completedDryRun = job.status === 'completed' && Boolean(job.options?.dry_run);
   const logs = (job.logs || []).map(log => `<div class="${log.kind === 'error' ? 'error' : ''}">[${escapeHtml((log.at || '').slice(11, 19))}] ${escapeHtml(displayLogMessage(log.message))}</div>`).join('');
-  const artifactNames = Object.keys(job.artifacts || {});
+  const artifactNames = Object.keys(job.artifacts || {}).filter(name => name !== 'prepared_video'
+    && job.artifacts[name] !== job.artifacts.prepared_video
+    && !/[.]prepared-[0-9a-f]{32}.*[.]mp4$/i.test(String(job.artifacts[name])));
   const reviewedArtifact = !completedDryRun && artifactNames.includes('final.reviewed.zh.srt')
     ? 'final.reviewed.zh.srt'
     : '';
@@ -2154,7 +2401,7 @@ function buildDetailContext(job) {
   const unresolvedReviewCount = unresolvedReviewRequiredCount(job);
   const deliveryBlocked = job.status === 'completed' && !completedDryRun && unresolvedReviewCount > 0;
   const overviewLinkedArtifact = deliveryBlocked ? automaticArtifact : preferredArtifact;
-  const technicalArtifactNames = artifactNames.filter(name => !isDeliveryArtifact(name));
+  const technicalArtifactNames = artifactNames.filter(name => !isDeliveryArtifact(name) && name !== 'prepared_video');
   const technicalArtifacts = technicalArtifactNames.map(name => {
     const label = ARTIFACT_LABELS[name] || name;
     return `<a class="artifact" href="/api/jobs/${job.id}/artifacts/${encodeURIComponent(name)}" download title="${escapeHtml(name)}">${escapeHtml(label)}</a>`;
@@ -2179,10 +2426,13 @@ function buildDetailContext(job) {
   const presentation = taskPresentation(job);
   const activeStep = workflowPosition(job);
   const workflow = renderWorkflowView(job);
+  const needsSourceReview = job.source_preflight?.status === 'review_required';
 
   let action = "";
   if (job.status === "waiting_capcut") {
-    action = `${renderTranslationSettings(job)}
+    action = needsSourceReview
+      ? renderOptionalCapcutSource(job)
+      : `${renderTranslationSettings(job)}
       ${renderOptionalCapcutSource(job)}
       <button type="button" class="run-button continue-automatic-source" data-job="${job.id}"><span class="button-label">直接使用自动字幕继续</span><span aria-hidden="true">→</span></button>
       <p class="form-note" id="translate-note" aria-live="polite"></p>`;
@@ -2211,7 +2461,7 @@ function buildDetailContext(job) {
       : `<button type="button" class="retry-job" data-job="${job.id}" data-restart="false">继续失败批次</button>
          <button type="button" class="restart-job" data-job="${job.id}" data-restart="true">从头重跑</button>`;
     const retryConfig = downloadRetry ? '' : renderTranslationSettings(job);
-    jobActions = `${renderErrorBanner(job)}${retryConfig}${renderYoutubeRecovery(job)}${renderOptionalCapcutSource(job)}<div class="job-actions">${retryButtons} <button type="button" class="danger delete-job" data-job="${job.id}">删除任务</button></div>`;
+    jobActions = `${renderErrorBanner(job)}${retryConfig}${downloadRetry ? renderYoutubeRecovery(job) : ''}${renderOptionalCapcutSource(job)}<div class="job-actions">${retryButtons} <button type="button" class="danger delete-job" data-job="${job.id}">删除任务</button></div>`;
   } else if (completedDryRun) {
     jobActions = `${renderTranslationSettings(job)}
       <div class="job-actions">
@@ -2225,8 +2475,16 @@ function buildDetailContext(job) {
     jobActions = `<div class="job-actions"><button type="button" class="danger delete-job" data-job="${job.id}">删除任务</button></div>`;
   }
 
+  if ((job.status !== 'failed' || job.inputs?.primary_srt || job.inputs?.capcut_en)
+      && !['paused', 'cancelled'].includes(job.status) && isYoutubeAuthFailure(job)) {
+    jobActions += `${renderYoutubeRecovery(job)}<div class="job-actions"><button type="button" class="open-youtube-recovery" aria-expanded="false">更新认证并仅重试视频</button></div>`;
+  }
+  const rangeLabel = job.options?.clip_enabled
+    ? `${formatRangeTime(job.options.clip_start_ms)} → ${job.options.clip_end_ms == null ? '结尾' : formatRangeTime(job.options.clip_end_ms)}` : '完整视频';
   const configLine = `<dl class="job-config">
+    ${job.url ? `<div><dt>翻译范围</dt><dd>${escapeHtml(rangeLabel)}</dd></div>` : ''}
     <div><dt>当前模型</dt><dd>${escapeHtml(job.options?.model || userSettings.model || '尚未配置')}</dd></div>
+    ${job.exports?.source_video ? `<div><dt>视频下载</dt><dd>${escapeHtml(job.exports.source_video.message || job.exports.source_video.status)} ${['failed','cancelled'].includes(job.exports.source_video.status) ? `<button type="button" class="source-media-action" data-media-action="retry" data-job="${escapeHtml(job.id)}">重试视频</button>` : ['queued','running'].includes(job.exports.source_video.status) ? `<button type="button" class="source-media-action" data-media-action="cancel" data-job="${escapeHtml(job.id)}">停止视频下载</button>` : ''}</dd></div>` : ''}
     <div><dt>${job.url ? '视频清晰度' : '任务代次'}</dt><dd>${job.url ? escapeHtml(job.options?.video_quality === 'best' ? '最高可用' : `${job.options?.video_quality || '1080'}p`) : escapeHtml(job.generation ?? 0)}</dd></div>
   </dl>`;
   const metricsView = renderMetrics(job);
@@ -2242,7 +2500,7 @@ function buildDetailContext(job) {
   const jobSourceLabel = sourceLanguageLabel(jobSourceLanguage);
   let statusHint = `<p class="hint">中文只由当前配置的模型生成；剪映与 Whisper 只提供${jobSourceLabel}证据。</p>`;
   if (isYoutubeAuthFailure(job)) {
-    statusHint = `<p class="hint error-hint"><b>YouTube 要求确认登录：</b>当前网络出口已被限流，或者访客请求被判定为机器人。点击下方“更换 Cookie 并重试”，直接在本任务内更新认证。</p>`;
+    statusHint = `<p class="hint error-hint"><b>下载认证需要更新：</b>下载明确要求登录验证，或临时 Cookie 已销毁。展开认证入口，提交后在原任务继续；仅重试视频会保留字幕。</p>`;
   } else if (job.error) {
     statusHint = `<p class="hint error-hint"><b>处理失败：</b>${escapeHtml(job.error)}<br>检查上方配置后选择继续失败批次；若修改批次大小等关键参数，请从头重跑。</p>`;
   } else if (completedDryRun) {
@@ -2252,7 +2510,16 @@ function buildDetailContext(job) {
   } else if (job.status === 'completed') {
     statusHint = `<p class="hint success-hint"><b>菲比检查完毕！</b>必须处理的风险已经清零，现在可以下载可交付字幕。</p>`;
   } else if (job.status === 'waiting_capcut') {
-    statusHint = `<p class="hint">这是旧版等待任务；可直接使用已下载的自动字幕继续，也可补充剪映字幕。</p>`;
+    const boundary = job.source_preflight?.boundary;
+    if (boundary) {
+      const audit = job.artifacts?.source_boundary_audit && boundary.binding_verified
+        ? ` <a class="artifact" href="/api/jobs/${escapeHtml(job.id)}/artifacts/source_boundary_audit" download>下载裁切边界核对报告</a>` : '';
+      statusHint = `<p class="hint warning-hint">请对照视频核对裁切点的对白，上传保留原视频时间轴的源语言 SRT。${audit}</p>`;
+    } else if (needsSourceReview) {
+      statusHint = `<p class="hint warning-hint">原始字幕有冲突，请上传已核对的源语言 SRT。</p>`;
+    } else {
+      statusHint = `<p class="hint">这是旧版等待任务；可直接使用已下载的自动字幕继续，也可补充剪映字幕。</p>`;
+    }
   } else if (job.status === 'ready_for_translation') {
     statusHint = `<p class="hint">素材已就绪，确认当前模型后即可开始翻译。</p>`;
   }
@@ -2266,7 +2533,6 @@ function buildDetailContext(job) {
     logs,
     artifactNames,
     overviewLinkedArtifact,
-    previewArtifact: overviewLinkedArtifact,
     deliveryArtifacts,
     technicalArtifactNames,
     technicalArtifacts,
@@ -2287,6 +2553,7 @@ function buildDetailContext(job) {
 }
 
 function bindOverviewTabInteractions(root) {
+  root.querySelector('.task-evidence-form')?.addEventListener('submit', uploadTaskEvidence);
   root.querySelector(".capcut-form")?.addEventListener("submit", uploadCapcut);
   root.querySelector(".open-capcut-app")?.addEventListener("click", openCapcutApp);
   root.querySelector(".optional-capcut-toggle")?.addEventListener("change", event => {
@@ -2336,42 +2603,9 @@ function bindFilesTabInteractions(root) {
   root.querySelector('.organize-technical')?.addEventListener('click', organizeSelectedJob);
 }
 
-async function loadSubtitlePreview(slot, job, name) {
-  if (!slot || !name) return;
-  const key = `${job.id}/${name}/${job.updated_at || ''}`;
-  slot.dataset.previewKey = key;
-  let preview = subtitlePreviewCache.get(key);
-  if (!preview) {
-    try {
-      preview = await api(`/api/jobs/${job.id}/subtitle-preview/${encodeURIComponent(name)}`);
-      subtitlePreviewCache.set(key, preview);
-      if (subtitlePreviewCache.size > 30) subtitlePreviewCache.delete(subtitlePreviewCache.keys().next().value);
-    } catch (error) {
-      if (slot.isConnected && slot.dataset.previewKey === key) {
-        slot.innerHTML = '<p class="subtitle-preview-note">预览暂不可用；可下载完整 SRT 字幕。</p>';
-      }
-      return;
-    }
-  }
-  if (!slot.isConnected || slot.dataset.previewKey !== key) return;
-  const cues = Array.isArray(preview.cues) ? preview.cues : [];
-  slot.innerHTML = cues.length
-    ? `<ol class="subtitle-preview-list">${cues.map(cue => `<li><time>${escapeHtml(cue.start)}</time><span>${escapeHtml(cue.text).replace(/\n/g, '<br>')}</span></li>`).join('')}</ol>
-       <p class="subtitle-preview-note">预览前 ${cues.length} / ${metricNumber(preview.total)} 条；下载获得完整字幕。</p>`
-    : '<p class="subtitle-preview-note">字幕暂无可预览的台词；可下载完整文件查看。</p>';
-}
-
 function renderOverviewTab(context) {
   const { job, presentation } = context;
   const panel = $('#detail-panel-overview');
-  const showCompletedDelivery = job.status === 'completed' && !context.completedDryRun;
-  const deliveryCard = `<section class="overview-download ${showCompletedDelivery ? 'completed-delivery' : ''}" aria-labelledby="overview-download-title">
-    <div class="section-title"><h3 id="overview-download-title">${showCompletedDelivery ? '中文字幕预览与下载' : '最终交付'}</h3><small>${unresolvedReviewRequiredCount(job) > 0 ? '自动版预览 · 尚未完成审校' : context.previewArtifact === 'final.reviewed.zh.srt' ? '已审校版本' : context.previewArtifact ? '自动生成版本' : '等待字幕'}</small></div>
-    ${context.primaryDownload}
-    ${context.previewArtifact ? `<div class="subtitle-preview" data-subtitle-preview><p class="subtitle-preview-note">正在读取译文预览…</p></div>` : ''}
-    ${context.burnedVideoExport}
-    ${job.status === 'completed' ? `<button type="button" class="open-job-folder" data-job="${escapeHtml(job.id)}">打开任务目录</button>` : ''}
-  </section>`;
   panel.innerHTML = `<div class="detail-heading">
     <div>
       <p class="eyebrow task-kicker">TASK / ${escapeHtml(jobTitle(job))} / ${escapeHtml(job.id)}</p>
@@ -2380,7 +2614,6 @@ function renderOverviewTab(context) {
     </div>
     ${displayStatus(job.status)}
   </div>
-  ${showCompletedDelivery ? deliveryCard : ''}
   ${context.workflow}
   <section class="overview-phoebe-status" aria-label="菲比任务状态">
     <span data-overview-phoebe-icon aria-hidden="true">${escapeHtml(presentation.icon)}</span>
@@ -2389,12 +2622,53 @@ function renderOverviewTab(context) {
   ${context.statusHint}
   ${context.action}
   ${context.jobActions}
+  ${renderTaskEvidence(job)}
   <p class="form-note" id="job-action-note" aria-live="polite"></p>
-  ${showCompletedDelivery ? '' : deliveryCard}`;
+  <section class="overview-download" aria-labelledby="overview-download-title">
+    <div class="section-title"><h3 id="overview-download-title">最终交付</h3><small>主字幕下载</small></div>
+    ${context.primaryDownload}
+    ${context.burnedVideoExport}
+    ${job.status === 'completed' ? `<button type="button" class="open-job-folder" data-job="${escapeHtml(job.id)}">打开任务目录</button>` : ''}
+  </section>`;
   bindOverviewTabInteractions(panel);
-  if (showCompletedDelivery) {
-    loadSubtitlePreview(panel.querySelector('[data-subtitle-preview]'), job, context.previewArtifact);
-  }
+}
+
+function renderTaskEvidence(job) {
+  const summary = job.task_evidence_summary;
+  const editable = ['ready_for_translation', 'failed', 'paused'].includes(job.status)
+    && (job.inputs?.primary_srt || job.inputs?.capcut_en);
+  if (!summary && !editable) return '';
+  return `<details class="task-evidence-editor"><summary>本任务术语与原文证据</summary>
+    <p class="form-note">翻译前核对专名和听写疑点。每项须对应当前原句及资料出处；未确认项继续保留，原始字幕不覆盖。</p>
+    ${summary ? `<p>已确认术语 ${metricNumber(summary.confirmed_terms)} 项，待确认 ${metricNumber(summary.pending_terms)} 项，源文修正 ${metricNumber(summary.source_patches)} 项。</p>` : ''}
+    ${editable ? `<form class="task-evidence-form" data-job="${escapeHtml(job.id)}">
+      <label>导入已整理的任务证据包<input type="file" name="evidence_pack" accept=".json,application/json" required></label>
+      <button type="submit">核对并绑定本任务</button><small class="form-note">仅影响本任务，不写入全局词库或翻译记忆。证据变化后，受影响的翻译检查点会重新验证。</small>
+      <p class="form-note task-evidence-note" aria-live="polite"></p></form>` : ''}
+  </details>`;
+}
+
+async function uploadTaskEvidence(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const note = form.querySelector('.task-evidence-note');
+  const button = form.querySelector('button[type="submit"]');
+  const file = form.elements.evidence_pack.files[0];
+  if (!file) return;
+  button.disabled = true;
+  try {
+    if (file.size > 131072) throw new Error('任务证据包最多128KB');
+    let payload;
+    try { payload = JSON.parse(await file.text()); }
+    catch { throw new Error('证据包格式无效，请检查文件'); }
+    note.textContent = '正在核对原句与范围…';
+    const updated = await api(`/api/jobs/${encodeURIComponent(form.dataset.job)}/task-evidence`, {
+      method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+    });
+    if (selectedJob?.id === form.dataset.job) { selectedJob = updated; renderDetail(); }
+    await loadJobs();
+  } catch (error) { note.textContent = error.message; }
+  finally { button.disabled = false; }
 }
 
 function renderPipelineTab(context) {
@@ -2408,6 +2682,7 @@ function renderPipelineTab(context) {
   ${context.liveStatus}
   ${context.configLine}
   ${context.metricsView}
+  ${renderWorkerRuntime(job)}
   ${context.deliveryView}`;
   bindPipelineTabInteractions(panel);
 }
@@ -2430,8 +2705,12 @@ function renderFilesTab(context) {
     ? `<div class="file-primary-reference"><b>${escapeHtml(ARTIFACT_LABELS[context.overviewLinkedArtifact] || context.overviewLinkedArtifact)}</b><span>主下载位于 Overview，避免重复链接</span></div>`
     : '';
   const panel = $('#detail-panel-files');
+  const forecast = job.storage_preflight;
+  const storageNote = job.storage ? `<p class="form-note">任务目录：${escapeHtml(job.storage.location_label)} · 所在磁盘可用 ${job.storage.free_bytes == null ? '无法读取' : formatBytes(job.storage.free_bytes)} · 任务目录总配额 ${formatBytes(job.storage.limit_bytes)}</p>` : '';
+  const forecastNote = forecast ? `<p class="form-note">${forecast.stage === 'burn' ? '视频导出' : '素材下载'}空间预检：${forecast.status === 'blocked' ? '未通过' : forecast.estimate_type === 'unknown' ? '体积未知，运行时继续监测' : '已检查'}${forecast.additional_bytes == null ? '' : ` · 预计额外峰值 ${formatBytes(forecast.additional_bytes)}`}。预估会受码率和编码结果影响。</p>` : '';
   panel.innerHTML = `<section class="artifact-section" aria-labelledby="artifact-title">
     <div class="section-title"><h3 id="artifact-title">下载与存储</h3><small>${formatBytes(job.disk_bytes)} · ${context.artifactNames.length} 个文件</small></div>
+    ${storageNote}${forecastNote}
     ${preferredReference}
     <div class="artifact-list">${context.deliveryArtifacts || '<span class="artifact-empty">没有其他交付文件</span>'}</div>
     <div class="download-actions">
@@ -2449,17 +2728,50 @@ function renderFilesTab(context) {
 /* FE-P0-02：筛选与分页只有一套状态（#risk-filter + riskPage），
    详情 Risk 标签与独立 Review 视图共用；切换表面不再丢上下文。 */
 function currentRiskFilter() {
-  return $('#risk-filter')?.value ?? 'unresolved';
+  return $('#risk-filter')?.value || 'unresolved';
+}
+
+function currentRiskQuery() {
+  return String(typeof $ === 'function' ? ($('#risk-search')?.value || '') : '').trim().toLowerCase();
+}
+
+function matchesRiskQuery(item, query) {
+  if (!query) return true;
+  const normalized = query.startsWith('#') ? query.slice(1).trim() : query;
+  if (normalized && /^\d+$/.test(normalized) && String(item?.subtitle_id ?? '') === normalized) {
+    return true;
+  }
+  const reasons = Array.isArray(item?.reasons) ? item.reasons : [];
+  const labelFn = typeof riskReasonLabel === 'function' ? riskReasonLabel : (value => String(value || ''));
+  const haystack = [
+    item?.subtitle_id != null ? `#${item.subtitle_id}` : '',
+    item?.source_text,
+    item?.english,
+    item?.primary_evidence,
+    item?.secondary_evidence,
+    item?.translated,
+    item?.manual_text,
+    item?.round2_text,
+    ...reasons,
+    ...reasons.map(labelFn),
+  ].map(part => String(part || '').toLowerCase()).join('\n');
+  return haystack.includes(query);
 }
 
 function applyRiskFilter(items) {
   const filter = currentRiskFilter();
+  const query = typeof currentRiskQuery === 'function' ? currentRiskQuery() : '';
+  const rank = item => item.state === 'failed' ? 0 : item.review_required ? 1 : 2;
+  const ordered = items.slice().sort((left, right) => rank(left) - rank(right)
+    || (Number(right.score) || 0) - (Number(left.score) || 0));
+  let filtered = ordered;
   if (filter === 'unresolved') {
-    return items.filter(item => item.review_required
-      && ['pending', 'review', 'failed'].includes(item.state));
+    filtered = ordered.filter(item => ['pending', 'review', 'failed'].includes(item.state));
+  } else if (filter) {
+    filtered = ordered.filter(item => item.state === filter);
   }
-  if (filter) return items.filter(item => item.state === filter);
-  return items;
+  if (!query || typeof matchesRiskQuery !== 'function') return filtered;
+  return filtered.filter(item => matchesRiskQuery(item, query));
 }
 
 function detailRiskItems() {
@@ -2467,6 +2779,19 @@ function detailRiskItems() {
 }
 
 function bindDetailRiskTabInteractions(root) {
+  root.querySelector('[data-quality-followup]')?.addEventListener('click', async event => {
+    const jobId = selectedJob?.id;
+    if (!jobId) return;
+    const button = event.currentTarget;
+    setBusy(button, true, '正在整理…');
+    try {
+      const plan = await api(`/api/jobs/${encodeURIComponent(jobId)}/quality-followup`);
+      if (selectedJob?.id !== jobId) return;
+      const summary = root.querySelector('[data-quality-followup-summary]');
+      if (summary) summary.innerHTML = renderQualityFollowup(plan);
+    } catch (error) { showToast(error.message, 'error'); }
+    finally { setBusy(button, false); }
+  });
   const filter = root.querySelector('[data-detail-risk-filter]');
   filter?.addEventListener('change', async () => {
     if (!await confirmDiscardRiskEdit()) {
@@ -2521,6 +2846,9 @@ function bindDetailRiskTabInteractions(root) {
       } else if (!typing && event.key === '2' && card.querySelector('[data-use-round2="1"]')) {
         event.preventDefault();
         saveRiskCard(card, 'resolved', true);
+      } else if (!typing && (event.key === 'p' || event.key === 'P')) {
+        event.preventDefault();
+        playRiskClip(card);
       }
     });
   }
@@ -2530,6 +2858,7 @@ function renderDetailRiskTab({ error = '' } = {}) {
   const panel = $('#detail-panel-risk');
   if (!panel || !selectedJob) return;
   if (riskDirty && panel.querySelector('.risk')) return;
+  releaseAllRiskClips({ keepPrefetchJobId: selectedJob.id });
   if (error) {
     panel.innerHTML = `<div class="detail-risk-heading"><div><p class="eyebrow">RISK QUEUE</p><h2>风险审校</h2></div></div>
       <div class="empty error-state"><span class="empty-mark" aria-hidden="true">!</span><b>审校队列读取失败</b><small>${escapeHtml(error)}</small><button type="button" data-detail-risk-retry>重新读取审校队列</button></div>`;
@@ -2555,18 +2884,20 @@ function renderDetailRiskTab({ error = '' } = {}) {
   const option = (value, label) => `<option value="${value}" ${currentRiskFilter() === value ? 'selected' : ''}>${label}</option>`;
   const cards = visible.length
     ? visible.map(item => renderRiskCardMarkup(item, 'detail-risk')).join('')
-    : `<div class="empty"><span class="empty-mark" aria-hidden="true">✓</span><b>${currentRiskFilter() === 'unresolved' ? '没有必须人工处理的风险' : '没有符合筛选条件的风险项'}</b><small>${currentRiskFilter() === 'unresolved' ? '可以继续检查交付文件' : '尝试切换其他状态'}</small></div>`;
+    : `<div class="empty"><span class="empty-mark" aria-hidden="true">✓</span><b>${currentRiskFilter() === 'unresolved' ? '没有待处理风险' : '没有符合筛选条件的风险项'}</b><small>${currentRiskFilter() === 'unresolved' ? '可以继续检查交付文件' : '尝试切换其他状态'}</small></div>`;
 
   panel.innerHTML = `<div class="detail-risk-heading"><div><p class="eyebrow">RISK QUEUE</p><h2>风险审校</h2></div><small>与独立 Review 视图同步</small></div>
     <div class="detail-risk-toolbar">
       <label>风险状态<select data-detail-risk-filter autocomplete="off">
-        ${option('unresolved', '需要我处理')}${option('review', '待人工复核')}${option('pending', '待处理')}${option('resolved', '已修正')}${option('verified', '已确认')}${option('auto_resolved', '自动处理完成')}${option('advisory', '仅供参考')}${option('', '全部风险')}
+        ${option('unresolved', '待我处理')}${option('review', '待人工复核')}${option('pending', '待处理')}${option('resolved', '已修正')}${option('verified', '已确认')}${option('auto_resolved', '自动处理完成')}${option('advisory', '仅供参考')}${option('', '全部风险')}
       </select></label>
       <div><button type="button" class="icon-button" data-detail-risk-refresh aria-label="刷新风险">↻</button> <button type="button" data-open-review-view>打开独立审校视图</button></div>
     </div>
+    <div class="detail-risk-toolbar"><button type="button" data-quality-followup ${selectedJob.status !== 'completed' ? 'disabled' : ''}>整理AI批量复核与待来源项</button><small>按首译墙钟15%准备有限复核包，包含少量未报警抽检；此按钮只整理，不调用模型或修改字幕。</small></div>
+    <div data-quality-followup-summary aria-live="polite"></div>
     <div class="detail-risk-summary" aria-label="风险摘要">
-      <div><span>需要你处理</span><b>${metricNumber(unresolved)}</b></div><div><span>已自动处理</span><b>${metricNumber(automatic)}</b></div>
-      <div><span>仅供参考</span><b>${metricNumber(advisory)}</b></div><div><span>已人工完成</span><b>${metricNumber(humanDone)}</b></div>
+      <div><span>需核对信号</span><b>${metricNumber(unresolved)}</b></div><div><span>已自动处理</span><b>${metricNumber(automatic)}</b></div>
+      <div><span>仅供参考</span><b>${metricNumber(advisory)}</b></div><div><span>已确认或保存</span><b>${metricNumber(humanDone)}</b></div>
     </div>
     <div class="risk-list detail-risk-list" data-detail-risk-list aria-live="polite">${cards}</div>
     <nav class="detail-risk-pagination" aria-label="详情风险分页" ${pageCount <= 1 ? 'hidden' : ''}>
@@ -2615,6 +2946,15 @@ function metricNumber(value) {
   return Number.isFinite(number) ? new Intl.NumberFormat('zh-CN').format(number) : '—';
 }
 
+function renderQualityFollowup(plan) {
+  const groups = plan.source_groups || [];
+  const selected = plan.selected_ids || [];
+  const deferred = plan.deferred || [];
+  const budget = plan.budget || {};
+  const groupsView = groups.map(group => `<li>${escapeHtml(group.surface || '原文待核')}：${escapeHtml((group.occurrences || []).map(row => row.source_id).join('、'))}</li>`).join('');
+  return `<div class="form-note"><p>计划复核 ${selected.length} 条；本轮未复核 ${deferred.length} 条。预算 ${budget.allowed_seconds == null ? '未知' : escapeHtml(String(budget.allowed_seconds)) + ' 秒'}，仅为预计准入预算。尚未执行复核，未选字幕没有获得质量确认。</p>${groupsView ? `<details><summary>${groups.length} 组待来源词，可集中补依据</summary><ul>${groupsView}</ul><p>同字面词不代表身份相同；依据仍逐句绑定，不自动确认译名或解除风险。</p></details>` : ''}<p>可让已授权AI读取本任务 quality-followup 接口中的复核包，沿用最小修正、独立复核及批量保存流程。</p></div>`;
+}
+
 function metricPercent(value) {
   const number = Number(value);
   return Number.isFinite(number) ? `${(number * 100).toFixed(1)}%` : '—';
@@ -2624,6 +2964,24 @@ function metricSeconds(value) {
   const number = Number(value);
   if (!Number.isFinite(number) || number <= 0) return '—';
   return number >= 60 ? `${(number / 60).toFixed(1)} 分` : `${number.toFixed(1)} 秒`;
+}
+
+function observedNumber(value) {
+  return value == null ? '未报告' : metricNumber(value);
+}
+
+function observedSeconds(value) {
+  return value == null ? '未报告' : Number(value) === 0 ? '0 秒' : metricSeconds(value);
+}
+
+function renderWorkerRuntime(job) {
+  const entries = Object.entries(job.worker_runtime || {});
+  if (!entries.length) return '';
+  const labels = {download: '素材准备', pipeline: '字幕翻译', burn: '字幕视频', source_video: '视频下载'};
+  const states = {running: '运行中', finished: '已结束', cancelled: '已停止', error: '执行失败', interrupted: '重启中断'};
+  return `<details class="worker-runtime-view"><summary>后台执行情况</summary>
+    <p class="form-note">心跳表示本机监控仍在运行；翻译是否推进请看当前阶段进度。视频下载可单独重试。</p>
+    <dl>${entries.map(([kind, row]) => `<div><dt>${escapeHtml(labels[kind] || kind)}</dt><dd>${escapeHtml(states[row.state] || row.state)} · ${observedSeconds(row.wall_seconds)} · 最近心跳 ${escapeHtml(row.heartbeat_at || '未报告')}</dd></div>`).join('')}</dl></details>`;
 }
 
 function renderMetrics(job) {
@@ -2639,22 +2997,35 @@ function renderMetrics(job) {
   const pricingView = data => {
     const pricing = data.pricing || {};
     if (!pricing.estimable) {
-      return '<span class="metric-cost-unavailable" title="目前只按 DeepSeek 官方模型价格估算">暂不估算</span>';
+      return '<span class="metric-cost-unavailable" title="价格或完整用量未知；目前只按 DeepSeek 官方模型价格估算，未知不等于0元">费用未知（暂不估算）</span>';
     }
     const amount = Number(pricing.amount || 0);
-    const detail = `模型：${pricing.model || data.model || '未识别模型'}；输入 ¥${pricing.input_rate}/百万 Token，输出 ¥${pricing.output_rate}/百万 Token；按缓存未命中价估算，中转站实际账单可能不同`;
+    const detail = `模型：${pricing.model || data.model || '未识别模型'}；参考价格日期：${pricing.updated_at || '未记录'}；输入 ¥${pricing.input_rate}/百万 Token，输出 ¥${pricing.output_rate}/百万 Token；按缓存未命中价估算，中转站实际账单可能不同，不是实际账单`;
     return `<span class="metric-cost" title="${escapeHtml(detail)}">¥${amount.toFixed(amount < 0.01 ? 6 : 4)}</span>`;
   };
 
+  const requestDetails = data => {
+    const stats = data.request_stats;
+    if (!stats) return '';
+    return `<details class="request-observations"><summary>请求等待与实际用量</summary><dl>
+      <div><dt>实际发送 / 收到响应</dt><dd>${observedNumber(stats.transport_attempts)} / ${observedNumber(stats.response_count)}</dd></div>
+      <div><dt>首个 token 平均等待</dt><dd>${observedSeconds(stats.mean_first_token_seconds)}</dd></div>
+      <div><dt>最长响应间隔</dt><dd>${observedSeconds(stats.max_idle_seconds)}</dd></div>
+      <div><dt>排队等待</dt><dd>${observedSeconds(stats.coordinator_wait_seconds)}</dd></div>
+      <div><dt>重试等待</dt><dd>${observedSeconds(stats.retry_wait_seconds)}</dd></div>
+      <div><dt>推理 / 缓存 token</dt><dd>${observedNumber(stats.reasoning_tokens)} / ${observedNumber(stats.cached_tokens)}</dd></div>
+    </dl>${stats.usage_incomplete ? '<p class="form-note">部分请求或历史批次未报告用量，完整用量未知；等待时间已经包含在请求耗时中。</p>' : ''}</details>`;
+  };
   const stageCard = (label, data, accent) => `<article class="metric-stage ${accent}">
     <div class="metric-stage-head"><span>${label}</span><b>${metricNumber(data.successful_batches)} / ${metricNumber(data.batch_count)} 批</b></div>
-    <div class="metric-token"><strong>${metricNumber(data.tokens_in)}</strong><span>IN</span><i>→</i><strong>${metricNumber(data.tokens_out)}</strong><span>OUT</span></div>
+    <div class="metric-token"><strong>${data.request_stats ? observedNumber(data.request_stats.tokens_in) : metricNumber(data.tokens_in)}</strong><span>IN</span><i>→</i><strong>${data.request_stats ? observedNumber(data.request_stats.tokens_out) : metricNumber(data.tokens_out)}</strong><span>OUT</span></div>
     <dl>
       <div><dt>墙钟耗时</dt><dd>${metricSeconds(data.wall_seconds || data.elapsed_seconds)}</dd></div>
       <div><dt>API 尝试</dt><dd>${metricNumber(data.response_attempts || data.attempts)}</dd></div>
       <div><dt>平均术语</dt><dd>${Number(data.average_glossary_terms || 0).toFixed(1)}</dd></div>
       <div><dt>官方价估算</dt><dd>${pricingView(data)}</dd></div>
     </dl>
+    ${requestDetails(data)}
   </article>`;
 
   const sourceRows = Object.entries(sources).map(([name, source]) => {
@@ -2682,7 +3053,7 @@ function renderMetrics(job) {
     <div class="section-title metric-title"><h3 id="metrics-title">成本与质量仪表</h3><small>每次完成后固化</small></div>
     ${stageCards ? `<div class="metric-stage-grid">${stageCards}</div>` : ''}
     ${qualityView}
-    ${sourceRows ? `<div class="source-scores"><span class="source-scores-label">英文源质量</span>${sourceRows}</div>` : ''}
+    ${sourceRows ? `<div class="source-scores"><span class="source-scores-label">源字幕质量</span>${sourceRows}</div>` : ''}
   </section>`;
 }
 
@@ -2758,6 +3129,7 @@ function setActiveRisk(card) {
   card.classList.add('is-active');
   card.setAttribute('aria-current', 'true');
   activeRiskKeys[surfaceKey] = card.dataset.key || '';
+  prefetchRiskClipAround(card);
 }
 
 async function saveRiskCard(card, action, useRound2 = false) {
@@ -2807,7 +3179,11 @@ async function saveRiskCard(card, action, useRound2 = false) {
     const refreshedSurface = fromDetailTab ? $('[data-detail-risk-list]') : $('#risk-list');
     const refreshedCard = refreshedSurface?.querySelector(`.risk[data-key="${CSS.escape(item.key)}"]`)
       || refreshedSurface?.querySelector('.risk');
-    refreshedCard?.querySelector('textarea')?.focus();
+    if (refreshedCard) {
+      setActiveRisk(refreshedCard);
+      refreshedCard.focus();
+      refreshedCard.scrollIntoView?.({ block: 'nearest' });
+    }
     return true;
   } catch (error) {
     feedback.textContent = error.message;
@@ -2819,11 +3195,206 @@ async function saveRiskCard(card, action, useRound2 = false) {
   }
 }
 
+function parseSrtTimestampMs(value) {
+  const match = String(value || '').trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
+  if (!match) return null;
+  const [, h, m, s, msRaw] = match;
+  const ms = Number(msRaw.padEnd(3, '0'));
+  return ((Number(h) * 3600 + Number(m) * 60 + Number(s)) * 1000) + ms;
+}
+
+function riskClipPath(card, job = selectedJob) {
+  if (!job?.id || !card || !(job.artifacts?.video || job.artifacts?.prepared_video)) return '';
+  const startMs = parseSrtTimestampMs(card.dataset?.start);
+  const endMs = parseSrtTimestampMs(card.dataset?.end);
+  if (startMs === null || endMs === null || endMs <= startMs) return '';
+  const padStart = Math.max(0, startMs - 500);
+  const padEnd = Math.min(padStart + 30000, Math.max(padStart + 1000, endMs + 500));
+  return `/api/jobs/${encodeURIComponent(job.id)}/media-clip?start_ms=${padStart}&end_ms=${padEnd}`;
+}
+
+function clearRiskClipPrefetch(keepJobId = '') {
+  const keepPrefix = keepJobId ? `/api/jobs/${encodeURIComponent(keepJobId)}/media-clip?` : '';
+  for (const [path, entry] of [...riskClipPrefetchCache.entries()]) {
+    if (keepPrefix && path.startsWith(keepPrefix)) continue;
+    entry.controller?.abort();
+    riskClipPrefetchCache.delete(path);
+  }
+}
+
+function prefetchRiskClipCard(card) {
+  if (!card || localSessionExpired || typeof fetchMediaClip !== 'function') return;
+  if (!card.querySelector?.('.risk-clip-slot')) return;
+  const path = riskClipPath(card);
+  if (!path || riskClipPrefetchCache.has(path)) return;
+  while (riskClipPrefetchCache.size >= RISK_CLIP_PREFETCH_MAX) {
+    const oldestKey = riskClipPrefetchCache.keys().next().value;
+    const oldest = riskClipPrefetchCache.get(oldestKey);
+    oldest?.controller?.abort();
+    riskClipPrefetchCache.delete(oldestKey);
+  }
+  const controller = new AbortController();
+  const entry = { controller, blob: null, promise: null };
+  entry.promise = fetchMediaClip(path, { signal: controller.signal }).then(blob => {
+    if (riskClipPrefetchCache.get(path) === entry) entry.blob = blob;
+    return blob;
+  }).catch(() => {
+    if (riskClipPrefetchCache.get(path) === entry) riskClipPrefetchCache.delete(path);
+    return null;
+  });
+  riskClipPrefetchCache.set(path, entry);
+}
+
+function prefetchRiskClipAround(card) {
+  if (!card || localSessionExpired || !selectedJob) return;
+  if (!(selectedJob.artifacts?.video || selectedJob.artifacts?.prepared_video)) return;
+  const surface = card.closest?.('.risk-list');
+  const cards = surface ? [...surface.querySelectorAll('.risk')] : [card];
+  const idx = cards.indexOf(card);
+  prefetchRiskClipCard(card);
+  if (idx >= 0 && idx + 1 < cards.length) prefetchRiskClipCard(cards[idx + 1]);
+}
+
+function syncRiskClipSubtitleOverlay(card) {
+  const overlay = card?.querySelector?.('.risk-clip-subtitle');
+  if (!overlay) return;
+  const text = String(card.querySelector?.('textarea')?.value || '').trim();
+  overlay.textContent = text;
+  overlay.hidden = !text;
+}
+
+function releaseRiskClip(card) {
+  const entry = riskClipResources.get(card);
+  if (!entry) return;
+  entry.controller?.abort();
+  if (entry.url) URL.revokeObjectURL(entry.url);
+  riskClipResources.delete(card);
+}
+
+function releaseAllRiskClips({ keepPrefetchJobId = '' } = {}) {
+  for (const card of [...riskClipResources.keys()]) {
+    const video = card.querySelector('.risk-clip-slot video');
+    if (video) { try { video.pause(); } catch (_) {} video.removeAttribute('src'); video.load?.(); }
+    releaseRiskClip(card);
+  }
+  clearRiskClipPrefetch(keepPrefetchJobId);
+}
+
+async function playRiskClip(card) {
+  if (!selectedJob || !card) return;
+  const slot = card.querySelector('.risk-clip-slot');
+  const button = card.querySelector('[data-preview-clip="1"]');
+  if (!slot) {
+    showToast('当前任务没有本地源视频，无法预览片段', 'error');
+    return;
+  }
+  const existingVideo = slot.querySelector('video');
+  if (existingVideo && !slot.hidden) {
+    if (!existingVideo.paused) {
+      existingVideo.pause();
+    } else {
+      document.querySelectorAll('.risk-clip-slot video').forEach(v => { if (v !== existingVideo) v.pause(); });
+      existingVideo.playbackRate = riskClipPlaybackRate;
+      existingVideo.loop = riskClipLoop;
+      existingVideo.currentTime = 0;
+      existingVideo.play?.().catch(() => {});
+    }
+    return;
+  }
+  const path = riskClipPath(card);
+  if (!path) {
+    showToast('当前字幕时间轴无效，无法预览片段', 'error');
+    return;
+  }
+  document.querySelectorAll('.risk-clip-slot video').forEach(v => { try { v.pause(); } catch (_) {} });
+  releaseRiskClip(card);
+  const controller = new AbortController();
+  const state = { controller, url: '' };
+  riskClipResources.set(card, state);
+  const originalLabel = button ? button.textContent : '';
+  const prefetched = riskClipPrefetchCache.get(path);
+  const needWait = !(prefetched && prefetched.blob);
+  if (button && needWait) { button.disabled = true; button.textContent = '加载片段…'; }
+  try {
+    let blob = prefetched?.blob || null;
+    if (!blob && prefetched?.promise) {
+      blob = await prefetched.promise;
+    }
+    if (!blob) {
+      blob = await fetchMediaClip(path, { signal: controller.signal });
+      if (riskClipPrefetchCache.size >= RISK_CLIP_PREFETCH_MAX) {
+        const oldestKey = riskClipPrefetchCache.keys().next().value;
+        riskClipPrefetchCache.get(oldestKey)?.controller?.abort();
+        riskClipPrefetchCache.delete(oldestKey);
+      }
+      riskClipPrefetchCache.set(path, { controller: null, blob, promise: Promise.resolve(blob) });
+    }
+    if (riskClipResources.get(card) !== state || !card.isConnected) return;
+    state.url = URL.createObjectURL(blob);
+    const isSlow = riskClipPlaybackRate < 1;
+    slot.innerHTML = `<div class="risk-clip-player">
+      <div class="risk-clip-stage">
+        <video controls autoplay playsinline preload="auto"></video>
+        <div class="risk-clip-subtitle" aria-live="off"></div>
+      </div>
+      <div class="risk-clip-controls">
+        <button type="button" class="risk-clip-toggle${isSlow ? ' is-active' : ''}" data-clip-speed="1" aria-pressed="${isSlow ? 'true' : 'false'}" title="切换 0.75× 慢速听辨">0.75× 慢速</button>
+        <button type="button" class="risk-clip-toggle${riskClipLoop ? ' is-active' : ''}" data-clip-loop="1" aria-pressed="${riskClipLoop ? 'true' : 'false'}" title="单句循环播放">循环</button>
+        <button type="button" class="risk-clip-close" aria-label="关闭预览" title="关闭预览">×</button>
+      </div>
+    </div>`;
+    const video = slot.querySelector('video');
+    video.loop = riskClipLoop;
+    video.playbackRate = riskClipPlaybackRate;
+    video.addEventListener?.('loadedmetadata', () => {
+      video.playbackRate = riskClipPlaybackRate;
+      video.loop = riskClipLoop;
+    });
+    video.src = state.url;
+    syncRiskClipSubtitleOverlay(card);
+    slot.hidden = false;
+    const speedBtn = slot.querySelector('[data-clip-speed="1"]');
+    const loopBtn = slot.querySelector('[data-clip-loop="1"]');
+    speedBtn.onclick = () => {
+      riskClipPlaybackRate = riskClipPlaybackRate < 1 ? 1 : 0.75;
+      const slowNow = riskClipPlaybackRate < 1;
+      video.playbackRate = riskClipPlaybackRate;
+      speedBtn.classList.toggle('is-active', slowNow);
+      speedBtn.setAttribute('aria-pressed', slowNow ? 'true' : 'false');
+    };
+    loopBtn.onclick = () => {
+      riskClipLoop = !riskClipLoop;
+      video.loop = riskClipLoop;
+      loopBtn.classList.toggle('is-active', riskClipLoop);
+      loopBtn.setAttribute('aria-pressed', riskClipLoop ? 'true' : 'false');
+    };
+    slot.querySelector('.risk-clip-close').onclick = () => {
+      try { video.pause(); } catch (_) {}
+      video.removeAttribute('src');
+      video.load?.();
+      slot.hidden = true;
+      slot.innerHTML = '';
+      releaseRiskClip(card);
+    };
+    prefetchRiskClipAround(card);
+  } catch (error) {
+    if (error?.name !== 'AbortError') showToast(error.message || '片段预览加载失败', 'error');
+    releaseRiskClip(card);
+  } finally {
+    if (button && card.isConnected) {
+      button.disabled = false;
+      button.textContent = originalLabel || '▶ 听原声';
+    }
+  }
+}
+
 function renderRiskCardMarkup(item, idPrefix = 'risk') {
+  const hasSourceVideo = Boolean(selectedJob?.artifacts?.video || selectedJob?.artifacts?.prepared_video);
   const stateLabel = RISK_STATE_LABELS[item.state] || item.state;
   const reasons = (item.reasons || []).map(riskReasonLabel).join('、') || '需人工确认';
   const hasRound2 = Boolean(item.round2_text && String(item.round2_text).trim());
-  const canGenerateRound2 = !hasRound2 && item.automatic_state === 'on_demand';
+  const canGenerateRound2 = !hasRound2 && item.review_route !== 'source_evidence_needed' &&
+    (item.automatic_state === 'on_demand' || item.review_route === 'diagnostic_only');
   const hasTranslated = Boolean(item.translated && String(item.translated).trim());
   const sourceLanguage = item.source_language || selectedJob?.options?.source_language || 'en';
   const sourceLabel = sourceLanguageLabel(sourceLanguage);
@@ -2833,6 +3404,32 @@ function renderRiskCardMarkup(item, idPrefix = 'risk') {
   const hasWhisper = Boolean(String(secondaryEvidence).trim());
   const initialText = item.manual_text || (hasTranslated ? item.translated : (hasRound2 ? item.round2_text : ''));
   const evidenceParts = [];
+  const canonicalSource = String(item.source_text ?? item.english ?? '');
+  if (item.application_policy) {
+    const policyMessage = item.review_route === 'source_evidence_needed'
+      ? '原文依据不足，先确认原文；重复二审不能补出缺失的事实。'
+      : item.accepted && item.decision_origin === 'deterministic_evidence'
+      ? '已按逐字证据修正；其余句义仍需核对。'
+      : '语义改写仅供比较，未自动覆盖首轮。需要时可按需生成建议。';
+    evidenceParts.push(`<div class="evidence-row"><span class="evidence-label">复核状态</span><span class="evidence-text">${escapeHtml(policyMessage)}</span></div>`);
+  }
+  for (const [label, neighbor] of [['前句', item.neighbor_before], ['后句', item.neighbor_after]]) {
+    if (!neighbor || typeof neighbor.source_text !== 'string') continue;
+    evidenceParts.push(`<div class="evidence-row"><span class="evidence-label">${label}（只读）</span><span class="evidence-text">${escapeHtml(neighbor.source_text)}<br>${escapeHtml(neighbor.round1_chinese || '')}</span></div>`);
+  }
+  for (const signal of (Array.isArray(item.semantic_evidence) ? item.semantic_evidence : []).slice(0, 6)) {
+    if (typeof signal?.source_span !== 'string' || !signal.source_span || !canonicalSource.includes(signal.source_span)) continue;
+    evidenceParts.push(`<div class="evidence-row"><span class="evidence-label">原文证据片段</span><span class="evidence-text">${escapeHtml(signal.source_span)} — ${escapeHtml(signal.explanation || '')}</span></div>`);
+  }
+  for (const fact of (Array.isArray(item.context_evidence?.supported) ? item.context_evidence.supported : []).slice(0, 6)) {
+    if (typeof fact.source_span !== 'string' || !fact.source_span || !Number.isInteger(fact.source_id)) continue;
+    evidenceParts.push(`<div class="evidence-row"><span class="evidence-label">上下文原文 [${fact.source_id}]</span><span class="evidence-text">${escapeHtml(fact.source_span)}</span></div>`);
+  }
+  const reviewErrors = item.round2_errors ?? item.errors;
+  for (const error of (Array.isArray(reviewErrors) ? reviewErrors : []).slice(0, 8)) {
+    if (typeof error?.source_span !== 'string' || !error.source_span || !canonicalSource.includes(error.source_span)) continue;
+    evidenceParts.push(`<div class="evidence-row"><span class="evidence-label">复核局部修正建议</span><span class="evidence-text">${escapeHtml(error.type || '')} / ${escapeHtml(error.severity || '')}：原文 ${escapeHtml(error.source_span)}；${escapeHtml(error.translation_span || '')} → ${escapeHtml(error.replacement || '')}</span></div>`);
+  }
   if (hasCapcut) evidenceParts.push(`<div class="evidence-row"><span class="evidence-label">主要${sourceLabel}证据</span><span class="evidence-text">${escapeHtml(primaryEvidence)}</span></div>`);
   if (hasWhisper) evidenceParts.push(`<div class="evidence-row"><span class="evidence-label">辅助${sourceLabel}证据</span><span class="evidence-text">${escapeHtml(secondaryEvidence)}</span></div>`);
   if (hasTranslated && hasRound2) {
@@ -2863,21 +3460,22 @@ function renderRiskCardMarkup(item, idPrefix = 'risk') {
       <textarea id="${editorId}" name="manual_text" autocomplete="off" placeholder="输入修正后的中文译文…">${escapeHtml(initialText)}</textarea></div>
     <div class="memory-controls">
       <label class="memory-approval"><input type="checkbox" data-memory-approve>
-        <span>以后遇到完全相同的英文时，优先沿用这版</span></label>
+        <span>批准为同游戏、同语言的相关句翻译参考</span></label>
       <label class="memory-error-label">修改类型
         <select data-memory-error-type>
           <option value="人名">人名</option><option value="术语">术语</option>
           <option value="漏译">漏译</option><option value="指代/上下文">指代/上下文</option>
           <option value="语气/表达">语气/表达</option><option value="其他" selected>其他</option>
         </select></label>
-      <small>不勾选也会保存为个人修改记录，但不会影响以后任务。</small>
+      <small>勾选后原文与改译可能随相关句发送给模型；不勾选仍保存修改记录，不用于后续翻译参考。</small>
     </div>
     <div class="risk-actions">
       <button type="button" class="fix" data-action="resolved">保存（Enter）</button>
       <button type="button" data-action="verified" title="快捷键 1">用 Round 1</button>
       ${hasRound2 ? '<button type="button" data-action="resolved" data-use-round2="1" title="快捷键 2">用 Round 2</button>' : ''}
+      ${hasSourceVideo ? '<button type="button" class="clip-preview-btn" data-preview-clip="1" title="快捷键 P">▶ 听原声</button>' : ''}
       ${canGenerateRound2 ? '<button type="button" data-generate-round2="1">生成 Round 2 建议</button>' : ''}
-    </div><p class="risk-note" aria-live="polite"></p></article>`;
+    </div>${hasSourceVideo ? '<div class="risk-clip-slot" hidden></div>' : ''}<p class="risk-note" aria-live="polite"></p></article>`;
 }
 
 function bindRiskCards(target) {
@@ -2903,6 +3501,7 @@ function bindRiskCards(target) {
     card.querySelector('textarea')?.addEventListener('input', () => {
       setActiveRisk(card);
       riskDirty = true;
+      syncRiskClipSubtitleOverlay(card);
     });
     card.querySelectorAll('[data-memory-approve], [data-memory-error-type]').forEach(control => {
       control.addEventListener('change', () => {
@@ -2918,6 +3517,10 @@ function bindRiskCards(target) {
       const item = allRiskItems.find(entry => entry.key === card.dataset.key)
         || riskItems.find(entry => entry.key === card.dataset.key);
       if (!item) return;
+      if (button.dataset.previewClip === '1') {
+        await playRiskClip(card);
+        return;
+      }
       if (button.dataset.generateRound2 === '1') {
         const payload = new FormData();
         try {
@@ -2937,6 +3540,7 @@ function bindRiskCards(target) {
 }
 
 function renderRiskPage() {
+  releaseAllRiskClips({ keepPrefetchJobId: selectedJob?.id || '' });
   renderReviewDelivery();
   const target = $('#risk-list');
   const pageCount = Math.max(1, Math.ceil(riskItems.length / RISK_PAGE_SIZE));
@@ -2946,10 +3550,18 @@ function renderRiskPage() {
   const filter = $('#risk-filter').value;
   $('#bulk-recommended').disabled = !riskItems.length;
   $('#bulk-verify').disabled = !riskItems.length;
+  updateBulkReplacePreview();
   if (!visible.length) {
-    target.innerHTML = `<div class="empty"><span class="empty-mark" aria-hidden="true">✓</span>
-      <b>${filter === 'unresolved' ? '没有必须人工处理的风险' : '没有符合筛选条件的风险项'}</b>
-      <small>${filter === 'unresolved' ? '可以下载可交付中文字幕；其他状态可在筛选中查看' : '尝试切换其他状态'}</small></div>`;
+    const query = String($('#risk-search')?.value || '').trim();
+    if (query) {
+      target.innerHTML = `<div class="empty"><span class="empty-mark" aria-hidden="true">⌕</span>
+        <b>没有匹配“${escapeHtml(query)}”的风险项</b>
+        <small>清空搜索关键词或切换其他风险状态查看</small></div>`;
+    } else {
+      target.innerHTML = `<div class="empty"><span class="empty-mark" aria-hidden="true">✓</span>
+        <b>${filter === 'unresolved' ? '没有待处理风险' : '没有符合筛选条件的风险项'}</b>
+        <small>${filter === 'unresolved' ? '可以下载已审校中文字幕' : '尝试切换其他状态'}</small></div>`;
+    }
     $('#risk-pagination').hidden = true;
     return;
   }
@@ -2959,7 +3571,7 @@ function renderRiskPage() {
   $('#risk-next').disabled = riskPage >= pageCount;
   $('#risk-pagination').hidden = pageCount <= 1;
   syncUrl({
-    riskFilter: currentRiskFilter(),
+    riskFilter: $('#risk-filter')?.value || 'unresolved',
     page: riskPage,
   });
   bindRiskCards(target);
@@ -2997,14 +3609,19 @@ function renderReviewTaskContext() {
     ? `/api/jobs/${current.id}/artifacts/thumbnail`
     : '';
   if (thumbnail) {
-    const image = document.createElement('img');
-    image.src = thumbnail;
-    image.alt = '';
-    image.width = 80;
-    image.height = 45;
-    cover.replaceChildren(image);
+    if (cover.querySelector('img')?.dataset.thumbnail !== thumbnail) {
+      cover.querySelectorAll('img').forEach(releaseThumbnail);
+      const image = document.createElement('img');
+      image.dataset.thumbnail = thumbnail;
+      image.alt = '';
+      image.width = 80;
+      image.height = 45;
+      cover.replaceChildren(image);
+    }
     cover.classList.add('has-cover');
+    hydrateThumbnails(cover);
   } else {
+    cover.querySelectorAll('img').forEach(releaseThumbnail);
     cover.textContent = '审';
     cover.classList.remove('has-cover');
   }
@@ -3028,6 +3645,9 @@ async function loadRisks({ preservePage = false } = {}) {
     allRiskItems = [];
     riskItems = [];
     risksLoadedJobId = '';
+    if ($('#risk-search')) $('#risk-search').value = '';
+    resetBulkReplaceControls();
+    updateBulkReplacePreview();
     renderReviewDelivery();
     renderReviewTaskContext();
     $('#risk-summary').innerHTML = '';
@@ -3037,6 +3657,10 @@ async function loadRisks({ preservePage = false } = {}) {
     return;
   }
   const requestedJobId = selectedJob.id;
+  if (risksLoadedJobId && risksLoadedJobId !== requestedJobId) {
+    if ($('#risk-search')) $('#risk-search').value = '';
+    resetBulkReplaceControls();
+  }
   target.setAttribute('aria-busy', 'true');
   if (!allRiskItems.length) {
     target.innerHTML = `<div class="loading-state" role="status">
@@ -3065,10 +3689,10 @@ async function loadRisks({ preservePage = false } = {}) {
       ['resolved', 'verified'].includes(item.state)
     ).length;
     $('#risk-summary').innerHTML = `
-      <div class="${unresolvedRequired ? 'attention' : 'clear'}"><span>需要你处理</span><b>${metricNumber(unresolvedRequired)}</b></div>
+      <div class="${unresolvedRequired ? 'attention' : 'clear'}"><span>需核对信号</span><b>${metricNumber(unresolvedRequired)}</b></div>
       <div><span>已自动处理</span><b>${metricNumber(automatic)}</b></div>
       <div><span>仅供参考（不阻塞）</span><b>${metricNumber(advisory)}</b></div>
-      <div><span>已人工完成</span><b>${metricNumber(humanDone)}</b></div>`;
+      <div><span>已确认或保存</span><b>${metricNumber(humanDone)}</b></div>`;
     const navCount = $('#risk-nav-count');
     navCount.textContent = metricNumber(unresolvedRequired);
     navCount.hidden = unresolvedRequired === 0;
@@ -3084,7 +3708,7 @@ async function loadRisks({ preservePage = false } = {}) {
     renderRiskPage();
     renderDetailRiskTab();
     syncUrl({
-      riskFilter: currentRiskFilter(),
+      riskFilter: $('#risk-filter')?.value || 'unresolved',
       page: riskPage,
     });
   } catch (error) {
@@ -3181,17 +3805,27 @@ $('#url-form').addEventListener('submit', async event => {
   note.textContent = '正在创建下载任务…';
   const enteredKey = String(event.target.elements.api_key?.value || '').trim();
   if (!userSettings.api_key_configured && !enteredKey) {
-    note.textContent = '请先输入 API Key，并选择保存方式';
+    note.textContent = '请先输入并安全保存 API Key';
     event.target.elements.api_key?.focus();
     setBusy(submit, false);
     return;
   }
   let form;
   try {
+    const rangeTime = value => {
+      const text = String(value || '').trim();
+      if (!text) return null;
+      const match = /^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?$/.exec(text);
+      if (!match || Number(match[3]) >= 60 || (match[1] !== undefined && Number(match[2]) >= 60)) throw new Error('起止时间请填写 HH:MM:SS 或 MM:SS');
+      return ((Number(match[1] || 0) * 60 + Number(match[2])) * 60 + Number(match[3])) * 1000 + Number((match[4] || '').padEnd(3, '0'));
+    };
+    const startMs = rangeTime(event.target.elements.clip_start.value) || 0;
+    const endMs = rangeTime(event.target.elements.clip_end.value);
+    if (endMs !== null && endMs <= startMs) throw new Error('结束时间须大于开始时间');
     await persistUserSettingsForm(event.target);
     form = new FormData(event.target);
     form.delete("api_key");
-    ["download_video", "download_subtitles", "download_thumbnail", "local_whisper"].forEach(key => {
+    ["download_video", "download_subtitles", "download_thumbnail", "local_whisper", "burn_after_translation", "segment_pipeline", "hardware_decode"].forEach(key => {
       if (!form.has(key)) form.set(key, "false");
     });
     saveFormMemory(event.target);
@@ -3426,8 +4060,8 @@ async function forceResetJob() {
 
 async function deleteJob() {
   if (!await confirmAction({
-    title: '删除任务及全部文件？',
-    message: '视频、字幕、Manifest、风险记录和人工修改都会永久删除，无法恢复。',
+    title: '删除任务目录？',
+    message: '将删除本任务目录中的视频、字幕、Manifest、风险记录与任务内人工修改。全局翻译记忆、其他任务快照及自行保存的备份不会清除。',
     confirmLabel: '永久删除',
     danger: true,
   })) return;
@@ -3508,7 +4142,9 @@ async function retryDownloadWithAuth(event) {
   setBusy(button, true, '正在更新 Cookie…');
   note.textContent = '正在保存新的认证信息并重新排队…';
   try {
-    await api(`/api/jobs/${jobId}/retry`, {
+    const endpoint = form.dataset.recoveryTarget === 'source-video'
+      ? `/api/jobs/${jobId}/exports/source-video/retry` : `/api/jobs/${jobId}/retry`;
+    await api(endpoint, {
       method: 'POST',
       body: payload,
     });
@@ -3812,21 +4448,25 @@ async function openDownloadsFolder() {
 
 async function cleanupSelectedJob(kind) {
   if (!selectedJob) return;
-  const message = kind === 'video'
-    ? '确定清理本任务的源视频和源音频吗？字幕会保留。'
-    : '确定清理 Manifest、风险 JSON 等技术文件吗？清理后无法重新生成审校视图。最终字幕会保留。';
-  if (!await confirmAction({
-    title: kind === 'video' ? '清理源媒体但保留字幕？' : '清理技术文件？',
-    message,
-    confirmLabel: kind === 'video' ? '清理源媒体' : '清理文件',
-    danger: true,
-  })) return;
+  const targetId = selectedJob.id;
   try {
-    const result = await api(`/api/jobs/${selectedJob.id}/cleanup/${kind}`, { method: 'POST' });
-    selectedJob = result.job;
-    renderDetail();
+    const preview = await api(`/api/jobs/${targetId}/cleanup/${kind}/preview`);
+    if (selectedJob?.id !== targetId) return;
+    if (!preview.remove.length) { showToast('没有可清理的文件'); return; }
+    const list = rows => rows.slice(0, 8).map(row => row.path).join('\n')
+      + (rows.length > 8 ? `\n另有 ${rows.length - 8} 个文件` : '');
+    const message = `将删除 ${preview.remove.length} 个文件，约 ${formatBytes(preview.remove_bytes)}：\n${list(preview.remove)}\n\n将保留 ${preview.keep.length} 个文件：\n${list(preview.keep)}${kind === 'technical' ? '\n\n删除技术文件后不能重新生成审校视图或按检查点恢复。' : ''}`;
+    if (!await confirmAction({
+      title: kind === 'video' ? '清理源媒体但保留成品？' : '清理技术文件？',
+      message, confirmLabel: kind === 'video' ? '清理源媒体' : '清理文件', danger: true,
+    })) return;
+    const result = await api(`/api/jobs/${targetId}/cleanup/${kind}`, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({preview_fingerprint: preview.fingerprint}),
+    });
+    if (selectedJob?.id === targetId) { selectedJob = result.job; renderDetail(); }
     await loadJobs();
-    showToast(`已清理 ${result.removed.length} 个文件`);
+    showToast(`已清理 ${result.removed.length} 个文件，释放约 ${formatBytes(result.removed_bytes || 0)}`);
   } catch (error) { showToast(error.message, 'error'); }
 }
 
@@ -4118,26 +4758,231 @@ async function bulkReview(useRecommended) {
   }
 }
 
+function riskCurrentDisplayText(item) {
+  const manual = String(item?.manual_text || '').trim();
+  if (manual) return manual;
+  const translated = String(item?.translated || '').trim();
+  if (translated) return translated;
+  return String(item?.round2_text || '').trim();
+}
+
+function countBulkRiskReplaceMatches(items, rawFind) {
+  const findText = String(rawFind ?? '').trim();
+  if (!findText) return 0;
+  let count = 0;
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!['pending', 'review', 'failed'].includes(item?.state)) continue;
+    const currentText = riskCurrentDisplayText(item);
+    if (currentText && currentText.includes(findText)) count += 1;
+  }
+  return count;
+}
+
+function resetBulkReplaceControls() {
+  const findInput = $('#bulk-replace-find');
+  const replaceInput = $('#bulk-replace-with');
+  const badge = $('#bulk-replace-count');
+  if (findInput) findInput.value = '';
+  if (replaceInput) replaceInput.value = '';
+  if (badge) {
+    badge.textContent = '';
+    badge.hidden = true;
+    badge.classList.remove('is-hit', 'is-miss');
+  }
+}
+
+function updateBulkReplacePreview() {
+  const findInput = $('#bulk-replace-find');
+  const replaceInput = $('#bulk-replace-with');
+  const applyBtn = $('#bulk-replace-apply');
+  const badge = $('#bulk-replace-count');
+  const hasUnresolved = allRiskItems.some(item => ['pending', 'review', 'failed'].includes(item?.state));
+  if (findInput) findInput.disabled = !hasUnresolved;
+  if (replaceInput) replaceInput.disabled = !hasUnresolved;
+  const findText = String(findInput?.value || '').trim();
+  if (!hasUnresolved || !findText) {
+    if (badge) {
+      badge.textContent = '';
+      badge.hidden = true;
+      badge.classList.remove('is-hit', 'is-miss');
+    }
+    if (applyBtn) applyBtn.disabled = !hasUnresolved;
+    return 0;
+  }
+  const hits = countBulkRiskReplaceMatches(allRiskItems, findText);
+  if (badge) {
+    badge.textContent = hits > 0 ? `命中 ${hits} 条` : '未命中';
+    badge.hidden = false;
+    badge.classList.toggle('is-hit', hits > 0);
+    badge.classList.toggle('is-miss', hits === 0);
+  }
+  if (applyBtn) applyBtn.disabled = hits === 0;
+  return hits;
+}
+
+function planBulkRiskReplace(items, rawFind, rawReplace) {
+  const findText = String(rawFind ?? '').trim();
+  const replaceText = String(rawReplace ?? '').trim();
+  const matches = [];
+  const emptyAfter = [];
+  if (!findText || findText === replaceText) {
+    return { findText, replaceText, matches, emptyAfter };
+  }
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!['pending', 'review', 'failed'].includes(item?.state)) continue;
+    const currentText = riskCurrentDisplayText(item);
+    if (!currentText || !currentText.includes(findText)) continue;
+    const nextText = currentText.split(findText).join(replaceText).trim();
+    const planned = {
+      key: item.key,
+      subtitle_id: item.subtitle_id,
+      before: currentText,
+      after: nextText,
+    };
+    matches.push(planned);
+    if (!nextText) emptyAfter.push(planned);
+  }
+  return { findText, replaceText, matches, emptyAfter };
+}
+
+async function bulkReplaceRiskText() {
+  if (!selectedJob) return;
+  const findInput = $('#bulk-replace-find');
+  const replaceInput = $('#bulk-replace-with');
+  const findText = String(findInput?.value || '').trim();
+  const replaceText = String(replaceInput?.value || '').trim();
+  if (!findText) {
+    showToast('请先输入要查找的译文词', 'error');
+    findInput?.focus?.();
+    return;
+  }
+  if (findText === replaceText) {
+    showToast('查找词与替换词相同，无需修改', 'error');
+    return;
+  }
+  const { matches, emptyAfter } = planBulkRiskReplace(allRiskItems, findText, replaceText);
+  if (!matches.length) {
+    showToast(`当前待审风险中没有包含“${findText}”的译文`, 'error');
+    return;
+  }
+  if (emptyAfter.length) {
+    const emptyIds = emptyAfter.slice(0, 5).map(item => `#${item.subtitle_id ?? item.key}`).join('、');
+    showToast(`替换后将导致字幕 ${emptyIds} 为空，请改为非空译文或逐条编辑`, 'error');
+    return;
+  }
+  const previewIds = matches
+    .slice(0, 10)
+    .map(item => `#${item.subtitle_id ?? item.key}`)
+    .join('、');
+  const suffix = matches.length > 10 ? ` 等 ${matches.length} 条` : '';
+  const actionSummary = replaceText
+    ? `把“${findText}”批量替换为“${replaceText}”`
+    : `批量删除译文中的“${findText}”`;
+  if (!await confirmAction({
+    title: `批量改译 ${matches.length} 条待审字幕？`,
+    message: `将对当前任务的待审风险项（${previewIds}${suffix}）${actionSummary}，并标记为已修正。仅影响当前任务字幕，不会写入全局术语表或翻译记忆；已人工编辑但尚未保存的文本不会包含在本次操作中。`,
+    confirmLabel: `批量改译 ${matches.length} 条`,
+  })) return;
+  const button = $('#bulk-replace-apply');
+  setBusy(button, true, '批量改译中…');
+  try {
+    const payloadItems = matches.map(item => ({
+      key: item.key,
+      state: 'resolved',
+      text: item.after,
+    }));
+    for (let offset = 0; offset < payloadItems.length; offset += 1000) {
+      await api(`/api/jobs/${selectedJob.id}/risks/bulk`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: payloadItems.slice(offset, offset + 1000) }),
+      });
+    }
+    riskDirty = false;
+    resetBulkReplaceControls();
+    await refreshSelectedJob(selectedJob.id);
+    await loadRisks();
+    showToast(`已批量改译 ${matches.length} 条待审字幕`);
+  } catch (error) {
+    showToast(`批量改译未完成：${error.message}`, 'error');
+    await loadRisks();
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+if ($('#risk-search')) {
+  $('#risk-search').addEventListener('input', () => {
+    riskPage = 1;
+    riskItems = applyRiskFilter(allRiskItems);
+    renderRiskPage();
+    if (typeof renderDetailRiskTab === 'function') renderDetailRiskTab();
+  });
+}
 $('#bulk-recommended').onclick = () => bulkReview(true);
 $('#bulk-verify').onclick = () => bulkReview(false);
+if ($('#bulk-replace-find')) {
+  $('#bulk-replace-find').addEventListener('input', () => updateBulkReplacePreview());
+}
+if ($('#bulk-replace-apply')) $('#bulk-replace-apply').onclick = () => bulkReplaceRiskText();
+if ($('#bulk-replace-with')) {
+  $('#bulk-replace-with').addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      bulkReplaceRiskText();
+    }
+  });
+}
 
 document.addEventListener('keydown', event => {
   if (!document.getElementById('review')?.classList.contains('active')) return;
   const reviewRiskList = $('#risk-list');
   const card = reviewRiskList?.querySelector('.risk.is-active') || reviewRiskList?.querySelector('.risk');
   if (!card) return;
-  const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
-  if (event.key === 'Enter' && document.activeElement?.tagName === 'TEXTAREA' && !event.shiftKey) {
+  const activeTag = document.activeElement?.tagName;
+  const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag);
+  if (event.key === 'Enter' && activeTag === 'TEXTAREA' && !event.shiftKey) {
     event.preventDefault();
     saveRiskCard(card, 'resolved');
-  } else if (!typing && event.key === '1') {
+  } else if (event.key === 'Escape' && activeTag === 'TEXTAREA') {
     event.preventDefault();
-    saveRiskCard(card, 'verified');
-  } else if (!typing && event.key === '2') {
-    const button = card.querySelector('[data-use-round2="1"]');
-    if (button) {
+    document.activeElement.blur();
+    setActiveRisk(card);
+    card.focus();
+  } else if (!typing && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    if (event.key === '1') {
       event.preventDefault();
-      saveRiskCard(card, 'resolved', true);
+      saveRiskCard(card, 'verified');
+    } else if (event.key === '2') {
+      const button = card.querySelector('[data-use-round2="1"]');
+      if (button) {
+        event.preventDefault();
+        saveRiskCard(card, 'resolved', true);
+      }
+    } else if (event.key === 'e' || event.key === 'E') {
+      const textarea = card.querySelector('textarea');
+      if (textarea) {
+        event.preventDefault();
+        setActiveRisk(card);
+        textarea.focus();
+        textarea.setSelectionRange?.(textarea.value.length, textarea.value.length);
+      }
+    } else if (event.key === 'p' || event.key === 'P') {
+      event.preventDefault();
+      playRiskClip(card);
+    } else if (event.key === 'j' || event.key === 'J' || event.key === 'k' || event.key === 'K'
+        || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (event.target === card && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) return;
+      const cards = [...reviewRiskList.querySelectorAll('.risk')];
+      const idx = cards.indexOf(card);
+      const delta = (event.key === 'j' || event.key === 'J' || event.key === 'ArrowDown') ? 1 : -1;
+      const next = cards[idx + delta];
+      if (next) {
+        event.preventDefault();
+        setActiveRisk(next);
+        next.focus();
+        next.scrollIntoView?.({ block: 'nearest' });
+      }
     }
   }
 });
@@ -4159,7 +5004,8 @@ function healthDiagnosticSummary(health) {
   return diagnostics;
 }
 
-api('/api/health').then(health => {
+async function refreshHealth() {
+  const health = await api('/api/health');
   if (localSessionExpired) return;
   const warnings = Array.isArray(health.warnings) ? health.warnings : [];
   const diagnostics = healthDiagnosticSummary(health);
@@ -4177,7 +5023,8 @@ api('/api/health').then(health => {
       ? '基础翻译仍可使用；缺失的可选能力会在需要时不可用。'
       : '下载、转码与本地识别能力均已就绪。';
   applyCapabilityLimits(health);
-}).catch(() => {
+}
+refreshHealth().catch(() => {
   $('#health').textContent = localSessionExpired ? '会话已失效' : '服务不可用';
 });
 applyMemory();
@@ -4253,8 +5100,29 @@ initialize().catch(error => {
 
 window.addEventListener('beforeunload', event => {
   globalJobEventSource?.close();
+  eventSource?.close();
+  thumbnailRequests.forEach((_state, image) => releaseThumbnail(image));
+  releaseAllRiskClips();
   if (riskDirty || (promptOriginal && $('#prompt-editor').value !== promptOriginal)) {
     event.preventDefault();
     event.returnValue = '';
   }
+});
+
+function formatRangeTime(milliseconds) {
+  const total = Math.floor(Number(milliseconds || 0) / 1000);
+  return [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60].map(value => String(value).padStart(2, '0')).join(':');
+}
+
+document.addEventListener('click', async event => {
+  const button = event.target.closest('.source-media-action');
+  if (!button) return;
+  setBusy(button, true);
+  try {
+    const suffix = button.dataset.mediaAction === 'cancel' ? '/cancel' : '';
+    await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/exports/source-video${suffix}`, {method: 'POST'});
+    await loadJobs();
+    if (selectedJob?.id === button.dataset.job) await selectJob(button.dataset.job);
+  } catch (error) { showToast(error.message, 'error'); }
+  finally { setBusy(button, false); }
 });

@@ -825,7 +825,7 @@ def test_quota_error_is_in_public_error_contract():
     from pipeline.safe_errors import _PUBLIC_MESSAGES, normalize_error_code
 
     assert "quota_error" in _PUBLIC_MESSAGES
-    assert len(_PUBLIC_MESSAGES) == 18
+    # Public codes may grow; quota recognition must not depend on their count.
     assert normalize_error_code("quota_error") == "quota_error"
     assert normalize_error_code("bogus_code") == "internal_error"
 
@@ -838,7 +838,9 @@ def _clear_parameter_compatibility_cache(tmp_path, monkeypatch):
         tmp_path / "provider-compatibility.json",
     )
     _COMPATIBILITY_CACHE.clear()
+    llm_module._clear_preflight_cache()
     yield
+    llm_module._clear_preflight_cache()
     _COMPATIBILITY_CACHE.clear()
 
 
@@ -1111,6 +1113,59 @@ def test_probe_request_never_degrades_thinking(monkeypatch):
     assert payloads[0]["thinking"] == {"type": "disabled"}
     assert "thinking" not in payloads[1]
     assert translator.thinking_disabled_report()["effective"] is False
+
+
+@pytest.mark.parametrize('cached', [frozenset({'thinking'}), frozenset({'thinking', 'temperature'})])
+def test_probe_rechecks_control_even_when_old_cache_dropped_it(monkeypatch, cached):
+    translator = _compatibility_translator(disable_thinking='auto')
+    translator._remember_dropped_params(TEST_BASE_URL, cached)
+    payloads = _capture_httpx(monkeypatch)
+    translator.preflight()
+    assert payloads[0]['thinking'] == {'type': 'disabled'}
+    assert translator.thinking_disabled_report()['effective'] is True
+    translator._call_api('translate')
+    assert payloads[1]['thinking'] == {'type': 'disabled'}
+    assert translator._cached_dropped_params(TEST_BASE_URL) == cached - {'thinking'}
+
+
+def test_qwen38_probe_and_next_request_use_same_none_control(monkeypatch):
+    payloads = _capture_httpx(monkeypatch)
+    translator = OpenAICompatibleTranslator(
+        api_key='synthetic', model='qwen3.8-flash',
+        base_url='https://dashscope.aliyuncs.com/compatible-mode/v1', disable_thinking='auto',
+    )
+    translator.preflight()
+    translator._call_api('translate')
+    assert len(payloads) == 2
+    assert all(p['reasoning_effort'] == 'none' for p in payloads)
+    assert all('enable_thinking' not in p and 'thinking' not in p for p in payloads)
+    assert translator.thinking_disabled_report()['effective'] is True
+
+
+def test_disabled_control_degradation_is_not_reported_as_effective(monkeypatch):
+    payloads = _capture_httpx(monkeypatch, responses=[
+        _sse_response(lines=_sse_lines('OK')),
+        _sse_response(status_code=400, text='{"error":{"message":"unsupported parameter thinking"}}'),
+        _sse_response(lines=_sse_lines('OK')),
+    ])
+    translator = _compatibility_translator(disable_thinking='auto')
+    translator.preflight()
+    translator._call_api('translate')
+    assert 'thinking' in payloads[1] and 'thinking' not in payloads[2]
+    assert translator.thinking_disabled_report()['effective'] is False
+    assert translator.thinking_disabled_report()['unsupported_reason']
+
+
+def test_cached_rejected_qwen38_control_cannot_be_reported_effective(monkeypatch):
+    payloads = _capture_httpx(monkeypatch)
+    endpoint='https://dashscope.aliyuncs.com/compatible-mode/v1'
+    translator=OpenAICompatibleTranslator(api_key='synthetic', model='qwen3.8-flash',
+        base_url=endpoint, disable_thinking='on')
+    translator._remember_dropped_params(endpoint, frozenset({'reasoning_effort'}))
+    translator._call_api('translate')
+    assert 'reasoning_effort' not in payloads[0]
+    assert translator.thinking_disabled_report()['effective'] is False
+    assert translator.thinking_disabled_report()['unsupported_reason']
 
 
 def test_probe_unrelated_400_does_not_disable_thinking_or_retry(monkeypatch):

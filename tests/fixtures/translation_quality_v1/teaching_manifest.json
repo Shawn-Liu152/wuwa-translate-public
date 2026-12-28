@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "authorship": "machine-authored/unreviewed",
+  "human_gold": false,
+  "holdout_used_for_prompt_tuning": false,
+  "purpose": "behavioral teaching only; not TM, glossary or human gold",
+  "examples": [
+    {
+      "language": "en",
+      "source": "I pulled for Changli, but I didn't get her.",
+      "suggested_translation": "我为了抽长离抽卡，但没抽到她",
+      "contrast": "我抽了长离，但没抽到她",
+      "note": "pull for 是尝试目标，不是获得结果；明确写出尝试，避免前后矛盾"
+    },
+    {
+      "language": "en",
+      "source": "Open the gate, not the Strider Gate.",
+      "suggested_translation": "开门，别开隧门",
+      "contrast": "开的是门，不是隧门",
+      "note": "动作要求仍是祈使句，不能只报告开的是哪扇门"
+    },
+    {
+      "language": "en",
+      "source": "I thought we'd won—wait, we haven't even started.",
+      "suggested_translation": "还以为赢了……等等，我们还没开始呢",
+      "contrast": "我们赢了吧？还没开始吗？",
+      "note": "保留说话人的自我纠正，不把陈述和纠正变成两个疑问"
+    },
+    {
+      "language": "ja",
+      "source": "長離を引いたわけじゃない。20回回しただけ。",
+      "suggested_translation": "并没抽到长离，只是抽了20次",
+      "contrast": "抽到的不是长离，抽了20次",
+      "note": "否定获得这件事，不暗示已经抽到另一个角色"
+    },
+    {
+      "language": "ja",
+      "source": "扉を閉めて。まだ始めないで。",
+      "suggested_translation": "把门关上，先别开始",
+      "contrast": "门已经关了，还没开始",
+      "note": "閉めて/しないで 是动作要求，不改成事实"
+    },
+    {
+      "language": "ja",
+      "source": "私の友達で、あなたの妹ではない。",
+      "suggested_translation": "是我的朋友，不是你妹妹",
+      "contrast": "是朋友，不是妹妹",
+      "note": "对应的两个关系都要保留所有格，不能用省略主语删除所有者"
+    },
+    {
+      "language": "ja",
+      "source": "勝ったと思ったら、まだ始まってなかった。",
+      "suggested_translation": "还以为赢了，结果还没开始",
+      "contrast": "赢了吗？还没开始吗？",
+      "note": "と思ったら 在此表示认识被纠正，保留陈述语气，不机械改成条件或疑问"
+    },
+    {
+      "language": "en",
+      "source": "I didn't pull Changli; I only did 20 pulls.",
+      "suggested_translation": "我没抽到长离，只是抽了20次",
+      "contrast": "我没抽长离，只是抽了20次",
+      "note": "本项目抽卡语境的 did not pull + 角色名 保留未获得；did not pull for + 角色名 才是没有尝试。与 pull for 的尝试语义分开自检，不让教学例句反过来覆盖结果否定"
+    }
+  ],
+  "template_sha256": {
+    "en": "041c90462d2df01fef612917837ec5e6a31156a238d721f069b39e06eacdc964",
+    "ja": "b84c2b8c1ffab1dc34eaf6cc9e2050bac02475da24d81cc1a50b84ca056de3b9",
+    "ko": "308136fd8e021bae94a0ec9cc1e2cf9df6af17002d036337ae819aaf5798457a"
+  },
+  "version": "behavior-teaching-v2",
+  "repair_basis": "regression-en-01 from the existing development pack, not holdout labels",
+  "adoption": {
+    "en": "candidate-en-v2",
+    "ja": "candidate-v1",
+    "ko": "baseline retained"
+  },
+  "rejected_variant_notes": {
+    "en-v1": "regression-en-01 changed acquisition negation; repaired using that old development case",
+    "ko-v1": "No clear semantic benefit; holdout-ko-02 broadened nobody into nothing. Candidate teaching rejected without tuning on this held-out case."
+  }
+}

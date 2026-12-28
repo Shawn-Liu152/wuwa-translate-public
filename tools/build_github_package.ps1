@@ -1,6 +1,7 @@
 param(
   [string]$OutputRoot = "",
-  [switch]$DirectoryOnly
+  [switch]$DirectoryOnly,
+  [switch]$AllowUnverifiedAssets
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,10 +34,12 @@ New-Item -ItemType Directory -Path $target -Force | Out-Null
 $topLevelFiles = @(
   ".gitignore",
   "CHANGELOG.md",
-  "LICENSE",
   "docs\assets\demo-workbench.png",
+  "LICENSE",
   "README.md",
   "THIRD-PARTY-NOTICES.md",
+  "ASSET-RIGHTS.json",
+  "dev_requirements.txt",
   "VERSION",
   "WINDOWS-PORTABLE.md",
   "install_web.bat",
@@ -51,6 +54,7 @@ $topLevelFiles = @(
 $directories = @(
   "data",
   "examples",
+  "licenses",
   "pipeline",
   "tests",
   "tools",
@@ -60,10 +64,6 @@ $directories = @(
 $archivePath = Join-Path $packageRoot (
   ".subtitle-pipeline-" + [Guid]::NewGuid().ToString("N") + ".zip"
 )
-$optionalDemo = "docs\assets\demo-workbench.png"
-if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot $optionalDemo))) {
-  $topLevelFiles = @($topLevelFiles | Where-Object { $_ -ne $optionalDemo })
-}
 $releaseRoots = @($topLevelFiles) + @($directories)
 try {
   & git -C $sourceRoot rev-parse --is-inside-work-tree 2>$null | Out-Null
@@ -81,6 +81,17 @@ try {
   if (Test-Path -LiteralPath $archivePath) {
     Remove-Item -LiteralPath $archivePath -Force
   }
+}
+
+# Validate the archived HEAD, never a different dirty-worktree manifest.
+$assetGate = Join-Path $target "tools\assert_public_asset_rights.ps1"
+if (-not (Test-Path -LiteralPath $assetGate -PathType Leaf)) {
+  throw "Committed public asset rights gate is missing."
+}
+if (-not $AllowUnverifiedAssets) {
+  & $assetGate -PackageRoot $target
+} else {
+  Write-Warning "Skipping public asset redistribution gate (-AllowUnverifiedAssets)."
 }
 
 # Internal audits and handoff notes describe the owner's local workflow. They
@@ -146,7 +157,7 @@ $scannableFiles = @(
     }
 )
 $secretPatterns = @(
-  "sk-[A-Za-z0-9_-]{20,}",
+  "(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}",
   "gh[pousr]_[A-Za-z0-9]{20,}",
   "AIza[0-9A-Za-z_-]{30,}",
   "AKIA[0-9A-Z]{16}",

@@ -17,6 +17,10 @@ from pathlib import Path
 
 import uvicorn
 
+from web.instance_lock import (
+    instance_lock, process_is_alive, is_link_or_reparse, RESTART_GUIDANCE,
+)
+
 
 HOST = "127.0.0.1"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -57,37 +61,30 @@ def _instance_url(payload: object) -> str | None:
 
 
 def reopen_existing_workbench(state_path: Path = INSTANCE_STATE_PATH) -> bool:
-    """Reopen a healthy instance without persisting any authentication token."""
+    """Never navigate to an existing URL on unauthenticated health evidence."""
+    return False
+
+
+def check_previous_instance(state_path: Path = INSTANCE_STATE_PATH) -> None:
+    """Protect migration from older launchers that do not hold our OS lock."""
     try:
-        if state_path.is_symlink() or state_path.stat().st_size > 4096:
-            return False
+        if is_link_or_reparse(state_path):
+            raise ValueError("linked state")
+        try:
+            size = state_path.stat().st_size
+        except FileNotFoundError:
+            return
+        if size > 4096:
+            raise ValueError("oversize state")
         payload = json.loads(state_path.read_text(encoding="utf-8"))
-        url = _instance_url(payload)
-        if url is None:
-            return False
-        parsed = urllib.parse.urlparse(url)
-        request = urllib.request.Request(
-            f"http://{HOST}:{parsed.port}/api/health",
-            headers={"Accept": "application/json"},
-        )
-        with urllib.request.urlopen(request, timeout=0.5) as response:
-            if response.status != 200:
-                return False
-            raw = response.read(4097)
-        if len(raw) > 4096:
-            return False
-        health = json.loads(raw.decode("utf-8"))
-        if not isinstance(health, dict):
-            return False
-        if health.get("ok") is not True:
-            return False
-        if health.get("version") != PROJECT_VERSION:
-            return False
-        webbrowser.open(url)
-        return True
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError,
-            urllib.error.URLError):
-        return False
+        pid = payload.get("pid") if isinstance(payload, dict) else None
+        if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+            raise ValueError("invalid pid")
+        # No version/URL check: a reused PID must also conservatively block.
+        if process_is_alive(pid) is not False:
+            raise ValueError("live or unverifiable previous process")
+    except (OSError, UnicodeError, ValueError) as error:
+        raise SystemExit(RESTART_GUIDANCE) from error
 
 
 def _write_instance_state(state_path: Path, port: int) -> None:
@@ -168,6 +165,11 @@ def _bind_loopback_socket() -> socket.socket:
         raise
 
 
+class _NoLocalRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Local redirects disabled", headers, fp)
+
+
 def open_browser_when_ready(
     server: uvicorn.Server,
     port: int,
@@ -179,6 +181,9 @@ def open_browser_when_ready(
 ) -> None:
     """Open only after this exact Uvicorn instance proves it is ready."""
     ready_url = f"http://{HOST}:{port}/api/launcher-ready"
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoLocalRedirect(),
+    )
     for _ in range(100):
         if server.should_exit:
             return
@@ -190,7 +195,7 @@ def open_browser_when_ready(
                 ready_url,
                 headers={"X-Subtitle-Launch-Challenge": launch_challenge},
             )
-            with urllib.request.urlopen(request, timeout=0.5) as response:
+            with opener.open(request, timeout=0.5) as response:
                 if response.status != 204:
                     time.sleep(0.1)
                     continue
@@ -210,6 +215,7 @@ def open_browser_when_ready(
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--project-root", default="")
+    parser.add_argument("--task-root", default="")
     return parser.parse_args()
 
 
@@ -227,12 +233,16 @@ def _validate_project_root(value: str) -> None:
 def main() -> None:
     args = _parse_args()
     _validate_project_root(args.project_root)
+    if getattr(args, "task_root", ""):
+        os.environ["SUBTITLE_TASK_ROOT"] = args.task_root
     prepare_portable_runtime()
-    if (
-        not os.getenv("SUBTITLE_NO_BROWSER")
-        and reopen_existing_workbench(INSTANCE_STATE_PATH)
-    ):
-        return
+    with instance_lock(INSTANCE_STATE_PATH.with_suffix(".lock")):
+        check_previous_instance(INSTANCE_STATE_PATH)
+        _run_new_workbench()
+
+
+def _run_new_workbench() -> None:
+    """Called only under the lifetime lock, before importing the job manager."""
     listener = _bind_loopback_socket()
     port = int(listener.getsockname()[1])
     session_token = secrets.token_urlsafe(32)

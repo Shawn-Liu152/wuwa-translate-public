@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+from contextlib import contextmanager
 import os
 import tempfile
 import time
@@ -28,29 +30,35 @@ def parse_activity_timestamp(value: Any) -> datetime | None:
     return stamp
 
 
+@contextmanager
+def temporary_json(path: Path):
+    """Reserve a private sibling; remove uncommitted files on every exit."""
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            yield output, temporary
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def retry_json_replace(commit):
+    """Re-run the caller's commit checks after each Windows sharing violation."""
+    for attempt in range(6):
+        try:
+            return commit()
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.15 * (attempt + 1))
+
+
 def atomic_json(path: Path, payload: dict) -> None:
     """Write JSON atomically with a bounded Windows handle-contention retry."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    file_descriptor, temporary_name = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=path.parent
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(
-            file_descriptor, "w", encoding="utf-8", newline="\n"
-        ) as output:
-            json.dump(payload, output, ensure_ascii=False, indent=2)
-            output.flush()
-            os.fsync(output.fileno())
-        last_error: Exception | None = None
-        for attempt in range(6):
-            try:
-                os.replace(temporary, path)
-                return
-            except PermissionError as error:
-                last_error = error
-                time.sleep(0.15 * (attempt + 1))
-        if last_error is not None:
-            raise last_error
-    finally:
-        temporary.unlink(missing_ok=True)
+    with temporary_json(path) as (output, temporary):
+        with io.TextIOWrapper(output, encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        retry_json_replace(lambda: os.replace(temporary, path))

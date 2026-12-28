@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 import os
 import re
 from typing import Dict
@@ -30,39 +31,88 @@ def load_asr_corrections(
         path = _EN_CORRECTIONS_PATH if source_language == "en" else _CORRECTIONS_PATH
     if not os.path.exists(path):
         return {}
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         raw = json.load(f)
     return dict(sorted(raw.items(), key=lambda kv: len(kv[0]), reverse=True))
 
 
-def normalize_asr_text(text: str, corrections: Dict[str, str] | None = None) -> str:
-    """把文本中的 ASR 变体替换为标准形式（长变体优先）。
+def scoped_corrections(corrections: Dict[str, str], language: str) -> Dict[str, str]:
+    """The shared table also contains Latin aliases with language-specific targets."""
+    excluded = {"ja": r"[\u1100-\u11ff\u3130-\u318f가-힣]", "ko": r"[\u3040-\u30ff]"}
+    if language not in excluded:
+        return corrections
+    other = re.compile(excluded[language])
+    return {k: v for k, v in corrections.items() if not other.search(k + v)}
 
-    拉丁字母变体（如 AMS → 에이메스）按词边界 + 大小写不敏感匹配，
-    避免误伤含该子串的普通单词；非拉丁变体保持精确匹配。
-    """
+
+@lru_cache(maxsize=32)
+def _patterns(items: tuple[tuple[str, str], ...]):
+    rules = []
+    for key, replacement in sorted(items, key=lambda pair: len(pair[0]), reverse=True):
+        if not key:
+            continue
+        if re.search(r"[A-Za-z]", key) and not re.search(
+            r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\u3040-\u30ff\u4e00-\u9fff]", key
+        ):
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])", re.IGNORECASE,
+            )
+            rules.append((pattern, replacement))
+        else:
+            rules.append((key, replacement))
+    return tuple(rules)
+
+
+def normalize_asr_text(text: str, corrections: Dict[str, str] | None = None) -> str:
+    """Apply the same ordered, literal replacements to input and arbitration."""
     if not text:
         return text
     if corrections is None:
         corrections = load_asr_corrections()
-    if not corrections:
-        return text
-
-    def _is_latin(key: str) -> bool:
-        return bool(re.search(r"[A-Za-z]", key)) and not re.search(
-            r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\u3040-\u30ff\u4e00-\u9fff]",
-            key,
-        )
-
-    result = text
-    for key in sorted(corrections, key=len, reverse=True):
-        replacement = corrections[key]
-        if _is_latin(key):
-            pattern = re.compile(
-                rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])",
-                re.IGNORECASE,
-            )
+    for pattern, replacement in _patterns(tuple(corrections.items())):
+        if isinstance(pattern, str):
+            text = text.replace(pattern, replacement)
         else:
-            pattern = re.compile(re.escape(key))
-        result = pattern.sub(lambda m: replacement, result)
-    return result
+            text = pattern.sub(lambda m: replacement, text)
+    return text
+
+
+def honorific_alias_conflicts(confidence: dict, corrections=None) -> dict:
+    """Find possible alias suffix collisions without changing a paid source.
+
+    Require the longer spelling independently in the same transcript and
+    retain the exact timed evidence. A particle before a name is not enough.
+    """
+    if not confidence:
+        return {}
+    raw = {stamp: meta["text"] for stamp, meta in confidence.items()
+           if isinstance(stamp, tuple) and len(stamp) == 2
+           and all(isinstance(x, str) for x in stamp)
+           and isinstance(meta, dict) and isinstance(meta.get("text"), str)}
+    if not raw:
+        return {}
+    if corrections is None:
+        corrections = load_asr_corrections()
+    forms = {}
+    for key, replacement in corrections.items():
+        pair = re.fullmatch(r"([ぁ-ゖ]{1,3})(さん|ちゃん|くん|さま)", key)
+        if pair and re.fullmatch(r"[ァ-ヺー]+", replacement):
+            forms[key] = (pair[1], replacement)
+    if not forms:
+        return {}
+    aliases = re.compile(r"([ぁ-ゖ]{2})(" + "|".join(map(re.escape, forms)) + ")")
+    bare = re.compile(r"(?=([ぁ-ゖ]{2,5})(?:って|です|だけ|[はがをとで]|$))")
+    # Keep each independent spelling indexed by its first occurrence.
+    mentions = {}
+    for stamp, text in raw.items():
+        for match in bare.finditer(text):
+            mentions.setdefault(match[1], stamp)
+    conflicts = {}
+    for stamp, text in raw.items():
+        for match in aliases.finditer(text):
+            stem, target = forms[match[2]]
+            name = match[1] + stem
+            if name in mentions and mentions[name] != stamp:
+                conflicts[stamp] = (match[0], match[1] + target)
+                break
+    return conflicts

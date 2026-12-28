@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "review_date": "2026-09-30",
+  "scope": "Public source and portable packages; local use is unchanged.",
+  "assets": [
+    {
+      "path": "docs/assets/demo-workbench.png",
+      "sha256": "2f8909d424cda2e872cf7a0daa8c4f8f6c314b27adfc78617f5ea82e46e3e9ca",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/feibi-pet-spritesheet.webp",
+      "sha256": "a9557926850b37c2b877c8777896366435c6b190f77876dff7d0ca296edca04a",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/pets/coletta.webp",
+      "sha256": "f2463530a68989af78f2f06561cc17ac6790e024d58d620fbd99a39fcf34c462",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/pets/feibi.webp",
+      "sha256": "f699016efa831498f9f753d459d63234391aa96df0d6240b5955fdf9bd4e19f7",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/pets/phrolova.webp",
+      "sha256": "c3e34e667a342d3be77b9b8666d1893abc55b433398f020238684d2b8e9a48be",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/pets/taffy.webp",
+      "sha256": "72bf2845bd9f51c0034ec21d0a60c7675f9159f429399b2168ec784ac31c8b04",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/pets/thumbs/coletta.webp",
+      "sha256": "8ed128a4a98151358a236964b11b9413f48eb8eaa4ba5d490003da3eea79f5d5",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/pets/thumbs/feibi.webp",
+      "sha256": "3fbe7fcd20eb131105ca55c878334cb11e93fb48be111b79240a429c3b4e5540",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/pets/thumbs/phrolova.webp",
+      "sha256": "f90f51ad10bda33f72a0529e363e80f35ab808ed04586c7495ccbcf3dca734af",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/pets/thumbs/taffy.webp",
+      "sha256": "f1e226d2220b1a3bd114aa4408450e6224bdaebc4f0189bb7df36bef6262cb11",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/phoebe-glasses-cover.jpg",
+      "sha256": "38a44f89c02af41c7a2e1751682d5c70068497895af5e7af7cbf5b62a89c62a7",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/assets/phoebe-jiubi.png",
+      "sha256": "33d327ad5ccfd04e0da9472119d5b817e702982b9a45aeba5fc992259d8e38ea",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    },
+    {
+      "path": "web/static/favicon.svg",
+      "sha256": "835fc2b60dbd9a2fd121aeab706065f85d6a020da198761a4cd1cb8c57f59a32",
+      "redistribution": "unverified",
+      "author": null,
+      "source": null,
+      "license": null,
+      "evidence": [],
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "local_trace": "Tracked local application asset; no asset-specific redistribution license or author record found."
+    }
+  ]
+}

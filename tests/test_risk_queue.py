@@ -701,7 +701,26 @@ def test_content_level_reasons_still_block_auto_triage():
     assert triage_risk_item(item, whitelist={}) == (False, "")
 
 
+def test_work_title_exemption_requires_matching_pair_in_current_source():
+    glossary = {"Gantz": "杀戮都市", "Elden Ring": "艾尔登法环"}
+    timestamp = ("00:00:00,000", "00:00:04,000")
+
+    def reasons(source, secondary, target):
+        row = SourceCandidate("title", *timestamp, primary_evidence=source, secondary_evidence=secondary,
+                              canonical_source_text=source, source_language="en", flags=[])
+        return {reason for item in build_risk_queue([row], [Subtitle(1, *timestamp, target)], glossary)
+                for reason in item.reasons}
+
+    reason = "ungrounded_title_added"
+    assert reason in reasons("Look at that effect", "Gantz effect", "看看那个《杀戮都市》特效")
+    assert reason in reasons("Gantzlike effect", "", "看看那个《杀戮都市》特效")
+    assert reason in reasons("I play 「Elden Ring」", "", "我玩《艾尔登法环》和《杀戮都市》")
+    assert reason not in reasons("I play GANTZ", "", "我玩《杀戮都市》")
+    assert reason not in reasons("I play Elden   Ring", "", "我玩《艾尔登法环》")
+
+
 if __name__ == "__main__":
     test_conflict_and_number_mismatch_are_prioritized()
     test_clean_candidate_skips_round_two()
     print("[PASS] risk queue tests")
+

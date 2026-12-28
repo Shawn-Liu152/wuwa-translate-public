@@ -36,6 +36,7 @@ reports/realflow_*/human_review_metrics_*.md
 # 日志与临时
 *.log
 *.tmp
+*.source-changes.json
 *.bak
 *.bak-*
 *.swp
@@ -55,10 +56,3 @@ output/historical/
 *.pyc
 .uv-cache/
 .runtime/
-
-# Public repository: never add private state or validation artifacts
-/reports/
-/output/
-/archive/
-/benchmarks/
-/.pytest-public*/

@@ -20,13 +20,14 @@ import subprocess
 import string
 import tempfile
 import threading
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.params import Param
 from fastapi.responses import (
     FileResponse,
@@ -43,6 +44,8 @@ from pipeline.languages import normalize_language_pair
 from pipeline.safe_errors import public_error_fields, safe_public_text
 from pipeline import subtitle_burner
 from web.jobs import JOBS_ROOT, STUCK_JOB_CHECK_INTERVAL_SECONDS, manager
+from web.performance_options import PERFORMANCE_DEFAULTS, normalize_performance_options
+from web.workspace_config import resolve_task_root
 from web.user_settings import (
     CredentialStoreUnavailable,
     UserSettingsStore,
@@ -50,6 +53,7 @@ from web.user_settings import (
 from web.local_access import (
     BOOTSTRAP_HEADER_NAME,
     CSRF_HEADER_NAME,
+    PROOF_HEADER_NAME,
     LAUNCH_CHALLENGE_HEADER_NAME,
     SESSION_COOKIE_NAME,
     local_access,
@@ -380,12 +384,29 @@ def _validate_proxy(value: str) -> str:
 
 USER_TRANSLATION_SETTING_FIELDS = (
     "proxy", "base_url", "model", "round2_model", "batch_size",
-    "local_whisper",
+    "local_whisper", *PERFORMANCE_DEFAULTS,
 )
 
 
 def _validate_user_settings_update(payload: dict) -> dict:
     validated = {}
+    performance = {key: payload[key] for key in PERFORMANCE_DEFAULTS if key in payload}
+    try:
+        normalized = normalize_performance_options(performance, strict=True)
+        validated.update({key: normalized[key] for key in performance})
+        if "task_disk_limit_gb" in payload:
+            quota = payload["task_disk_limit_gb"]
+            if not isinstance(quota, int) or isinstance(quota, bool) or not 1 <= quota <= 2048:
+                raise ValueError("任务空间预算必须是1至2048的整数GiB")
+            validated["task_disk_limit_gb"] = quota
+        if "task_root" in payload:
+            if not isinstance(payload["task_root"], str):
+                raise ValueError("任务存储目录必须是字符串")
+            root = payload["task_root"].strip()
+            resolve_task_root(PROJECT_ROOT, root, validate_only=True)
+            validated["task_root"] = root
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
     if "proxy" in payload:
         validated["proxy"] = _validate_proxy(payload["proxy"])
     if "base_url" in payload:
@@ -415,6 +436,11 @@ def _validate_user_settings_update(payload: dict) -> dict:
         if storage not in {"session", "secure"}:
             raise HTTPException(422, "API Key 保存方式无效")
         validated["api_key_storage"] = storage
+    if validated.get("api_key"):
+        _validate_base_url(
+            validated.get("base_url", user_settings.get_public_settings()["base_url"]),
+            required=True,
+        )
     return validated
 
 
@@ -433,13 +459,27 @@ def _translation_settings_snapshot(public: dict | None = None) -> dict:
     }
 
 
+def _performance_form_updates(values: dict) -> dict:
+    supplied = {key: _form_value(values.get(key)) for key in PERFORMANCE_DEFAULTS
+                if _form_value(values.get(key)) is not None}
+    try:
+        normalized = normalize_performance_options(supplied, strict=True)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    return {key: normalized[key] for key in supplied}
+
+
 def _resolve_request_api_key(
-    value: str | None, storage: str = "secure",
+    value: str | None, storage: str = "secure", *, base_url: str,
+    settings: dict | None = None,
 ) -> str:
     secret = _clean_text(value, "API key", required=False, limit=8192)
+    updates = dict(settings or {})
     if secret:
-        _persist_user_settings({"api_key": secret, "api_key_storage": storage})
-    return user_settings.resolve_api_key(secret)
+        updates.update(api_key=secret, api_key_storage=storage, base_url=base_url)
+    if updates:
+        _persist_user_settings(updates)
+    return user_settings.resolve_api_key(secret, base_url=base_url)
 
 
 def _validate_language_pair(source_language, target_language) -> dict[str, str]:
@@ -553,8 +593,8 @@ def _protect_response(response):
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; base-uri 'none'; object-src 'none'; "
         "frame-ancestors 'none'; form-action 'self'; script-src 'self'; "
-        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-        "font-src 'self' data:; connect-src 'self'"
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+        "media-src 'self' blob:; font-src 'self' data:; connect-src 'self'"
     )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -569,6 +609,7 @@ def _protect_response(response):
 async def protect_local_browser_boundary(request: Request, call_next):
     """Authenticate local APIs and block cross-site browser requests."""
     path = request.url.path
+    native_download = path == "/api/artifact-download" and request.method == "POST"
     if path.startswith("/api/"):
         fetch_site = request.headers.get("sec-fetch-site", "").casefold()
         if fetch_site == "cross-site":
@@ -584,8 +625,14 @@ async def protect_local_browser_boundary(request: Request, call_next):
                         status_code=401,
                     )
                 )
+            if not native_download and not local_access.valid_proof(request.headers.get(PROOF_HEADER_NAME, "")):
+                return _protect_response(JSONResponse(
+                    {"detail": "页面连接凭据已失效，请等待或暂停任务后关闭服务并重新启动", "code": "local_proof_invalid"},
+                    status_code=401,
+                ))
             if (
                 request.method in STATE_CHANGING_METHODS
+                and not native_download
                 and not local_access.valid_csrf(
                     request.headers.get(CSRF_HEADER_NAME, "")
                 )
@@ -598,7 +645,7 @@ async def protect_local_browser_boundary(request: Request, call_next):
                 )
     if request.method in STATE_CHANGING_METHODS:
         origin = request.headers.get("origin")
-        if origin and not _same_origin(origin, request):
+        if (native_download and not origin) or (origin and not _same_origin(origin, request)):
             return _protect_response(
                 JSONResponse({"detail": "拒绝跨来源操作"}, status_code=403)
             )
@@ -617,8 +664,9 @@ async def enforce_request_body_limit(request: Request, call_next):
     if not request.url.path.startswith("/api/"):
         return await call_next(request)
     declared = request.headers.get("content-length")
+    body_limit = 4096 if request.url.path == "/api/artifact-download" else MAX_REQUEST_BODY_BYTES
     try:
-        if declared is not None and int(declared) > MAX_REQUEST_BODY_BYTES:
+        if declared is not None and int(declared) > body_limit:
             return _protect_response(
                 JSONResponse(
                     {"detail": "请求体超过本机安全上限"}, status_code=413
@@ -636,7 +684,7 @@ async def enforce_request_body_limit(request: Request, call_next):
         message = await original_receive()
         if message.get("type") == "http.request":
             received += len(message.get("body") or b"")
-            if received > MAX_REQUEST_BODY_BYTES:
+            if received > body_limit:
                 raise _RequestBodyTooLarge
         return message
 
@@ -830,8 +878,8 @@ def bootstrap_local_session(request: Request):
     )
     if exchanged is None:
         raise HTTPException(401, "工作台启动凭据无效或已使用")
-    session_token, csrf_token = exchanged
-    response = JSONResponse({"ok": True, "csrf_token": csrf_token})
+    session_token, csrf_token, proof_token = exchanged
+    response = JSONResponse({"ok": True, "csrf_token": csrf_token, "proof_token": proof_token})
     response.set_cookie(
         SESSION_COOKIE_NAME,
         session_token,
@@ -845,9 +893,10 @@ def bootstrap_local_session(request: Request):
 
 @app.get("/api/session")
 def local_session_status(request: Request):
-    """Restore the in-memory CSRF value after a same-browser page refresh."""
+    """Check an already-authorized page; cookies alone cannot recover access."""
     csrf_token = local_access.csrf_for_session(
-        request.cookies.get(SESSION_COOKIE_NAME, "")
+        request.cookies.get(SESSION_COOKIE_NAME, ""),
+        request.headers.get(PROOF_HEADER_NAME, ""),
     )
     if csrf_token is None:  # Middleware normally rejects this first.
         raise HTTPException(401, "工作台会话无效")
@@ -895,7 +944,12 @@ def _install_hints(capabilities: dict[str, bool]) -> dict[str, str]:
 
 
 @app.get("/api/health")
-def health():
+def health(request: Request):
+    if not (
+        local_access.valid_session(request.cookies.get(SESSION_COOKIE_NAME, ""))
+        and local_access.valid_proof(request.headers.get(PROOF_HEADER_NAME, ""))
+    ):
+        return {"ok": True, "version": PROJECT_VERSION}
     burn_capability = subtitle_burner.check_burn_capability()
     capabilities = {
         "youtube_download": bool(
@@ -991,11 +1045,26 @@ async def update_job(job_id: str, payload: dict):
 
 
 @app.post("/api/jobs/{job_id}/cleanup/{kind}")
-def cleanup_job_files(job_id: str, kind: str):
+def cleanup_job_files(job_id: str, kind: str, payload: dict | None = Body(default=None)):
     if kind not in {"video", "technical"}:
         raise HTTPException(422, "无效的清理类型")
     try:
-        return _public_payload(manager.cleanup(job_id, kind))
+        fingerprint = (payload or {}).get("preview_fingerprint")
+        if fingerprint is not None and (not isinstance(fingerprint, str) or len(fingerprint) != 64):
+            raise HTTPException(422, "清理预览凭据无效")
+        return _public_payload(manager.cleanup(job_id, kind, preview_fingerprint=fingerprint))
+    except FileNotFoundError:
+        raise HTTPException(404, "Task not found")
+    except ValueError as error:
+        raise HTTPException(422, _safe_validation_detail(error))
+
+
+@app.get("/api/jobs/{job_id}/cleanup/{kind}/preview")
+def preview_job_cleanup(job_id: str, kind: str):
+    if kind not in {"video", "technical"}:
+        raise HTTPException(422, "无效的清理类型")
+    try:
+        return _public_payload(manager.cleanup_preview(job_id, kind))
     except FileNotFoundError:
         raise HTTPException(404, "Task not found")
     except ValueError as error:
@@ -1014,14 +1083,16 @@ def organize_job_files(job_id: str):
 
 @app.get("/api/user-settings")
 def get_user_settings():
-    return user_settings.get_public_settings()
+    return {**user_settings.get_public_settings(), "active_task_root": str(JOBS_ROOT),
+            "task_root_environment_override": bool(os.getenv("SUBTITLE_TASK_ROOT", "").strip())}
 
 
 @app.put("/api/user-settings")
 def update_user_settings(payload: dict):
     if not isinstance(payload, dict):
         raise HTTPException(422, "设置必须是对象")
-    return _persist_user_settings(payload)
+    return {**_persist_user_settings(payload), "active_task_root": str(JOBS_ROOT),
+            "task_root_environment_override": bool(os.getenv("SUBTITLE_TASK_ROOT", "").strip())}
 
 
 @app.delete("/api/user-settings/api-key")
@@ -1149,11 +1220,21 @@ async def create_job_from_url(
     api_key: str = Form(""),
     api_key_storage: str = Form("secure"),
     batch_size: Optional[int] = Form(None),
+    translation_parallelism: Optional[int] = Form(None),
+    fragment_concurrency: Optional[int] = Form(None),
+    segment_pipeline: Optional[bool] = Form(None),
+    segment_seconds: Optional[int] = Form(None),
+    max_part_gb: Optional[float] = Form(None),
+    burn_profile: Optional[str] = Form(None),
+    hardware_decode: Optional[bool] = Form(None),
     local_whisper: Optional[bool] = Form(None),
     download_video: bool = Form(True),
     download_subtitles: bool = Form(True),
     download_thumbnail: bool = Form(True),
+    burn_after_translation: bool = Form(False),
     video_quality: str = Form("1080"),
+    clip_start: str = Form(""),
+    clip_end: str = Form(""),
     reference_strategy: str = Form("adaptive"),
     youtube_auth: str = Form("none"),
     source_language: str = Form("en"),
@@ -1163,8 +1244,11 @@ async def create_job_from_url(
     download_video = bool(_form_value(download_video))
     download_subtitles = bool(_form_value(download_subtitles))
     download_thumbnail = bool(_form_value(download_thumbnail))
+    burn_after_translation = bool(_form_value(burn_after_translation))
+    if burn_after_translation and not download_video:
+        raise HTTPException(422, '生成带字幕视频需要勾选下载视频')
     url = _clean_text(url, "视频链接", limit=2048)
-    settings_updates = {}
+    settings_updates = _performance_form_updates(locals())
     for field, value in (
         ("proxy", _form_value(proxy)),
         ("base_url", _form_value(base_url)),
@@ -1219,7 +1303,10 @@ async def create_job_from_url(
                 "download_video": download_video,
                 "download_subtitles": download_subtitles,
                 "download_thumbnail": download_thumbnail,
+                "burn_after_translation": burn_after_translation,
                 "video_quality": video_quality,
+                "clip_start": _form_value(clip_start) or "",
+                "clip_end": _form_value(clip_end) or "",
                 "reference_strategy": reference_strategy,
                 "youtube_auth": youtube_auth,
                 **language_pair,
@@ -1232,6 +1319,63 @@ async def create_job_from_url(
         if cookie_payload is not None:
             cookie_payload[:] = b"\0" * len(cookie_payload)
             cookie_payload.clear()
+
+
+@app.post("/api/jobs/{job_id}/exports/source-video", status_code=202)
+def request_source_video(job_id: str):
+    try:
+        return _public_payload(manager.request_source_video(job_id))
+    except FileNotFoundError:
+        raise HTTPException(404, "Task not found")
+    except ValueError as error:
+        raise HTTPException(409, _safe_validation_detail(error))
+
+
+@app.put("/api/jobs/{job_id}/task-evidence")
+def set_task_evidence(job_id: str, payload: dict = Body(...)):
+    if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 131072:
+        raise HTTPException(413, "任务证据包最多128KB")
+    try:
+        return _public_payload(manager.set_task_evidence(job_id, payload))
+    except FileNotFoundError:
+        raise HTTPException(404, "Task not found")
+    except ValueError as error:
+        raise HTTPException(422, _safe_validation_detail(error))
+
+
+@app.post("/api/jobs/{job_id}/exports/source-video/retry", status_code=202)
+def retry_source_video(job_id: str, youtube_auth: str = Form(...),
+                       youtube_cookies_text: str = Form("")):
+    cookie_payload = None
+    try:
+        auth = str(_form_value(youtube_auth)).strip().lower()
+        pasted = str(_form_value(youtube_cookies_text) or "")
+        if auth not in {"none", "chrome", "file"}:
+            raise HTTPException(422, "无效的 YouTube 认证方式")
+        if auth == "file" and not pasted.strip():
+            raise HTTPException(422, "请粘贴 cookies.txt 内容")
+        if auth != "file" and pasted.strip():
+            raise HTTPException(422, "粘贴 Cookie 时认证方式必须选择 cookies.txt")
+        if pasted.strip():
+            cookie_payload = parse_youtube_cookie_text(pasted)
+        return _public_payload(manager.request_source_video(job_id,
+            youtube_auth=auth, youtube_cookie=cookie_payload))
+    except FileNotFoundError:
+        raise HTTPException(404, "Task not found")
+    except ValueError as error:
+        raise HTTPException(409, _safe_validation_detail(error))
+    finally:
+        if cookie_payload is not None:
+            cookie_payload[:] = b"\0" * len(cookie_payload)
+            cookie_payload.clear()
+
+
+@app.post("/api/jobs/{job_id}/exports/source-video/cancel")
+def cancel_source_video(job_id: str):
+    try:
+        return _public_payload(manager.cancel_source_video(job_id))
+    except FileNotFoundError:
+        raise HTTPException(404, "Task not found")
 
 
 @app.post("/api/jobs/{job_id}/continue-with-automatic-source")
@@ -1287,6 +1431,13 @@ async def start_translation(
     base_url: Optional[str] = Form(None),
     proxy: Optional[str] = Form(None),
     batch_size: Optional[int] = Form(None),
+    translation_parallelism: Optional[int] = Form(None),
+    fragment_concurrency: Optional[int] = Form(None),
+    segment_pipeline: Optional[bool] = Form(None),
+    segment_seconds: Optional[int] = Form(None),
+    max_part_gb: Optional[float] = Form(None),
+    burn_profile: Optional[str] = Form(None),
+    hardware_decode: Optional[bool] = Form(None),
     game: Optional[str] = Form(None),
     local_whisper: Optional[bool] = Form(None),
     burn_after_translation: Optional[bool] = Form(None),
@@ -1297,6 +1448,7 @@ async def start_translation(
     try:
         existing = manager.get(job_id).get("options", {})
         saved = _translation_settings_snapshot()
+        performance = normalize_performance_options({**saved, **existing, **_performance_form_updates(locals())})
         dry_run_value = (
             bool(_form_value(dry_run))
             if _form_value(dry_run) is not None
@@ -1341,6 +1493,7 @@ async def start_translation(
             else existing.get("game", "wuwa")
         )
         options = {
+            **performance,
             "model": model_value,
             "round2_model": round2_value,
             "base_url": _validate_base_url(
@@ -1360,8 +1513,9 @@ async def start_translation(
                 source_value if source_value is not None else existing.get("source_language"),
                 target_value if target_value is not None else existing.get("target_language"),
             ))
-        _persist_user_settings(options)
-        secret = _resolve_request_api_key(api_key, api_key_storage)
+        secret = _resolve_request_api_key(
+            api_key, api_key_storage, base_url=options["base_url"], settings=options,
+        )
         if not options["dry_run"] and not secret:
             raise HTTPException(422, "请先配置 API Key")
         return _public_payload(manager.start_translation(
@@ -1437,6 +1591,43 @@ def risks(job_id: str):
         raise HTTPException(404, "Task not found")
 
 
+@app.get('/api/jobs/{job_id}/subtitles')
+def subtitles(job_id: str):
+    from pipeline.subtitle_edits import EditConflict
+    try:
+        return _public_payload(manager.subtitles(job_id))
+    except EditConflict as error:
+        raise HTTPException(409, _safe_validation_detail(error))
+    except FileNotFoundError:
+        raise HTTPException(404, 'Subtitles not available')
+    except ValueError as error:
+        raise HTTPException(422, _safe_validation_detail(error))
+
+
+@app.post('/api/jobs/{job_id}/subtitles/bulk')
+def bulk_update_subtitles(job_id: str, payload: dict):
+    from pipeline.subtitle_edits import EditConflict
+    try:
+        return _public_payload(manager.bulk_update_subtitles(job_id, payload))
+    except EditConflict as error:
+        raise HTTPException(409, _safe_validation_detail(error))
+    except FileNotFoundError:
+        raise HTTPException(404, 'Subtitles not available')
+    except ValueError as error:
+        raise HTTPException(422, _safe_validation_detail(error))
+
+
+@app.get('/api/jobs/{job_id}/quality-followup')
+def quality_followup(job_id: str, budget_ratio: float = .15, max_units: int = 12):
+    try:
+        return _public_payload(manager.quality_followup(job_id,
+            budget_ratio=budget_ratio, max_units=max_units))
+    except FileNotFoundError:
+        raise HTTPException(404, 'Subtitles not available')
+    except ValueError as error:
+        raise HTTPException(422, _safe_validation_detail(error))
+
+
 @app.patch("/api/jobs/{job_id}/risks/{key}")
 async def update_risk(job_id: str, key: str, payload: dict):
     try:
@@ -1470,7 +1661,8 @@ def generate_round2_suggestion(
     api_key: str = Form(""),
 ):
     try:
-        secret = _resolve_request_api_key(api_key)
+        endpoint = manager.get(job_id).get("options", {}).get("base_url", "")
+        secret = _resolve_request_api_key(api_key, base_url=endpoint)
         if not secret:
             raise HTTPException(422, "请先配置 API Key")
         return manager.generate_round2_suggestion(job_id, key, secret)
@@ -1482,26 +1674,6 @@ def generate_round2_suggestion(
         raise HTTPException(422, _safe_validation_detail(error))
 
 
-@app.get("/api/jobs/{job_id}/subtitle-preview/{name}")
-def subtitle_preview(job_id: str, name: str):
-    if name not in {"final.zh.srt", "final.reviewed.zh.srt"}:
-        raise HTTPException(404, "字幕预览不存在")
-    try:
-        path = manager.artifact_path(job_id, name)
-        from pipeline.parser.srt_parser import parse_srt
-        cues = parse_srt(str(path))
-    except (FileNotFoundError, ValueError, UnicodeError):
-        raise HTTPException(404, "字幕预览不存在") from None
-    return {
-        "name": name,
-        "total": len(cues),
-        "cues": [
-            {"id": cue.id, "start": cue.start, "text": cue.text}
-            for cue in cues[:8]
-        ],
-    }
-
-
 @app.get("/api/jobs/{job_id}/artifacts/{name}")
 def artifact(job_id: str, name: str):
     if Path(name).name != name:
@@ -1510,7 +1682,126 @@ def artifact(job_id: str, name: str):
         path = manager.artifact_path(job_id, name)
     except (FileNotFoundError, ValueError):
         raise HTTPException(404, "Artifact not found")
-    return FileResponse(path, filename=name)
+    image_types = {'.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg',
+                   '.webp':'image/webp', '.gif':'image/gif'}
+    return FileResponse(path, filename=name, media_type=image_types.get(path.suffix.lower()))
+
+
+_MEDIA_CLIP_MAX_DURATION_MS = 30_000
+_MEDIA_CLIP_MAX_BYTES = 8 * 1024 * 1024
+_MEDIA_CLIP_CACHE_ENTRIES = 8
+_media_clip_cache: OrderedDict[tuple, bytes] = OrderedDict()
+_media_clip_cache_lock = threading.Lock()
+
+
+def _extract_media_clip_bytes(
+    video: Path,
+    seek_seconds: float,
+    duration_seconds: float,
+    *,
+    seek_timestamp: bool = False,
+) -> bytes:
+    """Extract a short 480p+AAC fragmented MP4 preview directly to memory (no temp files)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise HTTPException(503, "本机未安装 FFmpeg，无法预览片段")
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if seek_timestamp:
+        cmd.extend(["-seek_timestamp", "1"])
+    cmd.extend([
+        "-ss", f"{max(0.0, seek_seconds):.3f}",
+        "-i", str(video),
+        "-t", f"{duration_seconds:.3f}",
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+        "-vf", "scale=trunc(min(640\\,iw)/2)*2:-2",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "96k",
+        "-movflags", "+frag_keyframe+empty_moov",
+        "-f", "mp4",
+        "pipe:1",
+    ])
+    kwargs: dict = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "timeout": 20}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(cmd, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "片段预览提取超时，请重试") from None
+    except OSError:
+        raise HTTPException(503, "无法启动 FFmpeg 预览片段") from None
+    if proc.returncode != 0 or not proc.stdout:
+        raise HTTPException(422, "无法提取该时间段的源视频片段")
+    if len(proc.stdout) > _MEDIA_CLIP_MAX_BYTES:
+        raise HTTPException(413, "预览片段体积超过上限，请缩短范围")
+    return proc.stdout
+
+
+@app.get("/api/jobs/{job_id}/media-clip")
+def media_clip(
+    job_id: str,
+    start_ms: int = Query(..., ge=0),
+    end_ms: int = Query(..., gt=0),
+):
+    """Stream a short in-memory MP4 preview clip for inline review verification."""
+    if start_ms >= end_ms or (end_ms - start_ms) > _MEDIA_CLIP_MAX_DURATION_MS:
+        raise HTTPException(422, "片段时长须大于 0 且不超过 30 秒")
+    try:
+        job = manager.get(job_id)
+    except (FileNotFoundError, KeyError, ValueError):
+        raise HTTPException(404, "Job not found")
+    try:
+        video, trim, _ = manager._burn_media_spec(job)
+        stat = video.stat()
+    except (FileNotFoundError, ValueError, OSError):
+        raise HTTPException(404, "当前任务没有可用的本地源视频")
+    duration_seconds = (end_ms - start_ms) / 1000.0
+    if trim is not None:
+        seek_seconds = max(float(trim.start_seconds), start_ms / 1000.0)
+        seek_timestamp = True
+    else:
+        options = job.get("options") or {}
+        offset_ms = int(options.get("clip_start_ms") or 0) if options.get("clip_enabled") else 0
+        seek_seconds = max(0.0, (start_ms - offset_ms) / 1000.0)
+        seek_timestamp = False
+    cache_key = (
+        job_id, str(video), stat.st_size, stat.st_mtime_ns,
+        start_ms, end_ms, seek_timestamp, round(seek_seconds, 3),
+    )
+    with _media_clip_cache_lock:
+        cached = _media_clip_cache.get(cache_key)
+        if cached is not None:
+            _media_clip_cache.move_to_end(cache_key)
+            return Response(content=cached, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+    clip_bytes = _extract_media_clip_bytes(
+        video, seek_seconds, duration_seconds, seek_timestamp=seek_timestamp,
+    )
+    with _media_clip_cache_lock:
+        _media_clip_cache[cache_key] = clip_bytes
+        _media_clip_cache.move_to_end(cache_key)
+        while len(_media_clip_cache) > _MEDIA_CLIP_CACHE_ENTRIES:
+            _media_clip_cache.popitem(last=False)
+    return Response(content=clip_bytes, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/jobs/{job_id}/artifacts/{name}/download-ticket")
+def create_download_ticket(job_id: str, name: str):
+    # Check the same allowlist/path boundary before granting a capability.
+    artifact(job_id, name)
+    try:
+        return {"ticket": local_access.issue_download_ticket(job_id, name)}
+    except ValueError as error:
+        raise HTTPException(429, str(error)) from None
+
+
+@app.post("/api/artifact-download")
+def native_artifact_download(ticket: str = Form(..., max_length=128)):
+    """Consume an exact-file grant; FileResponse streams even large videos."""
+    target = local_access.consume_download_ticket(ticket)
+    if target is None:
+        raise HTTPException(401, "下载凭据已失效，请回到工作台重新点击下载")
+    # Revalidate the file at consumption time. Never accept a caller's path.
+    return artifact(*target)
 
 
 @app.get("/api/job-events/stream")
@@ -1636,6 +1927,13 @@ async def retry_failed_job(
     base_url: Optional[str] = Form(None),
     proxy: Optional[str] = Form(None),
     batch_size: Optional[int] = Form(None),
+    translation_parallelism: Optional[int] = Form(None),
+    fragment_concurrency: Optional[int] = Form(None),
+    segment_pipeline: Optional[bool] = Form(None),
+    segment_seconds: Optional[int] = Form(None),
+    max_part_gb: Optional[float] = Form(None),
+    burn_profile: Optional[str] = Form(None),
+    hardware_decode: Optional[bool] = Form(None),
     game: Optional[str] = Form(None),
     local_whisper: Optional[bool] = Form(None),
     burn_after_translation: Optional[bool] = Form(None),
@@ -1649,13 +1947,12 @@ async def retry_failed_job(
     cookie_payload = None
     try:
         restart = bool(_form_value(restart))
-        secret = _resolve_request_api_key(api_key, api_key_storage)
         model = _clean_text(model, "模型名称", required=False, limit=200)
         round2_model = _clean_text(
             round2_model, "Round 2 模型名称",
             required=False, limit=200,
         )
-        options = {}
+        options = _performance_form_updates(locals())
         if model:
             options["model"] = model
         base_url_value = _form_value(base_url)
@@ -1700,8 +1997,11 @@ async def retry_failed_job(
             raise HTTPException(422, "粘贴 Cookie 时认证方式必须选择 cookies.txt")
         if has_pasted:
             cookie_payload = parse_youtube_cookie_text(pasted_cookies)
-        if options:
-            _persist_user_settings(options)
+        existing_options = manager.get(job_id).get("options", {})
+        endpoint = options.get("base_url", existing_options.get("base_url", ""))
+        secret = _resolve_request_api_key(
+            api_key, api_key_storage, base_url=endpoint, settings=options,
+        )
         return _public_payload(manager.retry_failed(
             job_id, secret, restart=restart,
             translation_options=options or None,
@@ -1818,9 +2118,10 @@ def batch_retry_jobs(payload: dict):
     needs_key = not is_download and not bool(profile[-1])
     secret = _resolve_request_api_key(
         payload.get("api_key", ""), payload.get("api_key_storage", "secure"),
+        base_url=str((jobs[0].get("options") or {}).get("base_url") or ""),
     )
     if needs_key and not secret:
-        raise HTTPException(422, "请先配置 API Key")
+        raise HTTPException(422, "请先保存 API Key")
     restart = bool(payload.get("restart", False))
     result = {"queued": [], "errors": {}}
     for job_id in ids:

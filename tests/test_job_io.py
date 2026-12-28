@@ -16,6 +16,8 @@ class Store:
 
 @pytest.fixture
 def io_manager(tmp_path, monkeypatch):
+    from pipeline import media_timeline
+    monkeypatch.setattr(media_timeline, 'probe_media_duration_ms', lambda *a, **k: 1000)
     root = tmp_path / 'jobs'
     root.mkdir()
     monkeypatch.setattr(jobs_module, 'JOBS_ROOT', root)
@@ -37,19 +39,19 @@ def io_manager(tmp_path, monkeypatch):
 def watch_reads(manager, root, monkeypatch):
     loads, scans = [], []
     load = manager._load
-    glob = Path.glob
+    iterdir = Path.iterdir
 
     def observed_load(job_id):
         loads.append(job_id)
         return load(job_id)
 
-    def observed_glob(path, pattern):
+    def observed_iterdir(path):
         if path == root:
-            scans.append(pattern)
-        return glob(path, pattern)
+            scans.append(True)
+        return iterdir(path)
 
     monkeypatch.setattr(manager, '_load', observed_load)
-    monkeypatch.setattr(Path, 'glob', observed_glob)
+    monkeypatch.setattr(Path, 'iterdir', observed_iterdir)
     return loads, scans
 
 
@@ -127,7 +129,7 @@ def install_completed_video(manager, root, job_id):
     subtitle = folder / 'final.zh.srt'
     output = folder / 'final.zh.burned.mp4'
     video.write_bytes(b'synthetic media')
-    subtitle.write_bytes(b'synthetic subtitle')
+    subtitle.write_bytes(b'1\n00:00:00,000 --> 00:00:01,000\nSynthetic subtitle\n')
     output.write_bytes(b'synthetic output')
     job = manager._load(job_id)
     job['artifacts'] = {'video':str(video), subtitle.name:str(subtitle), output.name:str(output)}
@@ -144,9 +146,9 @@ def test_list_never_hashes_media_or_recursively_sizes_workspaces(io_manager, mon
         install_completed_video(manager, root, job_id)
     hashes, traversals = [], []
     fingerprint = manager._burn_input_fingerprint
-    rglob = Path.rglob
+    tree_bytes = jobs_module.tree_bytes
     monkeypatch.setattr(manager, '_burn_input_fingerprint', lambda *args: hashes.append(True) or fingerprint(*args))
-    monkeypatch.setattr(Path, 'rglob', lambda path, pattern: traversals.append(path) or rglob(path,pattern))
+    monkeypatch.setattr(jobs_module, 'tree_bytes', lambda path: traversals.append(path) or tree_bytes(path))
     listed = manager.list()
     assert len(listed) == 4
     assert hashes == [] and traversals == []
@@ -162,7 +164,7 @@ def test_input_changes_still_force_strict_export_validation(io_manager, monkeypa
     manager, root, _ = io_manager
     subtitle = install_completed_video(manager, root, 'job-0')
     assert manager.get('job-0')['burned_video_current'] is True
-    subtitle.write_bytes(b'changed synthetic subtitle')
+    subtitle.write_bytes(b'1\n00:00:00,000 --> 00:00:01,000\nChanged synthetic subtitle\n')
     manager.list()
     assert manager.get('job-0')['burned_video_current'] is False
     submitted = []
@@ -205,9 +207,11 @@ def test_summary_api_remains_authenticated_and_default_detail_verifies_media(io_
     client = TestClient(app_module.app)
     try:
         assert client.get('/api/jobs/job-0?summary=true').status_code == 401
-        assert client.post('/api/session/bootstrap', headers={
+        response = client.post('/api/session/bootstrap', headers={
             'X-Subtitle-Bootstrap':tokens[1], 'Origin':'http://testserver',
-        }).status_code == 200
+        })
+        assert response.status_code == 200
+        client.headers['X-Subtitle-Proof'] = response.json()['proof_token']
         hashes = []
         fingerprint = manager._burn_input_fingerprint
         monkeypatch.setattr(manager, '_burn_input_fingerprint', lambda *args: hashes.append(True) or fingerprint(*args))
