@@ -137,3 +137,20 @@
     transition: none !important;
   }
 }
+
+/* Compact dock. The sprite keeps the existing drag and gesture handlers. */
+.web-pet {
+  width:196px; height:60px; left:calc(100vw - 216px); top:calc(100vh - 76px);
+}
+.web-pet::after { display:none }
+.web-pet .web-pet__sprite {
+  display:block; position:absolute; left:12px; top:7px; height:var(--web-pet-frame-height);
+  width:var(--web-pet-frame-width); background:none; padding:0; box-shadow:none;
+}
+.web-pet .pet-picker {display:flex; gap:8px; align-items:center;position:absolute;right:13px;top:18px}
+.web-pet .pet-picker button {
+  width:24px;height:24px; padding:0; border-radius:50%;
+  background-size:800% 900%; background-repeat:no-repeat; background-position:0 0;
+}
+.web-pet .pet-picker button[aria-pressed=true] { outline:1.5px solid var(--blue);outline-offset:1px;background-color:var(--cream) }
+.web-pet .web-pet__tools { top:-31px;bottom:auto }

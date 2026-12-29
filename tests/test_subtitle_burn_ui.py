@@ -25,7 +25,7 @@ def test_burned_video_uses_existing_artifact_download_and_cache_pins():
     assert "下载带字幕视频" in script
     assert "需核对信号 0" in page
     assert "自动处理完成的条目不会再次拦截视频生成" in page
-    assert "app.css?v=20261015-timing-v49" in page
-    assert "app.js?v=20261028-followup-q32" in page
-    assert "app.css?v=20261015-timing-v49" in api_tests
-    assert "app.js?v=20261028-followup-q32" in api_tests
+    assert "app.css?v=20261229-sky3" in page
+    assert "app.js?v=20261229-sky3" in page
+    assert "app.css?v=20261229-sky3" in api_tests
+    assert "app.js?v=20261229-sky3" in api_tests

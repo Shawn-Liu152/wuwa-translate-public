@@ -7,13 +7,14 @@
   <meta name="description" content="本地视频字幕翻译、术语管理与风险审校工作台">
   <title>视频字幕翻译工作台</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/app.css?v=20261015-timing-v49">
-  <link rel="stylesheet" href="/static/pet.css?v=20260729-pet-fit1">
+  <link rel="stylesheet" href="/static/app.css?v=20261229-sky3">
+  <link rel="stylesheet" href="/static/pet.css?v=20261228-pet6">
+  <link rel="stylesheet" href="/static/sky.css?v=20261229-sky3">
 </head>
 <body class="workbench-active empty-state">
   <a class="skip-link" href="#main-content">跳到主要内容</a>
   <p id="view-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
-  <div class="grain" aria-hidden="true"></div>
+  <div id="wall" aria-hidden="true"></div>
   <dialog id="session-recovery" aria-labelledby="session-recovery-title" aria-describedby="session-recovery-note">
     <h2 id="session-recovery-title">会话已失效</h2>
     <p>这不是任务为空，已保存的任务不会因此删除。</p>
@@ -22,90 +23,30 @@
     <button type="button" id="session-reconnect">重新连接</button>
   </dialog>
 
-  <aside class="rail">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true">译</span>
-      <div>
-        <b>字幕工作台</b>
-        <small translate="no">SUBTITLE STUDIO</small>
-        <small class="creator-watermark" translate="no">b站：加藤惠soft</small>
-      </div>
+  <header class="page-header workbench-header">
+    <div class="identity">
+      <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+      <button type="button" id="portrait" aria-label="更换头像" aria-haspopup="dialog"><img src="/static/assets/phoebe-glasses-cover.jpg" alt="菲比" width="56" height="56"></button>
+      <div><h1>鸣潮字幕工作台</h1><small class="creator-watermark" translate="no">b站：加藤惠soft</small></div>
     </div>
-
-    <nav aria-label="工作台导航">
-      <button type="button" class="nav active" data-view="workbench" aria-pressed="true" aria-controls="workbench">
-        <span class="nav-index" aria-hidden="true">01</span><span>工作台</span>
-      </button>
-      <button type="button" class="nav" data-view="review" aria-pressed="false" aria-controls="review">
-        <span class="nav-index" aria-hidden="true">02</span><span>风险审校</span>
-        <span class="nav-count" id="risk-nav-count" aria-label="待处理风险" hidden>0</span>
-      </button>
-      <button type="button" class="nav" data-view="settings" aria-pressed="false" aria-controls="settings">
-        <span class="nav-index" aria-hidden="true">03</span><span>设置与帮助</span>
-      </button>
+    <nav class="switcher" aria-label="工作台导航">
+      <button type="button" class="nav active" data-view="workbench" aria-pressed="true" aria-controls="workbench">工作台<span class="nav-count" id="risk-nav-count" aria-label="待处理风险" hidden>0</span></button>
+      <button type="button" class="nav" data-view="glossary" aria-pressed="false" aria-controls="glossary">术语</button>
+      <button type="button" class="nav" data-view="settings" aria-pressed="false" aria-controls="settings">设置</button>
     </nav>
-
-    <div class="rail-more" aria-label="更多工具">
-      <span class="rail-more-label">更多工具</span>
-      <button type="button" class="nav nav-more" data-view="glossary" aria-pressed="false" aria-controls="glossary">
-        <span class="nav-index" aria-hidden="true">·</span><span>术语表</span>
-      </button>
-      <button type="button" class="nav nav-more" data-view="prompt" aria-pressed="false" aria-controls="prompt">
-        <span class="nav-index" aria-hidden="true">·</span><span>提示词</span>
-      </button>
-      <button type="button" class="nav nav-more" data-view="guide" aria-pressed="false" aria-controls="guide">
-        <span class="nav-index" aria-hidden="true">·</span><span>使用说明</span>
-      </button>
-      <button type="button" class="nav nav-more" data-view="faq" aria-pressed="false" aria-controls="faq">
-        <span class="nav-index" aria-hidden="true">·</span><span>常见问题</span>
-      </button>
+    <div class="header-actions" aria-label="工作台操作">
+      <button class="round" id="spot-open" aria-label="快速搜索" title="搜索任务与术语 (Ctrl + K)" data-glyph="search"></button>
+      <button class="round" id="wall-open" aria-label="背景" title="背景" data-glyph="picture" aria-haspopup="dialog"></button>
+      <button type="button" class="new-task-button blue" data-open-new-task aria-label="新建翻译任务"><i data-glyph="add"></i>新建</button>
     </div>
-
-    <div class="rail-foot">
-      <span class="service-status"><span class="dot" aria-hidden="true"></span> 本地服务</span>
-      <small id="health" aria-live="polite">检测中…</small>
-      <small class="app-version" id="app-version" translate="no">v0.2.0-beta.7</small>
-    </div>
-  </aside>
-
+  </header>
   <main id="main-content">
-    <header class="page-header workbench-header">
-      <div class="hero-copy">
-        <p class="eyebrow" translate="no">PHOEBE JIUBI / SUBTITLE LAB</p>
-        <h1>把每一句，都捞回来</h1>
-        <p class="page-lead">双源对齐、术语统一、风险复核。把素材交给菲比，长视频也会替你认真盯完。</p>
-      </div>
-      <figure class="jiubi-sticker">
-        <img src="/static/assets/phoebe-jiubi.png" alt="菲比啾比表情" width="220" height="220">
-        <span class="phoebe-bubble" aria-hidden="true">我盯着进度呢！</span>
-        <figcaption>
-          <a href="https://commons.moegirl.org.cn/File%3A%E8%8F%B2%E6%AF%94%E8%A1%A8%E6%83%85%E5%8C%85-%E8%8F%B2%E6%AF%94%E5%95%BE%E6%AF%94.png"
-             target="_blank" rel="noopener noreferrer">图片来源</a>
-        </figcaption>
-      </figure>
-      <div class="header-actions" aria-label="工作台操作">
-        <button type="button" class="new-task-button" data-open-new-task>
-          <span aria-hidden="true">＋</span> 新建翻译任务
-        </button>
-        <button type="button" class="refresh-button" id="refresh" aria-label="刷新任务">
-          <span aria-hidden="true">↻</span> 刷新
-        </button>
-      </div>
-    </header>
-
-    <section class="flow-overview empty-state-only" aria-labelledby="flow-title">
-      <div class="flow-intro">
-        <p class="eyebrow" translate="no">WORKFLOW</p>
-        <h2 id="flow-title">四步，字幕就拉好了</h2>
-      </div>
-      <ol class="flow-steps">
-        <li><span>1</span><div><b>获取素材</b><small>粘贴链接或上传 SRT</small></div></li>
-        <li><span>2</span><div><b id="flow-source-evidence">补充源语言证据</b><small>YouTube / Whisper / 剪映</small></div></li>
-        <li><span>3</span><div><b>AI 翻译</b><small>按术语表分批处理</small></div></li>
-        <li><span>4</span><div><b>审校并导出</b><small>确认风险项后下载</small></div></li>
-      </ol>
-    </section>
-
+    <nav class="subnav switcher" aria-label="设置与帮助" hidden>
+      <button type="button" id="general-tab">偏好设置</button>
+      <button type="button" class="nav nav-more" data-view="prompt" aria-pressed="false" aria-controls="prompt">提示词</button>
+      <button type="button" class="nav nav-more" data-view="guide" aria-pressed="false" aria-controls="guide">使用说明</button>
+      <button type="button" class="nav nav-more" data-view="faq" aria-pressed="false" aria-controls="faq">常见问题</button>
+    </nav>
     <dialog id="new-task-dialog" class="new-task-dialog" aria-labelledby="new-job-title" aria-modal="true">
       <div class="new-task-dialog-shell">
         <div class="panel-head new-task-dialog-head">
@@ -161,6 +102,15 @@
               <p class="field-help">支持 01:08:00 或 68:00，可附毫秒。只翻译和下载所选片段；精确剪切可能需要重编码。</p>
             </div>
             <p class="form-note" id="url-note" aria-live="polite"></p>
+
+            <details class="task-hints-disclosure">
+              <summary>本片背景与临时词对（可选，仅本任务生效）</summary>
+              <div class="task-hints-fields">
+                <label for="url-video-context">本片背景<input id="url-video-context" name="video_context" maxlength="800" autocomplete="off" placeholder="例如：鸣潮 4.1 新角色哀莫西什立绘预告反应"></label>
+                <label for="url-job-glossary">临时词对<textarea id="url-job-glossary" name="job_glossary_input" rows="2" autocomplete="off" spellcheck="false" placeholder="每行或逗号分隔，例如：Amethyst=哀莫西什&#10;Reze=蕾塞"></textarea></label>
+                <small class="field-help">只影响当前任务，不会写入全局术语表；请勿填写隐私或密钥。</small>
+              </div>
+            </details>
 
             <details class="advanced-settings quick-advanced">
               <summary>高级设置</summary>
@@ -283,6 +233,14 @@
                 <label for="video-upload">视频或音频 <em>可选，用于复核高风险片段</em></label>
                 <input id="video-upload" type="file" name="video" accept="video/*,audio/*">
               </div>
+              <details class="task-hints-disclosure">
+                <summary>本片背景与临时词对（可选，仅本任务生效）</summary>
+                <div class="task-hints-fields">
+                  <label for="upload-video-context">本片背景<input id="upload-video-context" name="video_context" maxlength="800" autocomplete="off" placeholder="例如：鸣潮 4.1 新角色哀莫西什立绘预告反应"></label>
+                  <label for="upload-job-glossary">临时词对<textarea id="upload-job-glossary" name="job_glossary_input" rows="2" autocomplete="off" spellcheck="false" placeholder="每行或逗号分隔，例如：Amethyst=哀莫西什&#10;Reze=蕾塞"></textarea></label>
+                  <small class="field-help">只影响当前任务，不会写入全局术语表；请勿填写隐私或密钥。</small>
+                </div>
+              </details>
               <button class="run-button prepare-button" type="submit">
                 <span class="button-label">上传素材并创建任务</span><span aria-hidden="true">→</span>
               </button>
@@ -299,7 +257,9 @@
         <section class="jobs panel" aria-labelledby="jobs-title">
           <div class="jobs-title-row">
             <p class="eyebrow" translate="no">RECENT RUNS</p>
-            <h2 id="jobs-title">最近任务</h2>
+            <h2 id="jobs-title">任务</h2>
+            <button class="round" id="refresh" data-glyph="reload" aria-label="刷新任务" title="刷新"></button>
+            <button class="round" id="filters" data-glyph="sliders" aria-label="筛选与批量操作" title="筛选与批量操作" aria-expanded="false"></button>
             <span id="job-count" class="step-label">0 个任务</span>
           </div>
           <div id="job-status-summary" class="job-status-summary" role="group" aria-label="任务状态摘要">
@@ -343,6 +303,16 @@
           </div>
         </section>
         <div class="task-detail-scroll">
+          <section id="welcome" class="flow-overview empty-state-only" aria-labelledby="flow-title">
+            <div class="welcome-content">
+              <img src="/static/assets/phoebe-jiubi.png" alt="菲比啾比表情" width="98" height="98">
+              <h2 id="flow-title">开始一条新字幕</h2>
+              <p>粘贴视频链接，或把素材拖到窗口</p>
+              <button class="blue" data-open-new-task><i data-glyph="add"></i>新建翻译任务</button>
+              <button type="button" id="keys-open">键盘快捷键 <kbd>?</kbd></button>
+            </div>
+          </section>
+          <button id="return-focus" hidden>← 返回字幕</button>
           <section class="detail panel" id="detail" aria-live="polite">
             <div class="detail-tablist" role="tablist" aria-label="任务详情">
               <button type="button" id="detail-tab-overview" class="detail-tab" role="tab"
@@ -387,14 +357,18 @@
 
     <section id="review" class="view" aria-label="风险审校">
       <section class="review-panel panel">
-        <div class="panel-head">
-          <div>
-            <p class="eyebrow" translate="no">RISK QUEUE</p>
-            <h2>风险审校</h2>
+        <div class="focus-top">
+          <div><h2 id="focus-title">审校</h2><div id="focus-meta"></div></div>
+          <div class="focus-buttons">
+            <button id="focus-burn"><i data-glyph="video"></i>压制</button>
+            <button id="focus-export"><i data-glyph="download"></i>导出 SRT</button>
+            <button id="focus-more" data-glyph="more" aria-label="更多操作" title="更多操作" aria-expanded="false"></button>
           </div>
-          <div class="filters">
+        </div>
+        <div class="review-tools" hidden>
+          <div class="tools-row">
             <label class="sr-only" for="risk-search">按关键词筛选风险</label>
-            <input type="search" id="risk-search" class="risk-search-input" placeholder="筛选原文 / 译文 / 原因 / #编号" autocomplete="off">
+            <input type="search" id="risk-search" class="risk-search-input" placeholder="筛选原文 / 译文 / #编号" autocomplete="off">
             <label class="sr-only" for="risk-filter">风险状态</label>
             <select id="risk-filter" autocomplete="off">
               <option value="unresolved" selected>待我处理</option>
@@ -406,32 +380,7 @@
               <option value="advisory">仅供参考</option>
               <option value="">全部风险</option>
             </select>
-            <button type="button" class="icon-button" id="load-risks" title="刷新风险" aria-label="刷新风险">↻</button>
-          </div>
-        </div>
-        <section class="review-task-context" id="review-task-context" aria-live="polite">
-          <div class="review-task-identity">
-            <span class="review-task-cover" id="review-task-cover" aria-hidden="true">审</span>
-            <div>
-              <span class="review-task-label">当前审校任务</span>
-              <b id="review-task-title">尚未选择已完成任务</b>
-              <small id="review-task-meta">可直接在这里选择任务，不必返回工作台</small>
-            </div>
-          </div>
-          <label class="review-task-picker" for="review-task-select">
-            <span>切换已完成任务</span>
-            <select id="review-task-select" name="review_task" autocomplete="off" disabled>
-              <option value="">正在读取任务…</option>
-            </select>
-          </label>
-        </section>
-        <p class="hint">选择已完成任务后，这里会并排展示两路英文、首轮译文与自动修正；保存后生成 <code translate="no">final.reviewed.zh.srt</code>，不会覆盖模型原始产物。</p>
-        <section id="review-delivery" class="overview-download" aria-live="polite" hidden></section>
-        <div id="risk-summary" class="risk-summary" aria-live="polite"></div>
-        <div class="review-toolbar">
-          <div class="review-bulk-actions">
-            <button type="button" id="bulk-recommended">批量采用推荐结果</button>
-            <button type="button" id="bulk-verify">全部确认无误</button>
+            <button type="button" id="show-detail">任务详情</button>
           </div>
           <div class="review-bulk-replace" role="group" aria-label="同类译名批量替换">
             <input type="text" id="bulk-replace-find" placeholder="查找译文词（如 伦）" autocomplete="off" aria-label="查找待审译文中的词">
@@ -440,11 +389,37 @@
             <span id="bulk-replace-count" class="review-replace-count" aria-live="polite" hidden></span>
             <button type="button" id="bulk-replace-apply">批量改译</button>
           </div>
+          <section id="review-delivery" class="overview-download" aria-live="polite" hidden></section>
+        </div>
+        <div class="legacy-hidden" hidden aria-hidden="true">
+          <button type="button" id="review-keys" tabindex="-1">键盘快捷键</button>
+          <button type="button" id="load-risks" tabindex="-1">刷新风险</button>
+          <button type="button" id="bulk-verify" tabindex="-1">全部确认无误</button>
+          <section class="review-task-context" id="review-task-context">
+            <span class="review-task-cover" id="review-task-cover">审</span>
+            <b id="review-task-title"></b>
+            <small id="review-task-meta"></small>
+            <select id="review-task-select" name="review_task" autocomplete="off" disabled>
+              <option value="">正在读取任务…</option>
+            </select>
+          </section>
+          <div id="risk-summary" class="risk-summary"></div>
           <span class="shortcut-hint">快捷键：1 Round 1 · 2 Round 2 · E 编辑 · P 听原声 · Enter 保存 · Esc 退出编辑 · J/K 切换</span>
+        </div>
+        <div id="finish-card" hidden>
+          <i data-glyph="check"></i><h2>必审项已清零</h2>
+          <p id="finish-info"></p>
+          <div><button class="blue" id="finish-burn"><i data-glyph="video"></i>压制视频</button><button id="finish-cover" hidden><i data-glyph="picture"></i>下载封面</button><button id="finish-folder"><i data-glyph="folder"></i>打开输出文件夹</button><button id="finish-capcut">送进剪映 <i data-glyph="launch"></i></button></div>
+          <button id="copy-source"><i data-glyph="copy"></i>复制原视频出处信息</button>
+        </div>
+        <div class="focus-bar">
+          <div id="focus-index"></div>
+          <button type="button" id="bulk-recommended" class="bulk-recommend-btn" hidden>采用推荐结果</button>
         </div>
         <div id="risk-list" class="risk-list" aria-live="polite">
           <div class="empty">尚未选择已完成任务</div>
         </div>
+        <button id="next-card" hidden></button>
         <nav id="risk-pagination" class="risk-pagination" aria-label="风险分页" hidden>
           <button type="button" id="risk-prev">上一页</button>
           <span id="risk-page-status"></span>
@@ -527,6 +502,13 @@
     </section>
 
     <section id="settings" class="view" aria-label="设置">
+      <div class="sky-prefs"><a class="deerflow" href="https://deerflow.tech" target="_blank" rel="noopener noreferrer" title="Created By Deerflow">Created By Deerflow</a>
+        <button type="button" id="notifications" aria-pressed="false"><i data-glyph="bell"></i>完成通知 <span>关</span></button>
+        <button type="button" id="settings-keys">键盘快捷键 <kbd>?</kbd></button>
+        <span class="service-status">本地服务</span><small id="health" aria-live="polite">检测中…</small>
+      <small class="app-version" id="app-version" translate="no">v0.2.0-beta.3</small>
+<a href="https://commons.moegirl.org.cn/File%3A%E8%8F%B2%E6%AF%94%E8%A1%A8%E6%83%85%E5%8C%85-%E8%8F%B2%E6%AF%94%E5%95%BE%E6%AF%94.png"
+             target="_blank" rel="noopener noreferrer">图片来源</a></div>
       <form id="app-settings-form">
         <div class="settings-heading">
           <div>
@@ -697,6 +679,8 @@
           <span>英</span><i>→</i><span>中</span>
           <b>字幕说明书</b>
         </div>
+            <details class="guide-note"><summary>如何撤回刚才的放行？</summary><p>单句放行后有 5 秒可以撤回。倒计时结束才会保存。关闭或刷新页面会取消尚未提交的操作，已经提交的记录请在审校筛选中查看。批量操作仍需单独确认。</p></details>
+            <details class="guide-note"><summary>本地图片、拖放和粘贴如何使用？</summary><p>头像与壁纸保存在此浏览器的当前站点，不会上传。粘贴链接可预填新任务。拖入本地素材时，仍需提供主字幕和辅助字幕。按 ? 查看快捷键。</p></details>
       </div>
 
       <nav class="manual-route-grid" aria-label="按当前情况选择说明">
@@ -709,7 +693,7 @@
         <section class="manual-main" id="guide-first-run" aria-labelledby="guide-first-title">
           <div class="manual-section-head">
             <span class="manual-tab">FIRST RUN</span>
-            <div><h3 id="guide-first-title">完整流程，六步够了</h3><p>黄色是需要你操作的地方，蓝色由程序处理。</p></div>
+            <div><h3 id="guide-first-title">完整流程，六步够了</h3><p><span id="flow-source-evidence">补充源语言证据</span>时可选用辅助字幕。</p></div>
           </div>
           <ol class="manual-timeline">
             <li>
@@ -1194,6 +1178,40 @@
     </section>
   </main>
 
+  <div id="drop-layer" hidden><div><i data-glyph="upload"></i>松开以添加素材<small>视频、音频或 SRT 字幕</small></div></div>
+  <div id="undo-stack" role="status" aria-live="polite"></div>
+  <dialog class="sky-pop anchor" id="appearance" aria-labelledby="wall-title">
+    <div class="sky-row"><b id="wall-title">工作台背景</b><span id="wall-status"></span></div>
+    <div class="themes"><button data-theme="day">晴昼</button><button data-theme="stars">星海</button><button data-theme="phoebe">菲比</button><button data-theme="plain">纯白</button></div>
+    <label>玻璃通透度<input type="range" id="glass-alpha" min="0" max="100" value="38"></label>
+    <label>背景模糊度<input type="range" id="glass-blur" min="0" max="48" value="24"></label>
+    <button class="pick" id="pick-wall"><i data-glyph="upload"></i>选择本地图片…</button>
+    <div class="sky-row"><div class="switcher"><button data-mode="light">浅色玻璃</button><button data-mode="dark">暗色玻璃</button></div><button id="reset-wall">恢复默认</button></div>
+    <input id="wall-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+    <small role="status"></small>
+  </dialog>
+  <dialog class="sky-pop anchor" id="avatar-picker" aria-label="选择头像">
+    <b>工作台头像</b><button data-face="glasses"><img src="/static/assets/phoebe-glasses-cover.jpg" alt="">戴眼镜菲比</button>
+    <button data-face="jiubi"><img src="/static/assets/phoebe-jiubi.png" alt="">菲比啾比</button>
+    <button id="pick-face"><i data-glyph="upload"></i>上传自定义头像</button>
+    <input id="face-file" type="file" accept="image/png,image/jpeg,image/webp" hidden><small role="status"></small>
+  </dialog>
+  <dialog id="spot" class="sky-pop" aria-label="快速搜索">
+    <label><i data-glyph="search"></i><input id="spot-query" type="search" autocomplete="off" placeholder="搜索任务或术语" role="combobox" aria-label="搜索任务或术语" aria-controls="matches" aria-expanded="true"><kbd>Esc</kbd></label>
+    <div id="matches" role="listbox"></div>
+  </dialog>
+  <dialog id="key-sheet" class="sky-pop" aria-label="键盘快捷键">
+    <div class="sky-row"><h2>键盘快捷键</h2><button data-close-sky aria-label="关闭">×</button></div>
+    <div id="key-map"></div>
+  </dialog>
+  <dialog id="term-sheet" class="sky-pop" aria-label="存进鸣潮术语表">
+    <form><div class="sky-row"><h2>存进鸣潮术语表</h2><button type="button" data-close-sky aria-label="关闭">×</button></div>
+      <label>原文词<input required id="quick-source" autocomplete="off"></label>
+      <label>中文译名<input required id="quick-zh" autocomplete="off"></label>
+      <label>分类<select id="quick-category"></select></label>
+      <small role="status"></small><button type="submit" class="blue">保存术语</button>
+    </form>
+  </dialog>
   <dialog class="workbench-dialog" id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
     <form method="dialog">
       <span class="dialog-mark" aria-hidden="true">!</span>
@@ -1210,10 +1228,11 @@
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <a class="deerflow" href="https://deerflow.tech" target="_blank" rel="noopener noreferrer" title="Created By Deerflow">Created By Deerflow</a>
-  <script src="/static/pet.js?v=20260729-pets4"></script>
+
+  <script src="/static/pet.js?v=20261228-pet5"></script>
   <script src="/static/workbench-formatters.js?v=20260911-format1"></script>
   <script src="/static/workbench-core.js?v=20260930-possession-core6"></script>
-  <script src="/static/app.js?v=20261028-followup-q32"></script>
+  <script src="/static/sky.js?v=20261229-sky3"></script>
+  <script src="/static/app.js?v=20261229-sky3"></script>
 </body>
 </html>

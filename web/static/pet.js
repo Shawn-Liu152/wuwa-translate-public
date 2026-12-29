@@ -100,7 +100,7 @@
   const motionReduced = () => reducedMotion.matches || motionReducedByApp;
 
   const configureCanvas = () => {
-    const scale = smallScreen.matches ? 0.42 : 0.5;
+    const scale = 0.22;
     drawWidth = Math.round(FRAME_WIDTH * scale);
     drawHeight = Math.round(FRAME_HEIGHT * scale);
     const ratio = Math.max(1, window.devicePixelRatio || 1);
@@ -282,6 +282,8 @@
     currentPetId = petId;
     settings.petId = petId;
     pet.dataset.pet = petId;
+    pet.querySelectorAll("[data-pet-choice]").forEach(button =>
+      button.setAttribute("aria-pressed", String(button.dataset.petChoice === petId)));
     summon.textContent = currentPet().summon;
     summon.title = `叫回${currentPet().name}`;
     summon.setAttribute("aria-label", `叫回${currentPet().name}宠物`);
@@ -470,6 +472,23 @@
     }
   });
 
+  const picker = document.createElement("div");
+  picker.className = "pet-picker";
+  for (const [id, entry] of Object.entries(PET_CATALOG)) {
+    const choice = document.createElement("button");
+    choice.type = "button";
+    choice.dataset.petChoice = id;
+    choice.title = entry.name;
+    choice.setAttribute("aria-label", "切换为" + entry.name);
+    choice.setAttribute("aria-pressed", String(id === currentPetId));
+    choice.style.backgroundImage = "url(" + entry.src + ")";
+    choice.onclick = () => {
+      switchPet(id);
+      window.dispatchEvent(new CustomEvent("studio-pet", {detail: id}));
+    };
+    picker.append(choice);
+  }
+  pet.append(picker);
   const onViewportChange = () => {
     const rect = pet.getBoundingClientRect();
     settings.left = rect.left;

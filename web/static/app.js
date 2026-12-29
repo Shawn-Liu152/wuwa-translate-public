@@ -847,6 +847,7 @@ function updateProgressView(payload) {
 function updateSelectedJobCardProgress(job) {
   const card = document.querySelector(`#jobs-list .job[data-id="${CSS.escape(job?.id || '')}"]`);
   if (!card) return;
+  globalThis.Studio?.progress(job,card);
   const stageNode = card.querySelector('.job-stage-line > span');
   if (stageNode) stageNode.textContent = stageLabel(job);
   const {total, progressPercent} = translationProgress(job);
@@ -1275,7 +1276,7 @@ function renderJobCard(job) {
         ${thumbnail
           ? `<img class="job-thumbnail" data-thumbnail="${thumbnail}" alt="" width="112" height="63" loading="lazy">`
           : '<span class="job-thumbnail job-thumbnail-placeholder" aria-hidden="true">菲</span>'}
-        <span class="job-card-copy"><span class="job-top"><span class="job-title">${escapeHtml(jobTitle(job))}</span>${displayStatus(job.status)}</span>
+        <span class="job-card-copy">${globalThis.Studio?.compact(job) || ''}<span class="job-top"><span class="job-title">${escapeHtml(jobTitle(job))}</span>${displayStatus(job.status)}</span>
         <span class="job-meta"><span>${escapeHtml(jobLanguagePair)} · ${escapeHtml(job.metadata?.channel || stageLabel(job))}</span><time datetime="${escapeHtml(job.created_at)}">${escapeHtml(formatDate(job.created_at))}</time></span>
         <span class="job-facts">${job.metadata?.duration ? `${formatDuration(job.metadata.duration)} · ` : ''}${job.disk_bytes == null ? '大小见详情' : formatBytes(job.disk_bytes)}${job.metrics?.quality?.union_subtitles ? ` · ${metricNumber(job.metrics.quality.union_subtitles)} 条字幕` : ''}${job.status === 'completed' ? ` · 字幕耗时 ${formatDuration(job.elapsed_seconds)} · 字幕完成于 ${formatDate(job.completed_at || job.updated_at)}` : ''}</span>
         <span class="job-stage-line"><span>${escapeHtml(stageLabel(job))}</span>${total ? `<b>${progressPercent}%${etaSeconds ? ` · 约 ${formatDuration(etaSeconds)}` : ''}</b>` : ''}</span>
@@ -1397,7 +1398,7 @@ function applySelectedJobRefresh(job) {
     activeRiskKeys.detail = '';
     $('#risk-list')?.removeAttribute('aria-busy');
     celebrateCompletion(job);
-    if (!job.options?.dry_run && (activeDetailTab === 'risk' || $('#review')?.classList.contains('active'))) {
+    if (!job.options?.dry_run && (activeDetailTab === 'risk' || $('#review')?.classList.contains('active') || (globalThis.Studio && $('#workbench')?.classList.contains('active')))) {
       loadRisks({ preservePage: true });
     }
   }
@@ -1415,6 +1416,7 @@ function replaceJobCard(job) {
     return;
   }
   allJobs[index] = job;
+  globalThis.Studio?.jobs(allJobs);
   renderJobSummary(allJobs);
   const existing = document.querySelector(`[data-wrap-id="${CSS.escape(job.id)}"]`);
   if (!jobMatchesCurrentFilters(job)) {
@@ -1499,6 +1501,7 @@ async function loadJobs(options = {}) {
     const jobs = await transport.get('/api/jobs');
     if (requestVersion !== jobsRequestVersion) return;
     allJobs = jobs;
+    globalThis.Studio?.jobs(jobs);
     let current = jobs.find(job => job.id === selectedJob?.id);
     if (current?.summary_only) {
       const currentId = current.id;
@@ -2169,6 +2172,7 @@ async function selectJob(id, { preserveRiskPage = false } = {}) {
   if (!await confirmDiscardRiskEdit()) return;
   riskDirty = false;
   const previousJobId = selectedJob?.id || '';
+  globalThis.Studio?.selecting(id);
   const version = ++selectionVersion;
   stopStream();
   $('#detail')?.setAttribute('aria-busy', 'true');
@@ -2178,9 +2182,10 @@ async function selectJob(id, { preserveRiskPage = false } = {}) {
     selectedJob = job;
     if (previousJobId !== job.id) {
       activeDetailTab = 'overview';
+      if (previousJobId && $('#risk-search')) $('#risk-search').value = '';
       /* 唯一筛选状态源：切换任务时重置共享 select 与分页 */
       const sharedFilter = $('#risk-filter');
-      if (sharedFilter) {
+      if (sharedFilter && !(preserveRiskPage && !previousJobId && new URLSearchParams(location.search).has('risk'))) {
         sharedFilter.value = appSettings.risk_default_filter || 'unresolved';
       }
       riskPage = 1;
@@ -2806,6 +2811,7 @@ function bindDetailRiskTabInteractions(root) {
     riskItems = applyRiskFilter(allRiskItems);
     renderRiskPage();
     renderDetailRiskTab();
+    globalThis.Studio?.sync();
     syncUrl({ riskFilter: currentRiskFilter(), page: riskPage });
   });
   root.querySelectorAll('[data-detail-risk-refresh], [data-detail-risk-retry]').forEach(button => {
@@ -2909,6 +2915,8 @@ function renderDetailRiskTab({ error = '' } = {}) {
 }
 
 function renderDetailEmpty(message = '') {
+  globalThis.Studio?.sync();
+  if (message && globalThis.Studio) showToast(message, 'error');
   const copy = message ? escapeHtml(message) : '点一条任务，菲比继续';
   const descriptions = {
     overview: '这里会显示进度、待办操作、产物与技术日志',
@@ -2927,6 +2935,7 @@ function renderDetailEmpty(message = '') {
 
 function renderDetail() {
   renderReviewDelivery();
+  globalThis.Studio?.sync();
   if (!selectedJob) {
     renderDetailEmpty();
     return;
@@ -3109,17 +3118,23 @@ function diffTokens(left = '', right = '') {
 }
 
 async function confirmDiscardRiskEdit() {
+  if (globalThis.Studio?.busy()) {
+    showToast('正在确认放行，可先撤回或等待保存', 'warning');
+    return false;
+  }
   if (!riskDirty || riskSaving) return true;
-  return confirmAction({
+  const discard = await confirmAction({
     title: '放弃未保存的字幕修改？',
     message: '当前文本框的人工编辑尚未保存。离开后这些修改无法恢复。',
     confirmLabel: '放弃修改',
     danger: true,
   });
+  if (discard) globalThis.Studio?.discarded();
+  return discard;
 }
 
 function setActiveRisk(card) {
-  if (!card) return;
+  if (!card || card.hidden) return;
   const surface = card.closest('.risk-list') || document;
   const surfaceKey = surface.matches?.('[data-detail-risk-list]') ? 'detail' : 'review';
   surface.querySelectorAll('.risk.is-active').forEach(item => {
@@ -3130,6 +3145,7 @@ function setActiveRisk(card) {
   card.setAttribute('aria-current', 'true');
   activeRiskKeys[surfaceKey] = card.dataset.key || '';
   prefetchRiskClipAround(card);
+  globalThis.Studio?.active(card);
 }
 
 async function saveRiskCard(card, action, useRound2 = false) {
@@ -3154,6 +3170,13 @@ async function saveRiskCard(card, action, useRound2 = false) {
   if (useRound2 && !submitText) {
     feedback.textContent = 'Round 2 没有修正结果';
     return false;
+  }
+  if (globalThis.Studio) {
+    return globalThis.Studio.stage(card, item, {
+      state: action, round2_text: submitText,
+      remember_for_future: action === 'resolved' && rememberForFuture,
+      memory_error_type: memoryErrorType,
+    });
   }
   riskSaving = true;
   buttons.forEach(button => { button.disabled = true; });
@@ -3522,6 +3545,7 @@ function bindRiskCards(target) {
         return;
       }
       if (button.dataset.generateRound2 === '1') {
+        if (globalThis.Studio?.busy()) return showToast('请先等待单句放行完成', 'warning');
         const payload = new FormData();
         try {
           await api(`/api/jobs/${selectedJob.id}/risks/${encodeURIComponent(item.key)}/round2`, { method: 'POST', body: payload });
@@ -3533,10 +3557,11 @@ function bindRiskCards(target) {
       await saveRiskCard(card, button.dataset.action, button.dataset.useRound2 === '1');
     };
   });
+  globalThis.Studio?.decorate(target);
   const surfaceKey = target.matches('[data-detail-risk-list]') ? 'detail' : 'review';
   const activeKey = activeRiskKeys[surfaceKey];
   const active = activeKey && target.querySelector(`.risk[data-key="${CSS.escape(activeKey)}"]`);
-  setActiveRisk(active || target.querySelector('.risk'));
+  setActiveRisk((active && !active.hidden) ? active : target.querySelector('.risk:not([hidden])'));
 }
 
 function renderRiskPage() {
@@ -3707,6 +3732,7 @@ async function loadRisks({ preservePage = false } = {}) {
     if (!preservePage) riskPage = 1;
     renderRiskPage();
     renderDetailRiskTab();
+    globalThis.Studio?.loaded(requestedJobId);
     syncUrl({
       riskFilter: $('#risk-filter')?.value || 'unresolved',
       page: riskPage,
@@ -3722,6 +3748,7 @@ async function loadRisks({ preservePage = false } = {}) {
       <button type="button" data-retry="risks">重新读取审校队列</button>
     </div>`;
     renderDetailRiskTab({ error: error.message });
+    globalThis.Studio?.sync();
   } finally {
     if (requestVersion === risksRequestVersion) target.removeAttribute('aria-busy');
   }
@@ -3825,12 +3852,22 @@ $('#url-form').addEventListener('submit', async event => {
     await persistUserSettingsForm(event.target);
     form = new FormData(event.target);
     form.delete("api_key");
+    const rawContext = String(form.get("video_context") || "").trim();
+    if (rawContext) form.set("video_context", rawContext);
+    else form.delete("video_context");
+    const rawGlossary = String(form.get("job_glossary_input") || "");
+    form.delete("job_glossary_input");
+    const parsedOverrides = globalThis.Studio?.parseTermOverrides?.(rawGlossary);
+    if (parsedOverrides) form.set("job_glossary_overrides", JSON.stringify(parsedOverrides));
+    else form.delete("job_glossary_overrides");
     ["download_video", "download_subtitles", "download_thumbnail", "local_whisper", "burn_after_translation", "segment_pipeline", "hardware_decode"].forEach(key => {
       if (!form.has(key)) form.set(key, "false");
     });
     saveFormMemory(event.target);
     const job = await api("/api/jobs/from-url", { method: "POST", body: form });
     note.textContent = '';
+    if (event.target.elements.video_context) event.target.elements.video_context.value = '';
+    if (event.target.elements.job_glossary_input) event.target.elements.job_glossary_input.value = '';
     closeNewTaskDialog();
     await loadJobs();
     await selectJob(job.id);
@@ -3855,10 +3892,20 @@ $('#job-form').addEventListener('submit', async event => {
   const note = $('#form-note');
   note.textContent = '正在上传并创建任务…';
   const form = new FormData(event.target);
-  saveFormMemory(event.target);
   try {
+    const rawContext = String(form.get("video_context") || "").trim();
+    if (rawContext) form.set("video_context", rawContext);
+    else form.delete("video_context");
+    const rawGlossary = String(form.get("job_glossary_input") || "");
+    form.delete("job_glossary_input");
+    const parsedOverrides = globalThis.Studio?.parseTermOverrides?.(rawGlossary);
+    if (parsedOverrides) form.set("job_glossary_overrides", JSON.stringify(parsedOverrides));
+    else form.delete("job_glossary_overrides");
+    saveFormMemory(event.target);
     const job = await api('/api/jobs', { method: 'POST', body: form });
     note.textContent = '';
+    if (event.target.elements.video_context) event.target.elements.video_context.value = '';
+    if (event.target.elements.job_glossary_input) event.target.elements.job_glossary_input.value = '';
     closeNewTaskDialog();
     await loadJobs();
     await selectJob(job.id);
@@ -4521,11 +4568,13 @@ function announceView(panel) {
 
 async function activateView(view, { sync = true, focus = sync } = {}) {
   view = normalizeNavigationView(view);
+  const openReviewFocus = view === 'review';
+  if (openReviewFocus) view = 'workbench';
   const leavingReview = view !== 'review' && document.getElementById('review')?.classList.contains('active');
   const leavingDetailRisk = view !== 'workbench'
     && document.getElementById('workbench')?.classList.contains('active')
     && activeDetailTab === 'risk';
-  if ((leavingReview || leavingDetailRisk) && !await confirmDiscardRiskEdit()) return;
+  if ((leavingReview || leavingDetailRisk || (view !== 'workbench' && document.body.classList.contains('focus-mode'))) && !await confirmDiscardRiskEdit()) return;
   if (leavingReview || leavingDetailRisk || (view !== 'review' && view !== 'workbench')) riskDirty = false;
   const button = Array.from(document.querySelectorAll('.nav'))
     .find(candidate => candidate.dataset.view === view);
@@ -4541,14 +4590,16 @@ async function activateView(view, { sync = true, focus = sync } = {}) {
   button.setAttribute('aria-current', 'page');
   panel.classList.add('active');
   document.body.classList.toggle('workbench-active', view === 'workbench');
+  globalThis.Studio?.view(view);
   if (focus) {
     focusViewHeading(panel);
     announceView(panel);
   }
   if (sync) syncUrl({ view, jobId: selectedJob?.id });
   if (view === 'glossary') loadGlossary($('#glossary-search')?.value || '');
-  if (view === 'review') {
+  if (openReviewFocus) {
     if (!allJobs.length) await loadJobs();
+    globalThis.Studio?.focusReview?.();
     renderReviewTaskContext();
     loadRisks();
   }
@@ -4723,6 +4774,7 @@ $('#risk-next').onclick = async () => {
 };
 
 async function bulkReview(useRecommended) {
+  if (globalThis.Studio?.busy()) return showToast("请等待单句放行完成", "warning");
   if (!selectedJob || !riskItems.length) return;
   const total = riskItems.length;
   const label = useRecommended ? '采用每条推荐结果' : '全部确认 Round 1 无误';
@@ -4846,6 +4898,7 @@ function planBulkRiskReplace(items, rawFind, rawReplace) {
 }
 
 async function bulkReplaceRiskText() {
+  if (globalThis.Studio?.busy()) return showToast("请等待单句放行完成", "warning");
   if (!selectedJob) return;
   const findInput = $('#bulk-replace-find');
   const replaceInput = $('#bulk-replace-with');
@@ -4916,6 +4969,7 @@ if ($('#risk-search')) {
     riskPage = 1;
     riskItems = applyRiskFilter(allRiskItems);
     renderRiskPage();
+    globalThis.Studio?.sync();
     if (typeof renderDetailRiskTab === 'function') renderDetailRiskTab();
   });
 }
@@ -4935,12 +4989,14 @@ if ($('#bulk-replace-with')) {
 }
 
 document.addEventListener('keydown', event => {
-  if (!document.getElementById('review')?.classList.contains('active')) return;
+  if (event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) return;
+  if (!document.getElementById('review')?.classList.contains('active') && !document.body.classList.contains('focus-mode')) return;
   const reviewRiskList = $('#risk-list');
   const card = reviewRiskList?.querySelector('.risk.is-active') || reviewRiskList?.querySelector('.risk');
-  if (!card) return;
+  if (!card || card.hidden || document.body.classList.contains('cleared') || event.repeat && event.key === 'Enter') return;
   const activeTag = document.activeElement?.tagName;
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag);
+  if (activeTag === 'TEXTAREA' && !card.contains(document.activeElement)) return;
   if (event.key === 'Enter' && activeTag === 'TEXTAREA' && !event.shiftKey) {
     event.preventDefault();
     saveRiskCard(card, 'resolved');
@@ -5023,6 +5079,7 @@ async function refreshHealth() {
       ? '基础翻译仍可使用；缺失的可选能力会在需要时不可用。'
       : '下载、转码与本地识别能力均已就绪。';
   applyCapabilityLimits(health);
+  globalThis.Studio?.sync();
 }
 refreshHealth().catch(() => {
   $('#health').textContent = localSessionExpired ? '会话已失效' : '服务不可用';
@@ -5090,9 +5147,13 @@ async function initialize() {
   const requestedJob = params.get('job');
   if (requestedJob && jobs.some(job => job.id === requestedJob)) {
     await selectJob(requestedJob, { preserveRiskPage: true });
+  } else if (globalThis.Studio && ['workbench', 'review'].includes(requestedView)) {
+    const initial = globalThis.Studio.initial(jobs, requestedView);
+    if (initial && !selectedJob) await selectJob(initial.id, { preserveRiskPage: true });
   }
 }
 
+globalThis.Studio?.boot();
 initialize().catch(error => {
   if (error.status === 401) showSessionRecovery();
   else showToast('工作台加载失败，请确认本地服务后刷新', 'error');
@@ -5103,7 +5164,7 @@ window.addEventListener('beforeunload', event => {
   eventSource?.close();
   thumbnailRequests.forEach((_state, image) => releaseThumbnail(image));
   releaseAllRiskClips();
-  if (riskDirty || (promptOriginal && $('#prompt-editor').value !== promptOriginal)) {
+  if (globalThis.Studio?.busy() || riskDirty || (promptOriginal && $('#prompt-editor').value !== promptOriginal)) {
     event.preventDefault();
     event.returnValue = '';
   }

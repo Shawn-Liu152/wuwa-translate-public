@@ -736,7 +736,7 @@ def test_workbench_preserves_visual_identity_without_template_motion():
     page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
     styles = (WEB_ROOT / "static" / "app.css").read_text(encoding="utf-8")
 
-    assert "app.css?v=20261015-timing-v49" in page
+    assert "app.css?v=20261229-sky3" in page
     assert "--ease-authored: cubic-bezier(.16, 1, .3, 1)" in styles
     assert "animation: phoebe-float 7s ease-in-out infinite" in styles
     assert "animation: toast-in .22s var(--ease-authored)" in styles
@@ -748,7 +748,7 @@ def test_workbench_explains_context_memory_and_requires_explicit_reuse():
     page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
     app_script = (WEB_ROOT / "static" / "app.js").read_text(encoding="utf-8")
 
-    assert "app.js?v=20261028-followup-q32" in page
+    assert "app.js?v=20261229-sky3" in page
     assert "生成交付文件" in page
     assert 'id="session-recovery"' in page
     assert '会话已失效' in page
