@@ -44,7 +44,7 @@ def semantic_units(bindings):
     word's end is usually the next *onset*, not measured speech cessation.
     """
     rows = bindings["events"]
-    if len(rows) < 3 or any(r.get("timing_conflict") or r.get("boundary_tie") for r in rows):
+    if len(rows) < 3 or any(r.get("timing_conflict") for r in rows):
         return []
     cut_rows = sum(not _terminal(r["text"].split()[-1]) and
                    not r["text"].endswith((",", ":", ";")) for r in rows[:-1])
@@ -53,17 +53,42 @@ def semantic_units(bindings):
     words = [w for row in rows for w in row["words"]]
     n = len(words)
     tokens = [w["text"].strip() for w in words]
-    if (any(len(t.split()) != 1 for t in tokens)
-            or tokens != [t for r in rows for t in r["text"].split()]
-            or any(w["end_ms"] <= w["start_ms"] for w in words)
-            or any(a["end_ms"] > b["start_ms"] for a, b in zip(words, words[1:]))):
+    ties = {}
+    pos = 0
+    for row in rows:
+        pos += len(row["words"])
+        if row.get("boundary_tie"):
+            ties[pos] = row["boundary_tie"]
+    # Some fine-grained tied tracks also have sparse, indivisible multiword
+    # segments. Do not interpolate their times or enable coarse tracks.
+    sizes = [len(t.split()) for t in tokens]
+    if (not n or min(sizes) < 1 or max(sizes) > 3
+            or sum(s > 1 for s in sizes) > (n // 10 if ties else 0)
+            or [t for token in tokens for t in token.split()] !=
+               [t for row in rows for t in row["text"].split()]
+            or any(w["end_ms"] <= w["start_ms"] for w in words)):
         return []
+    if n in ties:
+        return []
+    # Only a preflight-attested adjacent pair may overlap. Its supplied end
+    # can reach past another word. Keep all crossed cuts closed until clear.
+    ends = [words[0]["end_ms"]]
+    for i, (a, b) in enumerate(zip(words, words[1:]), 1):
+        if i in ties:
+            tie = ties[i]
+            if (a["start_ms"] != tie.get("start_ms") or a["end_ms"] != tie.get("end_ms")
+                    or b["start_ms"] < a["start_ms"]):
+                return []
+        elif a["end_ms"] > b["start_ms"]:
+            return []
+        ends.append(max(ends[-1], b["end_ms"]))
     costs = [float("inf")] * (n+1)
     prior = [-1] * (n+1)
     costs[0] = 0
     # Skipping a genuine gap is discouraged more than a long spoken word.
     missed = [0.0]
     penalty = [0.0]
+    speaker_bound = [0] * (n + 1)
     for i in range(1, n):
         a, b = words[i-1], words[i]
         left, right = tokens[i-1], tokens[i]
@@ -78,18 +103,22 @@ def semantic_units(bindings):
             split = max(0, split-5)
         elif delta >= 450:
             split = max(0, split-1)
-        penalty.append(split if safe_cut(left, right) else float("inf"))
+        locked = ends[i-1] > b["start_ms"]
+        speaker = bool(ties) and not locked and right.startswith(">>")
+        speaker_bound[i+1] = i if speaker else speaker_bound[i]
+        allowed = not locked and (speaker or safe_cut(left.split()[-1], right.split()[0]))
+        penalty.append(split if allowed else float("inf"))
         miss = 40 if gap >= 750 else 9 if stop else 2 if gap >= 450 else 0
         missed.append(missed[-1]+miss)
     penalty.append(0)
     for end in range(1, n+1):
         if penalty[end] == float("inf"):
             continue
-        for start in range(max(0,end-32),end):
+        for start in range(max(speaker_bound[end], end-32), end):
             if costs[start] == float("inf"):
                 continue
             size = end-start
-            duration = words[end-1]["end_ms"]-words[start]["start_ms"]
+            duration = ends[end-1]-words[start]["start_ms"]
             tail = (12 if size <= 3 else 0) + (6 if duration < 850 else 0)
             stretch = (max(0,duration-6250)/900)**2 + (max(0,size-17)/3)**2
             crossing = missed[end-1]-missed[start]
@@ -102,7 +131,7 @@ def semantic_units(bindings):
     while n:
         start = prior[n]
         part = words[start:n]
-        result.append({"start_ms":part[0]["start_ms"], "end_ms":part[-1]["end_ms"],
+        result.append({"start_ms":part[0]["start_ms"], "end_ms":ends[n-1],
                        "event_index":part[0]["event_index"], "text":" ".join(tokens[start:n]),
                        "first":[part[0]["event_index"],part[0]["segment_index"]],
                        "last":[part[-1]["event_index"],part[-1]["segment_index"]],

@@ -64,3 +64,76 @@ def window_evidence(rows, items, keys):
         end = timestamp_to_ms(items[key]["end"])
         matched = [row for a, b, row in timed if a < end and b > start and a < b]
         yield key, matched
+
+
+MAX_LISTEN_MS = 90_000
+MAX_LISTEN_CUES = 15
+
+
+def _signals(item):
+    return [s for s in item.get("semantic_evidence") or ()
+            if s.get("reason") == "asr_context_unverified" and s.get("youtube_text")]
+
+
+def listening_windows(items, *, media_offset_ms=0, media_end_ms=None):
+    """Prefer ASR anomalies, then fit existing audio blockers within one budget."""
+    selected, plan = [], []
+    for item in sorted(items, key=lambda x: (not _signals(x), -int(x.get("score", 0)), x["start"], x["key"])):
+        if not item.get("needs_audio_evidence"):
+            continue
+        start = timestamp_to_ms(item["start"])
+        end = timestamp_to_ms(item["end"])
+        if (end <= max(media_offset_ms, start) or end-start > 57000
+                or (media_end_ms is not None and start >= media_end_ms)):
+            continue
+        proposed = []
+        for window in build_windows([*selected, item], padding_ms=1500, merge_gap_ms=1000):
+            a = max(window.start_ms, media_offset_ms)
+            b = min(window.end_ms, media_end_ms) if media_end_ms is not None else window.end_ms
+            if b > a:
+                proposed.append(AudioWindow(a, b, window.keys))
+        if (sum(w.end_ms-w.start_ms for w in proposed) <= MAX_LISTEN_MS
+                and not any(x.end_ms > y.start_ms for x,y in zip(proposed, proposed[1:]))):
+            selected.append(item)
+            plan = proposed
+            if len(selected) == MAX_LISTEN_CUES:
+                break
+    return plan
+
+
+def listening_comparisons(window, items, words):
+    """Project local word times back to absolute time. Exclude padding from diffs."""
+    import difflib
+    import re
+    local = []
+    for a, b, text in words:
+        if not 0 <= a < b <= window.end_ms - window.start_ms:
+            raise ValueError("invalid local evidence time")
+        local.append(Subtitle(len(local)+1, ms_to_timestamp(a), ms_to_timestamp(b), text))
+    rows = remap_local_subtitles(local, window.start_ms)
+    result = {}
+    for key, matched in window_evidence(rows, items, window.keys):
+        item = items[key]
+        signals = _signals(item)
+        source = " ".join(dict.fromkeys(s["youtube_text"] for s in signals))
+        if not source:
+            source = item.get("primary_evidence") or item.get("source_text") or item.get("english") or ""
+        text = " ".join(w.text for w in matched)
+        pattern = r"[^\W_]+(?:['’][^\W_]+)*"
+        left, right = (re.findall(pattern, s) for s in (source, text))
+        normalized = lambda seq: [t.casefold().replace("’", "'") for t in seq]
+        diff = []
+        if matched:
+            for op,a,b,c,d in difflib.SequenceMatcher(None, normalized(left), normalized(right),
+                                                       autojunk=False).get_opcodes():
+                if op != "equal":
+                    diff.append({"op":op, "youtube":" ".join(left[a:b]), "whisper":" ".join(right[c:d])})
+        result[key] = dict(
+            status="observed" if matched else "empty", youtube_text=source, whisper_text=text,
+            source_spans=[s["source_span"] for s in signals], diff=diff,
+            start_ms=timestamp_to_ms(item["start"]), end_ms=timestamp_to_ms(item["end"]),
+            window_start_ms=window.start_ms, window_end_ms=window.end_ms,
+            words=[dict(start_ms=timestamp_to_ms(w.start), end_ms=timestamp_to_ms(w.end),
+                        text=w.text) for w in matched],
+        )
+    return result

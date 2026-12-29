@@ -2963,6 +2963,7 @@ def _collect_local_evidence(
     source_language: str = "en",
     media_offset_ms: int = 0,
     media_end_ms: int | None = None,
+    youtube_single_source: bool = False,
 ) -> None:
     """Load Whisper once and transcribe all audio-dependent risk windows."""
     generated_items = load_generated_risks(risk_path)
@@ -2972,6 +2973,15 @@ def _collect_local_evidence(
         for item in results_payload.get("items", [])
         if item.get("key")
     }
+    if youtube_single_source and source_language == "en":
+        from pipeline.listening import collect
+        collect(video_path, evidence_dir, generated_items, result_by_key, include_keys or set(),
+                _run_cancellable, cancel_check, media_offset_ms=media_offset_ms,
+                media_end_ms=media_end_ms)
+        save_round2_results(results_path, result_by_key.values(),
+                            metrics=results_payload.get("metrics", {}),
+                            risk_sha256=file_sha256(risk_path))
+        return
     evidence_items = [
         item
         for item in generated_items
@@ -3545,9 +3555,11 @@ def run_long_video(
         _atomic_json(paths["final"] + ".task-evidence.json", task_pack)
 
     review_context = video_context
-    if source_language == "en" and game == "wuwa" and video_context.get("youtube_single_source"):
+    if source_language == "en" and video_context.get("youtube_single_source"):
         from pipeline.preprocess.english_asr import english_alerts
-        review_context = {**video_context, "_asr_alerts": english_alerts(parse_srt(primary_source_srt))}
+        alerts = english_alerts(parse_srt(primary_source_srt),
+                                profile="combined" if game == "wuwa" else "generic")
+        review_context = {**video_context, "_asr_alerts": alerts}
 
     cue_classes: dict[int, CueClass] = {}
     round1_input = paths["union"]
@@ -3844,6 +3856,11 @@ def _finalize_translation(
         if not video:
             raise ValueError("--local-whisper requires --video")
         blocking_keys = _blocking_risk_keys(risks)
+        context = video_context or {}
+        single = source_language == "en" and context.get("youtube_single_source")
+        media_end = context.get("clip_end_ms")
+        if single and context.get("_media_end_ms") is not None:
+            media_end = min(media_end, context["_media_end_ms"]) if media_end is not None else context["_media_end_ms"]
         _collect_local_evidence(
             video,
             paths["risk_generated"],
@@ -3854,7 +3871,8 @@ def _finalize_translation(
             include_keys=blocking_keys,
             source_language=source_language,
             media_offset_ms=int((video_context or {}).get("clip_start_ms", 0) or 0),
-            media_end_ms=(video_context or {}).get("clip_end_ms"),
+            media_end_ms=media_end,
+            **({"youtube_single_source": True} if single else {}),
         )
 
     if dry_run:

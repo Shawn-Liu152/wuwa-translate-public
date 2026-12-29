@@ -9,19 +9,70 @@ _BROKEN = re.compile(
     r"['’](?!t\b)[a-z]{2,}\b", re.I)
 _GAME = re.compile(r"\b(?:game|characters?|units?|Rover|trailer|Wuthering Waves|WuWa|resonators?)\b", re.I)
 _LAW = re.compile(r"\b(?:court|legal|lawsuit|legislation|lawyers?|policy|criminal|copyright|statute|police)\b", re.I)
-_RULES = (
+_GENERAL = (
     (_BROKEN, "疑似损坏的否定缩写"),
+    (re.compile(r"\b(?:I|he|she|it|we|they|you|that|who)['’](?:ll|ve|re|s|d|m)[a-z]{3,}\b", re.I),
+     "疑似缩写与后词粘连"),
+    (re.compile(r"\b[A-Za-z]+(?:\ufffd|Ã.|â€.)[A-Za-z]+\b|\b[A-Za-z]*[bcdfghjklmnpqrstvwxyz]{9,}[a-z]+\b"),
+     "疑似编码损坏或异常词形"),
+    (re.compile(r"\b(?:to|of|in|for|at|by) (?:the|a|an) (?:of|to|at|by) (?:an?|the)\b", re.I),
+     "疑似介词与冠词连续错位"),
+    (re.compile(r"\b(?:he|she|it|we|they|you)(?: [a-z]{3,}s)? (?:am|is|are|was|were) "
+                r"(?:get|take|make|go|play|bring|find|give|put|see|do|tell) (?:the|a|an|my|our|your)\b"),
+     "疑似助动词与谓语错位"),
+)
+_CONTEXT = (
+    (re.compile(r"\bin terms of law\b", re.I), "游戏语境中的疑似同音词"),
+)
+_COMPAT = (
     (re.compile(r"\b(?:Postman anthropocene|Rovo|Transcendo|Peace civilization logo)\b", re.I),
      "疑似专名听错"),
-    (re.compile(r"\bin terms of law\b", re.I), "游戏语境中的疑似同音词"),
     (re.compile(r"\bgot Shona\b", re.I), "疑似词界错误"),
     (re.compile(r"\b(?:going to|gonna) whatever it \w{3,20} is (?:play|do|make) the \w+ again\b", re.I),
      "疑似连续识别错误"),
 )
 
 
-def english_alerts(cues):
+def _name_variants(cues):
+    """Compare a singleton to a recurring internal capitalized token in this track."""
+    from collections import defaultdict
+    seen = defaultdict(list)
+    for cue in cues:
+        for match in re.finditer(r"(?<=[a-z] )([A-Z][a-z]{5,23})\b", cue.text, re.ASCII):
+            seen[match[1]].append(cue)
+    # Index the deletion position too so unrelated shifted names do not match.
+    variants = defaultdict(set)
+    for name, rows in seen.items():
+        if len({r.start for r in rows}) < 3:
+            continue
+        for i in range(3, len(name)):
+            variants[(i, name[:i]+name[i+1:])].add(name)
+        variants[(-1, name)].add(name)
+    for name, rows in seen.items():
+        if len(rows) != 1:
+            continue
+        choices = set()
+        for i in range(3, len(name)):
+            shorter = name[:i]+name[i+1:]
+            choices.update(variants.get((i, shorter), ()))
+            choices.update(variants.get((-1, shorter), ()))
+        choices = {n for n in choices if not name == n+"s"}
+        if len(choices) == 1:
+            cue = rows[0]
+            yield {"start_ms": timestamp_to_ms(cue.start), "end_ms": timestamp_to_ms(cue.end),
+                   "source_span": name, "youtube_text": cue.text, "reason": "asr_context_unverified",
+                   "explanation": "与本片多次出现的 " + next(iter(choices)) + " 拼写相近，请回听确认。"}
+
+
+def english_alerts(cues, *, profile="combined"):
     """Match across adjacent cues, reporting the original pre-normalization span."""
+    if profile not in ("generic", "context", "combined"):
+        raise ValueError("unknown listening profile")
+    rules = _GENERAL
+    if profile != "generic":
+        rules += _CONTEXT
+    if profile == "combined":
+        rules += _COMPAT
     chunks, offsets = [], []
     size = 0
     for cue in cues:
@@ -32,7 +83,7 @@ def english_alerts(cues):
     text = " ".join(chunks)
     results = []
     last = {}
-    for pattern, reason in _RULES:
+    for pattern, reason in rules:
         for match in pattern.finditer(text):
             start = bisect_right(offsets, match.start()) - 1
             end = bisect_right(offsets, match.end()-1) - 1
@@ -56,7 +107,11 @@ def english_alerts(cues):
                 continue
             results.append({"start_ms": begin, "end_ms": finish, "source_span": span,
                             "reason": "asr_context_unverified", "explanation": reason + "，请回听原声确认。"})
+            results[-1]["youtube_text"] = " ".join(chunks[start:end+1])
             last[span.casefold()] = results[-1]
+    marked = {(a["start_ms"], a["source_span"].casefold()) for a in results}
+    results.extend(a for a in _name_variants(cues)
+                   if (a["start_ms"], a["source_span"].casefold()) not in marked)
     for alert in results:
         alert.pop("_bridge", None)
     return sorted(results, key=lambda a: a["start_ms"])

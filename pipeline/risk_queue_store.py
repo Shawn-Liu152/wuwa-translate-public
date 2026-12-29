@@ -22,7 +22,7 @@ REVIEW_SCHEMA_VERSION = 1
 
 _AUTOMATIC_FIELDS = {
     "state", "round2_text", "local_evidence", "local_evidence_text",
-    "local_error", "note",
+    "local_error", "listening_evidence", "note",
 }
 
 
@@ -233,7 +233,7 @@ def merge_risk_views(
         review = review_by_key.get(key, {})
 
         for field in (
-            "local_evidence", "local_evidence_text", "local_error",
+            "local_evidence", "local_evidence_text", "local_error", "listening_evidence",
             "round2_text",
             "errors", "source_span",
             "application_policy", "review_route", "accepted", "applied",
