@@ -160,6 +160,22 @@ _JA_STOPWORDS = {
     # Closed-class Japanese katakana personal pronouns / discourse adverbs
     "オレ", "ボク", "ワタシ", "アタシ", "キミ", "オマエ", "アナタ", "アンタ",
     "アイツ", "コイツ", "ソイツ", "ヤツ", "テメエ", "キサマ", "ホント", "ダメ", "ムリ",
+    # 2026-12-29 q83: Universal everyday game/video katakana loanwords
+    # (mirroring _KO_STOPWORDS; zero WuWa/lore/character proper nouns).
+    "バージョン", "キャラクター", "キャラ", "ストーリー", "スケジュール",
+    "プロフィール", "メインアタッカー", "サブアタッカー", "アタッカー",
+    "サポーター", "ヒーラー", "バフ", "デバフ", "モードチェンジ", "モード",
+    "ガチャ", "スキル", "ゲーム", "イベント", "アップデート", "デザイン",
+    "ビジュアル", "ピックアップ", "コメント", "チャンネル", "ポスト", "ロゴ",
+    "ノイズ", "エフェクト", "カット", "ショート", "タイプ", "パターン",
+    "ライン", "データ", "テキスト", "メディア", "ハイプ", "グッドボタン",
+    "サプライズ", "ドレス", "ハイヒール", "アップ", "バイバイ", "インスタンス",
+    "モチーフ", "シーン", "レベル", "ボス", "マップ", "クエスト", "ダメージ",
+    "パーティー", "パーティ", "ビルド", "ステータス", "ランキング", "コンテンツ",
+    "ティザー", "トレーラー", "プレビュー", "ボイス", "ムービー", "アクション",
+    "バトル", "ポイント", "イメージ", "バランス", "チャンス", "タイミング",
+    "メイン", "サブ", "リアクション", "サムネ", "サムネイル", "ライブ",
+    "アーカイブ", "チャット", "メンバー", "ユーザー", "プレイヤー", "モダリティ",
 }
 
 _KO_PARTICLE_SUFFIX = ("은", "는", "이", "가", "을", "를", "의", "에", "도",
@@ -668,8 +684,75 @@ def _strip_stage_marks(text: str) -> str:
 
 
 def _strip_evidence_prefix(text: str) -> str:
-    """去掉证据前缀标记（如 YouTube union 的 '>> '），canonical 保持干净。"""
-    return re.sub(r"^\s*>>\s*", "", text or "").strip()
+    """去掉证据前缀标记（如 YouTube union 的 '>> '，含多行内说话人标记），canonical 保持干净。"""
+    cleaned = re.sub(r"(?:^|\n)\s*>>+\s*", "\n", text or "")
+    cleaned = re.sub(r"[ \t]+>>+\s*", " ", cleaned)
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    return "\n".join(lines).strip()
+
+
+def _neighbor_spillover_info(
+    longer: str,
+    shorter: str,
+    prev_neighbor: str,
+    next_neighbor: str,
+    source_language: str,
+) -> tuple[float, float]:
+    """Detect when the longer track glued an adjacent already-emitted cue onto the shorter track.
+
+    Matches prev_neighbor against the leading prefix of ``longer`` and
+    next_neighbor against the trailing suffix of ``longer``, then checks
+    whether the remaining body matches ``shorter``.
+    Returns ``(spillover_ratio, remainder_similarity)``.
+    """
+    longer_c = _normalise_for_compare(longer, source_language)
+    shorter_c = _normalise_for_compare(shorter, source_language)
+    if len(shorter_c) < 6 or len(longer_c) <= len(shorter_c) * 1.15:
+        return 0.0, 0.0
+
+    best_spill = 0.0
+    best_rem_sim = 0.0
+
+    # Check tail spillover against next_neighbor
+    next_c = _normalise_for_compare(next_neighbor, source_language)
+    if len(next_c) >= 6:
+        # Search for next_c matching at the tail of longer_c (after at least half of shorter_c)
+        tail_offset = max(4, min(len(longer_c) - 6, len(shorter_c) // 2))
+        tail_slice = longer_c[tail_offset:]
+        m = SequenceMatcher(None, tail_slice, next_c)
+        blocks = [b for b in m.get_matching_blocks() if b.size >= 3]
+        if blocks:
+            matched = sum(b.size for b in blocks)
+            cut_pos = tail_offset + blocks[0].a
+            tail_len = len(longer_c) - cut_pos
+            denom = min(tail_len, len(next_c))
+            spill_ratio = matched / denom if denom >= 6 else 0.0
+            if spill_ratio >= 0.65 and cut_pos >= 6:
+                remainder = longer_c[:cut_pos]
+                rem_sim = SequenceMatcher(None, shorter_c, remainder).ratio()
+                if rem_sim >= 0.58 and spill_ratio > best_spill:
+                    best_spill, best_rem_sim = spill_ratio, rem_sim
+
+    # Check head spillover against prev_neighbor
+    prev_c = _normalise_for_compare(prev_neighbor, source_language)
+    if len(prev_c) >= 6:
+        head_limit = min(len(longer_c) - 6, max(len(prev_c) + 8, len(longer_c) - len(shorter_c) // 2))
+        if head_limit >= 6:
+            head_slice = longer_c[:head_limit]
+            m = SequenceMatcher(None, head_slice, prev_c)
+            blocks = [b for b in m.get_matching_blocks() if b.size >= 3]
+            if blocks:
+                matched = sum(b.size for b in blocks)
+                cut_pos = blocks[-1].a + blocks[-1].size
+                denom = min(cut_pos, len(prev_c))
+                spill_ratio = matched / denom if denom >= 6 else 0.0
+                if spill_ratio >= 0.65 and len(longer_c) - cut_pos >= 6:
+                    remainder = longer_c[cut_pos:]
+                    rem_sim = SequenceMatcher(None, shorter_c, remainder).ratio()
+                    if rem_sim >= 0.58 and spill_ratio > best_spill:
+                        best_spill, best_rem_sim = spill_ratio, rem_sim
+
+    return best_spill, best_rem_sim
 
 
 def arbitrate_candidates(
@@ -709,7 +792,9 @@ def arbitrate_candidates(
     repeated_unknowns = {e for e, count in unknown_freq.items() if count >= 2}
 
     results: Dict[str, ArbitratedUnit] = {}
-    for cand in candidates:
+    cleaned_primaries = [_strip_evidence_prefix((c.primary_evidence or "").strip()) for c in candidates]
+    cleaned_secondaries = [_strip_evidence_prefix((c.secondary_evidence or "").strip()) for c in candidates]
+    for cand_idx, cand in enumerate(candidates):
         primary = (cand.primary_evidence or "").strip()
         secondary = (cand.secondary_evidence or "").strip()
         # 证据前缀（>>）只影响仲裁文本，不进入 canonical；evidence 保留原始
@@ -789,6 +874,32 @@ def arbitrate_candidates(
         secondary_score += secondary_adjustment
         primary_reasons += primary_quality_reasons
         secondary_reasons += secondary_quality_reasons
+
+        # Neighbor-spillover guard (q83): if one track is longer only because it
+        # glued the previous/next already-emitted cue, keep the clean non-duplicating
+        # track rather than letting completeness/length override it and emit duplicates.
+        prev_p = cleaned_primaries[cand_idx - 1] if cand_idx > 0 else ""
+        next_p = cleaned_primaries[cand_idx + 1] if cand_idx + 1 < len(candidates) else ""
+        prev_s = cleaned_secondaries[cand_idx - 1] if cand_idx > 0 else ""
+        next_s = cleaned_secondaries[cand_idx + 1] if cand_idx + 1 < len(candidates) else ""
+        sec_spill, pri_cov = _neighbor_spillover_info(secondary_norm, primary_norm, prev_p, next_p, lang)
+        pri_spill, sec_cov = _neighbor_spillover_info(primary_norm, secondary_norm, prev_s, next_s, lang)
+        if sec_spill >= 0.65 and pri_spill < 0.65 and not _is_fragment(primary_norm, knowledge):
+            unit.canonical_source_text = primary_norm
+            unit.source_decision = "primary"
+            unit.source_confidence = round(max(0.65, primary_score), 3)
+            unit.source_conflict = pri_cov < 0.85
+            unit.reasons = primary_reasons + [f"neighbor_spillover_guard:{sec_spill:.2f}"]
+            results[cand.key] = _finalize_unit(unit, knowledge)
+            continue
+        if pri_spill >= 0.65 and sec_spill < 0.65 and not _is_fragment(secondary_norm, knowledge):
+            unit.canonical_source_text = secondary_norm
+            unit.source_decision = "secondary"
+            unit.source_confidence = round(max(0.65, secondary_score), 3)
+            unit.source_conflict = sec_cov < 0.85
+            unit.reasons = secondary_reasons + [f"neighbor_spillover_guard:{pri_spill:.2f}"]
+            results[cand.key] = _finalize_unit(unit, knowledge)
+            continue
 
         diff = abs(primary_score - secondary_score)
         pair_similarity = SequenceMatcher(

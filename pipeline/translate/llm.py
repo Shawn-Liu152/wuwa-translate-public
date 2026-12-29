@@ -707,6 +707,14 @@ class BaseTranslator(ABC):
         results = []
         for sub in batch:
             translated = found.get(sub.id, "")
+            # YouTube 自动字幕的说话人切换符号 ">>" 仅作源侧边界提示，不应透传到中文成片。
+            if translated and ">>" in sub.text and ">>" in translated:
+                cleaned = re.sub(r"(?:^|\n)\s*>>+\s*", "\n", translated)
+                cleaned = re.sub(r"([。！？，：；!?.,:;])\s*>>+\s*", r"\1", cleaned)
+                cleaned = re.sub(r"\s*>>+\s*", " ", cleaned)
+                cleaned_lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+                if cleaned_lines:
+                    translated = "\n".join(cleaned_lines)
             results.append(TranslateResult(
                 id=sub.id,
                 original=sub.text,

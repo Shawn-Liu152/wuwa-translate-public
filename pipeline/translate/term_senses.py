@@ -11,7 +11,8 @@ def _local_only_term(term, target, scope_layout):
     return old or (scope_layout in {'source-local-v2', 'source-local-v3'} and
                   ((term.casefold() == 'blade' and target == '长刃')
                    or (term.casefold() == 'tide' and target == '黑潮')
-                   or (term.casefold() == 'works' and target == '生效')))
+                   or (term.casefold() == 'works' and target == '生效')
+                   or (term.casefold() == 'ultimate' and target == '大招')))
 
 
 def unscoped_game_terms(glossary, source_language='en', *, scope_layout='source-local-v2'):
@@ -105,6 +106,23 @@ def scoped_term_hints(source, glossary, source_language='en', *, scope_layout='s
             occurrences = _term_occurrences(source, term)
             if occurrences and all(
                 re.match(r'[\s-]+up\b', source[m.end():], re.I) for m in occurrences
+            ):
+                hints.pop(term)
+        elif term.casefold() == 'ultimate' and target == '大招':
+            occurrences = _term_occurrences(source, term)
+            combat_nouns = (
+                r'skills?|abilities|ability|bursts?|attacks?|damage|dmg|animations?|'
+                r'forms?|liberation|resonance|charges?|energy|cooldowns?|cd|'
+                r'multipliers?|scaling|buffs?|debuffs?|casts?|combos?|rotations?|'
+                r'moves?|finishers?|hits?|procs?|crits?|stacks?|gauges?|bars?'
+            )
+            if occurrences and all(
+                re.match(rf'\s+(?!(?:{combat_nouns})\b)[a-z]{{3,}}\b', source[m.end():], re.I)
+                and not re.search(
+                    r'\b(?:cast|use|pop|press|charge|spam|trigger|save|hold|cancel|ult)\b',
+                    source[:m.start()], re.I,
+                )
+                for m in occurrences
             ):
                 hints.pop(term)
     return hints

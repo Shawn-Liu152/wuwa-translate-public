@@ -13,7 +13,7 @@ from typing import Callable, Dict, Iterable, List, Sequence
 
 from pipeline.candidates import SourceCandidate, preferred_source_text
 from pipeline.config import Config
-from pipeline.preprocess.glossary import _english_term_pattern
+from pipeline.preprocess.glossary import _english_term_pattern, korean_term_matches
 from pipeline.entity_resolution import resolve_entity_candidates
 from pipeline.translate.term_senses import (
     literal_term_bindings, has_term_translation, unconfirmed_compound_variants,
@@ -68,12 +68,106 @@ class RiskItem:
         return payload
 
 
+_EN_SCALE_UNITS = {
+    "thousand": 1_000,
+    "million": 1_000_000,
+    "billion": 1_000_000_000,
+}
+_ZH_SCALE_UNITS = {
+    "十亿": 1_000_000_000,
+    "千万": 10_000_000,
+    "百万": 1_000_000,
+    "亿": 100_000_000,
+    "万": 10_000,
+    "千": 1_000,
+}
+_EN_SCALED_NUM_RE = re.compile(
+    r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(thousand|million|billion)?\b",
+    re.IGNORECASE,
+)
+_ZH_SCALED_NUM_RE = re.compile(
+    r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(十亿|千万|百万|亿|万|千)?"
+)
+_ZH_SMALL_DIGIT_CHARS = {
+    "0": ("零", "〇"),
+    "1": ("一", "壹"),
+    "2": ("二", "两", "兩"),
+    "3": ("三",),
+    "4": ("四",),
+    "5": ("五",),
+    "6": ("六",),
+    "7": ("七",),
+    "8": ("八",),
+    "9": ("九",),
+    "10": ("十",),
+}
+
+
+def _normalise_spaced_decimals(text: str) -> str:
+    """Collapse ASR-inserted whitespace inside decimal versions (e.g. '4. 0' -> '4.0')."""
+    return re.sub(r"(\d)\.\s+(\d)", r"\1.\2", text or "")
+
+
 def _numbers(text: str) -> set[str]:
     """Normalise numeric formatting without guessing translated number words."""
+    normalised = _normalise_spaced_decimals(text)
     return {
         re.sub(r"[.,]", "", value)
-        for value in re.findall(r"\d+(?:[.,]\d+)?", text)
+        for value in re.findall(r"\d+(?:[.,]\d+)?", normalised)
     }
+
+
+def _scaled_quantities(text: str, *, chinese: bool) -> list[int]:
+    """Extract exact integer-scaled numeric quantities for EN<->ZH unit equivalence."""
+    from decimal import Decimal, InvalidOperation
+
+    normalised = _normalise_spaced_decimals(text)
+    pattern = _ZH_SCALED_NUM_RE if chinese else _EN_SCALED_NUM_RE
+    units = _ZH_SCALE_UNITS if chinese else _EN_SCALE_UNITS
+    values: list[int] = []
+    for raw_num, raw_unit in pattern.findall(normalised):
+        try:
+            num = Decimal(raw_num.replace(",", ""))
+        except InvalidOperation:
+            continue
+        if raw_unit:
+            mult = units.get(raw_unit if chinese else raw_unit.lower(), 1)
+            num *= mult
+        # Compare at 0.001 precision as exact integers so 1.5 billion == 15亿.
+        values.append(int((num * 1000).to_integral_value()))
+    return sorted(values)
+
+
+def _numbers_equivalent(source: str, translated: str, source_language: str) -> bool:
+    """Return True when machine-readable numbers match directly or by exact scale/numeral rules."""
+    source_nums = _numbers(source)
+    translated_nums = _numbers(translated)
+    if not source_nums or not translated_nums:
+        return True
+    # When BOTH EN and ZH carry explicit scale units (thousand/million/billion
+    # paired with 千/万/亿), compare exact scaled values so "500 million" vs "5亿"
+    # passes while "500 million" vs "500万" is caught. Bare digits vs Chinese scale
+    # ("10000 dollars" vs "1万美元") keep legacy diagnostic_only number_mismatch.
+    if source_language == "en" and (
+        re.search(r"\b(?:thousand|million|billion)\b", source or "", re.IGNORECASE)
+        and re.search(r"十亿|千万|百万|亿|万|千", translated or "")
+    ):
+        src_scaled = _scaled_quantities(source, chinese=False)
+        tgt_scaled = _scaled_quantities(translated, chinese=True)
+        if src_scaled and tgt_scaled:
+            return src_scaled == tgt_scaled
+    if source_nums == translated_nums:
+        return True
+    # Mixed Arabic + Chinese small numerals in one cue (e.g. 星5が2キャラ...12月31日 -> 两个五星...12月31日).
+    if translated_nums < source_nums:
+        missing = source_nums - translated_nums
+        if all(
+            token in _ZH_SMALL_DIGIT_CHARS
+            and any(ch in translated for ch in _ZH_SMALL_DIGIT_CHARS[token])
+            for token in missing
+        ):
+            return True
+    return False
 
 
 def _contains_term(text: str, term: str, source_language: str = "en") -> bool:
@@ -83,6 +177,8 @@ def _contains_term(text: str, term: str, source_language: str = "en") -> bool:
         return unicodedata.normalize("NFKC", term) in unicodedata.normalize("NFKC", text)
     if re.search(r"[A-Za-z0-9]", term):
         return _english_term_pattern(term).search(text) is not None
+    if source_language == "ko":
+        return korean_term_matches(text, term)
     return term in text
 
 
@@ -446,6 +542,7 @@ def _semantic_marker_issues(english: str, translated: str,
         negative_source = re.sub(
             r"(?<!ひ)まもなく|(?<![時期空仲るくぐすつぬぶむ])間もなく"
             r"|少なくとも|非常に|非常口|非常時|不思議"
+            r"|かもしれ(?:ません|ない|なく)"
             r"|死ぬ|往ぬ|去ぬ|たぬき|ぬくもり|ぬるい|ぬれる|ぬぐ|ぬく|ぬすむ|ぬける|ぬけ"
             r"|(?<![\u3040-\u309f\u4e00-\u9fff])(?:いぬ|きぬ|ぬる|ぬし|ぬま|ぬの)",
             " ",
@@ -500,8 +597,16 @@ def _semantic_marker_issues(english: str, translated: str,
         negative_source = english
         if re.search(r"失去(?:了)?意识的", translated):
             negative_source = re.sub(
-                r"(?<!\w)의식이\s+없는(?=\s)", " ", english, count=1,
+                r"(?<!\w)의식이\s+없는(?=\s)", " ", negative_source, count=1,
             )
+        # Korean rhetorical confirmation questions (-지 않아? / -지 않냐? "isn't it?")
+        # naturally map to Chinese affirmative rhetorical tags (…吧？/…吗？);
+        # consume only the trailing question form so any other negation stays checked.
+        _ko_rhet_q = r"지\s*않(?:아|냐|니|아요|나요|습니까)\s*[?？]"
+        if re.search(_ko_rhet_q, negative_source) and re.search(
+            r"(?:吧|吗|呢|呀|啊|嘛)[？?]*", translated,
+        ):
+            negative_source = re.sub(_ko_rhet_q, "?", negative_source, count=1)
         has_negative = bool(re.search(
             r"(?:^|\s)(?:안|못)(?:\s|$)|지\s*않|는\s*건\s*아니|절대.{0,8}않|없",
             negative_source,
@@ -529,6 +634,14 @@ def _semantic_marker_issues(english: str, translated: str,
     negative_source = re.sub(
         r"\b(?:no wonder|no doubt|not only)\b", "", lowered
     )
+    # "Oh, no" is a distress exclamation, not a logical negation. Consume only
+    # the interjection when Chinese conveys distress/exclamation so any real
+    # negation elsewhere in the cue remains checked.
+    if (
+        re.search(r"\boh[,\s]+no\b", negative_source)
+        and re.search(r"完了|糟了|糟糕|天哪|天呐|坏了|不妙|哎呀|大事不好", translated)
+    ):
+        negative_source = re.sub(r"\boh[,\s]+no\b", " ", negative_source, count=1)
     # A complete invitation can be affirmative in Chinese. Require both
     # utterances to match, so an additional negative clause stays visible.
     if (
@@ -824,11 +937,10 @@ def build_risk_queue(
         if boundary_repeat or _has_repeated_clause(english):
             reasons.append("repeated_clause")
             score += 4
-        english_numbers = _numbers(english)
-        translated_numbers = _numbers(text)
         # Only compare machine-readable numbers on both sides. Translating
-        # "100" as "一百" is valid and should not be an automatic risk.
-        if english_numbers and translated_numbers and english_numbers != translated_numbers:
+        # "100" as "一百" or "100 million" as "1亿" is valid and should not be
+        # flagged as a numeric mismatch.
+        if not _numbers_equivalent(english, text, candidate_language):
             reasons.append("number_mismatch")
             score += 5
         preserved_contextual_entities = [
@@ -871,7 +983,20 @@ def build_risk_queue(
         person_hints = {
             term: chinese
             for term, chinese in person_glossary.items()
-            if any(_contains_term(evidence, term, candidate_language) for evidence in evidence_texts)
+            if any(
+                _contains_term(evidence, term, candidate_language)
+                or (
+                    candidate_language == "en"
+                    and len(term) >= 4
+                    and term.isalpha()
+                    and re.search(
+                        rf"(?<![A-Za-z0-9]){re.escape(term)}s(?![A-Za-z0-9])",
+                        evidence,
+                        re.IGNORECASE,
+                    )
+                )
+                for evidence in evidence_texts
+            )
         }
         source_matched_person_targets = set(person_hints.values())
         matched_person_targets = set(source_matched_person_targets)

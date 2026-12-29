@@ -52,8 +52,16 @@ _WRAPPED_STAGE_MUSIC = (
     rf"(?:\s+{_STAGE_MUSIC_VERB}{_STAGE_MUSIC_ADVERB})?|"
     rf"music\s+{_STAGE_MUSIC_VERB}{_STAGE_MUSIC_ADVERB})"
 )
+# Wrapped-only non-speech SFX labels: stripped ONLY when enclosed in brackets
+# (e.g. "[snorts]", "[groaning and screaming]", "[숨을 헐떡임]"), never as bare
+# spoken words ("Screaming!", "Cheering.").
+_WRAPPED_SFX_LABEL = (
+    r"(?:snorts?|groaning(?:\s+and\s+screaming)?|screaming|cheering|"
+    r"gasps?|sighs?|chuckl(?:es|ing)|panting|sobbing|crying|"
+    r"숨을\s*헐떡임)"
+)
 _INLINE_CUE_RE = re.compile(
-    rf"[\[\(\{{\uff08\u3010]\s*(?:{_CUE_LABEL}|{_WRAPPED_STAGE_MUSIC})\s*"
+    rf"[\[\(\{{\uff08\u3010]\s*(?:{_CUE_LABEL}|{_WRAPPED_SFX_LABEL}|{_WRAPPED_STAGE_MUSIC})\s*"
     rf"[\]\)\}}\uff09\u3011]",
     re.IGNORECASE,
 )

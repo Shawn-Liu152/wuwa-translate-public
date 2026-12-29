@@ -60,7 +60,7 @@ _SOURCE_EXCLUSIVE = {
     'ko': re.compile(r'(?:만|뿐|오직|단지|유일)'),
 }
 _CHINESE_GUILLEMET_TITLE = re.compile(r'《([^《》\n]{1,24})》')
-_CHINESE_QUESTION_HINT = re.compile(r'[?？]|吗|呢|什么|怎么|为何|为什么|谁|哪|几|多少|是否|是不是|能不能|会不会|难道|究竟|到底')
+_CHINESE_QUESTION_HINT = re.compile(r'[?？]|吗|呢|什么|怎么|为何|为什么|何不|岂不|何必|谁|哪|几|多少|是否|是不是|能不能|会不会|难道|究竟|到底')
 _URL_PATTERN = re.compile(r'(?:https?://|www\.)\S+', re.I)
 _QUESTION_CLAUSE_PATTERN = re.compile(r'[^。！？!?\n]{0,48}[^\s?？][?？](?=\s|$|["\'”’)\]}])')
 _EN_SPEAKER_UNCERTAINTY = re.compile(
@@ -71,7 +71,7 @@ _EN_SPEAKER_UNCERTAINTY = re.compile(
 )
 _CHINESE_UNCERTAINTY_HINT = re.compile(
     r'不知道|不晓得|不清楚|说不准|说不好|拿不准|不确定|不太确定|不好说|'
-    r'分不清|看不出|猜不出|搞不清|搞不太清|没概念|弄不清|搞不懂|没搞懂|'
+    r'分不清|看不出|猜不出|想不出|想不到|搞不清|搞不太清|没概念|弄不清|搞不懂|没搞懂|'
     r'摸不准|讲不清|说不清|不记得|不太清楚|不好讲|不太明白|搞不明白|'
     r'不太懂|看不懂|听不懂|没把握|难说|不好判断|吃不准|心里没底'
 )

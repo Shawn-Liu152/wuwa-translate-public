@@ -139,7 +139,12 @@ def save_srt(filepath: str, subtitles: List[Subtitle]) -> None:
                 f.write('\n')  # 字幕块之间空行分隔
             f.write(f"{sub.id}\r\n")
             f.write(f"{sub.start} --> {sub.end}\r\n")
-            f.write(f"{sub.text}\r\n")
+            # 过滤前导/内部纯空行，防止写出 "\n\n" 截断 SRT 字幕块；
+            # 空字幕保留为空行以维持原有空条行为。
+            raw_text = sub.text.replace('\r\n', '\n').replace('\r', '\n')
+            non_empty_lines = [line for line in raw_text.split('\n') if line.strip()]
+            safe_text = '\n'.join(non_empty_lines) if non_empty_lines else ''
+            f.write(f"{safe_text}\r\n")
 
 
 def generate_sample_subtitles(count: int = 1000) -> List[Subtitle]:

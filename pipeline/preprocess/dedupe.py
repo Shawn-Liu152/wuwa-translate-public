@@ -757,7 +757,14 @@ def dedupe_youtube_subs(subtitles: list, source_language: str = "en") -> list:
         if overlap > 0:
             # 去掉 cur 开头重复的词，只保留新增部分
             if source_language == "ja":
-                new_text = cur.text[overlap:]
+                # 2026-12-29 q83: YouTube 日语滚动字幕两行间带 '\n'，切片后常残留
+                # 前导换行（"\n..."）；若不剥离，save_srt 会紧接时间戳写出空行，
+                # 导致 parse_srt 按 '\n\n' 切块时吞掉后续全部字幕正文。
+                new_text = "\n".join(
+                    line.strip()
+                    for line in cur.text[overlap:].splitlines()
+                    if line.strip()
+                )
             else:
                 cur_words = cur.text.split()
                 # Codex review fix: _window_tokens 计数不含独立标点 token，

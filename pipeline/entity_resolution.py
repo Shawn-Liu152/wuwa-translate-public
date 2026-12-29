@@ -196,6 +196,10 @@ _EN_COMMON_SINGLE_WORDS = frozenset({
     "tune", "spending", "tingling", "upset", "honorable", "members", "curious",
     "convenience", "salutations", "rivers", "obsessed", "judging",
     "evening", "midnight", "noon", "spring", "summer", "autumn",
+    # 2026-12-29 q83 live 4.0+ audit: ordinary everyday sentence-initial words
+    # (zero lore/character overlap).
+    "somebody", "based", "imagine", "clever", "caught", "greed",
+    "clutch", "dealer", "fold", "raise", "scythe",
 })
 _EN_COMMON_WORDS = frozenset(
     word.casefold() for word in _EN_STOPWORDS
@@ -228,6 +232,7 @@ def _is_sentence_initial_ordinary_morphology(searchable: str, start: int, letter
 
 _EN_LEADING_FUNCTION_WORDS = frozenset({
     "could", "would", "should", "might", "must", "will", "can", "may", "shall",
+    "did", "do", "does", "is", "are", "was", "were", "have", "has", "had",
     "for", "with", "from", "into", "onto", "upon", "over", "under", "after",
     "before", "during", "since", "until", "while", "unless", "although", "though",
     "whether", "some", "every", "either", "neither", "very", "just", "only",
@@ -474,6 +479,26 @@ def _resolve_english_candidates(
                 "classification": "known_entity",
                 "confidence": 1.0,
                 "evidence": "glossary_plural",
+                "requires_review": False,
+                "review_required": False,
+                "auto_replace": False,
+            })
+            continue
+        # Article-dropped exact glossary match (e.g. "Shorekeeper" -> "The Shorekeeper",
+        # "Black Shores" -> "The Black Shores", "Fractsidus" -> "The Fractsidus").
+        article_match = official_lower.get("the " + folded) if len(folded) >= 5 else None
+        if article_match is not None:
+            official_source, official_target = article_match
+            candidates.append({
+                "surface": surface,
+                "official_source": official_source,
+                "official_target": official_target,
+                "canonical_entity": official_source,
+                "canonical_target": official_target,
+                "authority": "glossary",
+                "classification": "known_entity",
+                "confidence": 1.0,
+                "evidence": "glossary_article_optional",
                 "requires_review": False,
                 "review_required": False,
                 "auto_replace": False,

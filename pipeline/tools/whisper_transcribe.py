@@ -1108,9 +1108,9 @@ def main():
     parser.add_argument("input", help="输入视频/音频文件路径")
     parser.add_argument("-o", "--output", default=None,
                         help="输出 SRT 文件路径 (默认: <input>.srt)")
-    parser.add_argument("--model", default="distil-large-v3",
+    parser.add_argument("--model", default=None,
                         choices=["tiny", "base", "small", "medium", "large-v3", "distil-large-v3", "turbo"],
-                        help="模型大小 (默认: distil-large-v3)")
+                        help="模型大小 (默认: 英语 distil-large-v3，非英语 turbo)")
     parser.add_argument("--language", default="en",
                         help="语言代码 (默认: en)")
     vad_mode = parser.add_mutually_exclusive_group()
@@ -1148,6 +1148,21 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if args.model is None:
+        args.model = (
+            "distil-large-v3"
+            if str(args.language or "en").strip().lower() == "en"
+            else "turbo"
+        )
+    elif (
+        args.model.startswith("distil-")
+        and str(args.language or "en").strip().lower() != "en"
+    ):
+        log.warning(
+            "模型 %s 为英语专用模型，识别 %s 建议使用 --model turbo 或 large-v3",
+            args.model, args.language,
+        )
 
     if args.compatible_vad:
         if (not _portable_vad_installed() or args.language not in ("ja", "ko")

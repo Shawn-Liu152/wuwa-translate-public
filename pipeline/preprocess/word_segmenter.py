@@ -15,6 +15,21 @@ CLAUSE = frozenset("and so but yet because when then while if since which althou
 _END = re.compile(r"""[.?!]+['"”’)]*$""")
 _ABBR = re.compile(r"(?i)^(?:mr|mrs|ms|dr|st|vs|prof|e\.g|i\.e|(?:[a-z]\.)+[a-z])\.$")
 _SUFFIX = re.compile(r"(?i)['’](?:s|ve|re|m|d|ll|t)$")
+_BRACKET_TAG = re.compile(r"\[[^\]\n]{1,48}\]")
+
+
+def _atomic_token_size(token: str) -> int:
+    """Count lexical units inside one JSON3 word segment.
+
+    Speaker prefixes ('>> Lady') and bracketed tags ('[ __ ]',
+    '[groaning and screaming]') occupy one timing onset in fine-grained
+    YouTube JSON3 tracks and must not disqualify the track as coarse.
+    """
+    cleaned = re.sub(r"^\s*>>+\s*", "", token).strip()
+    if not cleaned:
+        return 1
+    cleaned = _BRACKET_TAG.sub(" TAG ", cleaned)
+    return len(cleaned.split())
 
 
 def _terminal(text):
@@ -59,11 +74,13 @@ def semantic_units(bindings):
         pos += len(row["words"])
         if row.get("boundary_tie"):
             ties[pos] = row["boundary_tie"]
-    # Some fine-grained tied tracks also have sparse, indivisible multiword
-    # segments. Do not interpolate their times or enable coarse tracks.
-    sizes = [len(t.split()) for t in tokens]
+    # Fine-grained YouTube JSON3 tracks can still contain sparse indivisible
+    # multiword segments ('going to', 'of the'), speaker-prefixed tokens
+    # ('>> Lady'), and bracketed tags ('[ __ ]', '[groaning and screaming]').
+    # Allow bounded sparse multiword segments without enabling coarse tracks.
+    sizes = [_atomic_token_size(t) for t in tokens]
     if (not n or min(sizes) < 1 or max(sizes) > 3
-            or sum(s > 1 for s in sizes) > (n // 10 if ties else 0)
+            or sum(s > 1 for s in sizes) > n // 10
             or [t for token in tokens for t in token.split()] !=
                [t for row in rows for t in row["text"].split()]
             or any(w["end_ms"] <= w["start_ms"] for w in words)):
@@ -104,7 +121,9 @@ def semantic_units(bindings):
         elif delta >= 450:
             split = max(0, split-1)
         locked = ends[i-1] > b["start_ms"]
-        speaker = bool(ties) and not locked and right.startswith(">>")
+        speaker = not locked and right.startswith(">>")
+        if speaker:
+            split = 0
         speaker_bound[i+1] = i if speaker else speaker_bound[i]
         allowed = not locked and (speaker or safe_cut(left.split()[-1], right.split()[0]))
         penalty.append(split if allowed else float("inf"))

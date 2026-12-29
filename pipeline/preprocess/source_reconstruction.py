@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -91,20 +92,19 @@ def build_reconstruction_prompt(
             "只输出重建后的{lang}原句。"
         )
 
-    # 术语表（按本句证据命中的优先，最多 15 条）
+    # 术语表（按本句证据命中的优先，最多 15 条；直接复用已加载的 knowledge，
+    # 避免每次循环重开默认 glossary.db 或绕过隔离 data_dir）
     glossary_rows = []
-    try:
-        from pipeline.preprocess.glossary import load_glossary_db
-        database = load_glossary_db(None)
-        evidence = f"{unit.primary_evidence} {unit.secondary_evidence}"
-        hits = database.extract_from_text(
-            evidence, game="wuwa",
-            source_language=knowledge.source_language,
-        )
-        for source, target in list(hits.items())[:15]:
-            glossary_rows.append(f"{source} = {target}")
-    except Exception:
-        pass
+    evidence = f"{unit.primary_evidence} {unit.secondary_evidence}"
+    if knowledge.source_to_target:
+        for source, target in sorted(
+            knowledge.source_to_target.items(),
+            key=lambda kv: (-len(kv[0]), kv[0]),
+        ):
+            if source and source in evidence:
+                glossary_rows.append(f"{source} = {target}")
+                if len(glossary_rows) >= 15:
+                    break
     if not glossary_rows:
         for term in sorted(knowledge.known_source_terms)[:15]:
             glossary_rows.append(term)
@@ -211,8 +211,11 @@ def _evaluate_reconstruction_acceptance(
     if not required_script.search(proposed):
         return "rejected", ["source_language_mismatch"]
 
-    evidence_numbers = [_NUMBER_RE.findall(text) for text in evidence]
-    proposed_numbers = _NUMBER_RE.findall(proposed)
+    def _extract_nums(value: str) -> List[str]:
+        return _NUMBER_RE.findall(re.sub(r"(\d)\.\s+(\d)", r"\1.\2", value or ""))
+
+    evidence_numbers = [_extract_nums(text) for text in evidence]
+    proposed_numbers = _extract_nums(proposed)
     if evidence_numbers and not any(numbers == proposed_numbers for numbers in evidence_numbers):
         return "rejected", ["number_changed"]
 
@@ -354,6 +357,7 @@ def reconstruct_sources(
     progress_callback=None,
     trace_path: Optional[str] = None,
     cancel_check=None,
+    max_workers: Optional[int] = None,
 ) -> Dict[str, Dict]:
     """对高风险句调用 LLM 重建源文本。
 
@@ -386,6 +390,7 @@ def reconstruct_sources(
 
     # 前后文：按时间序取整个 ordered 列表的相邻句（用全部 canonical/evidence）
     all_keys = sorted(units.keys())
+    prepared = []
     for unit in ordered:
         raise_if_cancelled(cancel_check)
         try:
@@ -393,19 +398,62 @@ def reconstruct_sources(
         except Exception:
             before, after = [], []
         prompt = build_reconstruction_prompt(unit, before, after, knowledge)
-        raw_response = ""
-        error_msg = ""
+        prepared.append((unit, before, after, prompt))
+
+    # 2026-12-29 q83: 真实 translator 若未做 preflight_check，auto 模式下不会启用
+    # 关闭思考控制，导致单句重建走慢思考并耗尽 max_tokens 报 LLMTransientError。
+    # 预检结果写入进程内缓存，后续 Round 1 翻译会直接复用，无额外开销。
+    if prepared:
+        preflight = getattr(translator, "preflight_check", None)
+        if callable(preflight):
+            try:
+                preflight()
+            except PipelineCancelled:
+                raise
+            except Exception:
+                pass
+
+    def _run_one(item):
+        unit, before, after, prompt = item
+        raise_if_cancelled(cancel_check)
         try:
-            # max_tokens=512：推理模型 reasoning 可能占 200+ token；
-            # 256 太小导致 content 为空概率高。
-            response, _, _ = translator._request_api(
-                prompt, max_tokens=512, attempts=3,
+            # max_tokens=1024：即使上游不支持关闭思考，也为长日/韩句保留充足余量，
+            # 防止 reasoning 耗尽配额导致空正文或半句截断。
+            raw_response, _, _ = translator._request_api(
+                prompt, max_tokens=1024, attempts=3,
             )
-            raw_response = response
+            return unit, before, after, raw_response, ""
         except PipelineCancelled:
             raise
         except Exception as exc:
-            error_msg = type(exc).__name__
+            return unit, before, after, "", type(exc).__name__
+
+    if max_workers is None:
+        worker_count = (
+            min(6, len(prepared))
+            if len(prepared) > 1 and hasattr(translator, "_provider_coordinator")
+            else 1
+        )
+    else:
+        worker_count = max(1, min(int(max_workers), len(prepared) or 1))
+
+    outcomes = []
+    if worker_count > 1:
+        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="reconstruct") as pool:
+            futures = [pool.submit(_run_one, item) for item in prepared]
+            try:
+                for fut in futures:
+                    outcomes.append(fut.result())
+            except PipelineCancelled:
+                for fut in futures:
+                    fut.cancel()
+                raise
+    else:
+        for item in prepared:
+            outcomes.append(_run_one(item))
+
+    for unit, before, after, raw_response, error_msg in outcomes:
+        if error_msg:
             results[unit.key] = {
                 "text": "",
                 "decision": "error",

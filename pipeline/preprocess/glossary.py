@@ -24,6 +24,37 @@ from typing import Dict, Iterator, List, Optional, Set, Tuple
 from pipeline.languages import normalize_language_pair
 
 
+_KO_TERM_TAIL_RE = re.compile(
+    r"^(?:(?:들|님|씨|군|양)?"
+    r"(?:이야말로|야말로|이었습니다|였습니다|이었어|였어|이라고|라고|이라는|라는|"
+    r"입니다|입니까|이에요|예요|에게서|한테서|에서는|에서도|으로는|으로도|"
+    r"에서|에게|한테|께서|으로|이랑|하고|까지|부터|마저|조차|밖에|처럼|같이|보다|마다|대로|"
+    r"이라도|라도|이나마|나마|이든|든|이나|나|이야|이다|이라|이고|이며|이면|인데|이죠|인가|인지|이었|"
+    r"은|는|이|가|을|를|의|에|께|로|와|과|랑|도|만|야|아|여|다|라|고|며|면|죠|였|인|긴|건|걸|게)"
+    r"(?:도|만|는|은|까지|부터|요)?)*$"
+)
+
+
+def korean_term_matches(text: str, term: str) -> bool:
+    """Match a Korean term with Hangul left boundary and particle-aware right boundary.
+
+    Prevents short names like ``루시`` (露西) from hijacking longer distinct
+    names such as ``루시엘`` (Lucielle) or ``루시안``, while still matching
+    normal postpositional inflections (``루시는``, ``스카가``, ``방랑자긴``).
+    """
+    normalised_term = unicodedata.normalize("NFKC", (term or "").strip())
+    normalised_text = unicodedata.normalize("NFKC", text or "")
+    if not normalised_term or not normalised_text:
+        return False
+    pattern = re.compile(rf"(?<![\uac00-\ud7af]){re.escape(normalised_term)}")
+    for match in pattern.finditer(normalised_text):
+        tail_match = re.match(r"[\uac00-\ud7af]*", normalised_text[match.end():])
+        tail = tail_match.group(0) if tail_match else ""
+        if not tail or _KO_TERM_TAIL_RE.fullmatch(tail):
+            return True
+    return False
+
+
 @lru_cache(maxsize=1024)
 def _english_term_pattern(source: str) -> re.Pattern:
     """Bound compiled spelling rules; target translations remain uncached."""
@@ -493,16 +524,7 @@ class GlossaryDB:
                     in unicodedata.normalize("NFKC", text)
                 )
             elif source_language == "ko":
-                normalised_term = unicodedata.normalize("NFKC", english)
-                normalised_text = unicodedata.normalize("NFKC", text)
-                # Korean particles attach on the right, so a right word
-                # boundary would hide valid names (스카는).  A left Hangul
-                # boundary is still required to prevent short names from
-                # matching inside unrelated words (메카스카, 당신이).
-                matched_term = re.search(
-                    rf"(?<![\uac00-\ud7af]){re.escape(normalised_term)}",
-                    normalised_text,
-                )
+                matched_term = korean_term_matches(text, english)
             else:
                 matched_term = False
                 for term_match in _english_term_pattern(english).finditer(searchable_text):
