@@ -1991,8 +1991,17 @@ class JobManager(SegmentDeliveryMixin, SourceMediaMixin):
             result["job"] = self._with_summary(job)
             return result
 
+    @staticmethod
+    def _with_job_hints(options):
+        from pipeline.job_context import job_options
+        options = dict(options or {})
+        options.update(job_options(options.pop("video_context", None),
+                                   options.pop("job_glossary_overrides", None)))
+        return options
+
     def create(self, inputs: dict[str, Path],
                options: dict[str, Any] | None = None, secret: str = "") -> dict:
+        options = self._with_job_hints(options)
         job_id = uuid.uuid4().hex[:12]
         workspace = self._workspace(job_id)
         normalized_options = {
@@ -2100,7 +2109,7 @@ class JobManager(SegmentDeliveryMixin, SourceMediaMixin):
         options: dict[str, Any],
         youtube_cookie: bytes | bytearray | None = None,
     ) -> dict:
-        options = {**options, **normalize_range(options)}
+        options = {**self._with_job_hints(options), **normalize_range(options)}
         options["clip_end_requested_ms"] = options.get("clip_end_ms")
         options.pop("clip_start", None)
         options.pop("clip_end", None)
@@ -2360,13 +2369,27 @@ class JobManager(SegmentDeliveryMixin, SourceMediaMixin):
             self._save(job)
             return job
 
+    @staticmethod
+    def _youtube_source_flags(job):
+        artifacts = job.get("artifacts") or {}
+        primary = _source_input(job, "primary_srt", "capcut_en")
+        secondary = _source_input(job, "secondary_srt", "whisper_en")
+        if not primary or str(primary) != str(artifacts.get("youtube_source") or ""):
+            return {}
+        flags = {}
+        if (job.get("source_preflight") or {}).get("segmentation") == "word-v1":
+            flags["word_segmentation"] = "word-v1"
+        if secondary and str(secondary) == str(artifacts.get("empty_secondary_source")):
+            flags["youtube_single_source"] = True
+        return flags
+
     def _download_source_preflight(self, job_id: str, artifacts: dict, options: dict) -> dict:
         summary = {}
         value = artifacts.get('source_preflight_report')
         if value:
             report = json.loads(self._safe_job_path(job_id, value).read_text(encoding='utf-8'))
             summary = {key: report[key] for key in
-                       ('status', 'reason', 'restored_event_count', 'coverage_verification', 'warning')
+                       ('status', 'reason', 'restored_event_count', 'coverage_verification', 'warning', 'segmentation')
                        if key in report}
         if not artifacts.get('source_boundary_audit'):
             return summary
@@ -2391,6 +2414,27 @@ class JobManager(SegmentDeliveryMixin, SourceMediaMixin):
         return {**summary, 'status': 'review_required',
                 'reason': summary.get('reason') if summary.get('status') == 'review_required'
                 else 'clip_boundary_requires_review', 'boundary': boundary}
+
+    def _queue_cover(self, job, generation):
+        from web.downloads import request_cover, _publish_cover
+        if not job["options"].get("download_thumbnail", True) or job["artifacts"].get("thumbnail"):
+            return
+        job_id = job["id"]
+
+        def publish(video_id, data):
+            with self.lock:
+                current = self._load(job_id)
+                if not self._is_current_job(current, generation) or current["artifacts"].get("thumbnail"):
+                    return
+                root = self._workspace(job_id)
+                image = _publish_cover(root, video_id, data)
+                current["artifacts"].update(thumbnail=str(image), youtube_thumbnail=str(image))
+                self._save(current)
+
+        try:
+            request_cover(job["url"], job["workspace"], job["options"].get("proxy", ""), publish)
+        except Exception:
+            LOG.info("已跳过可选封面")
 
     @runtime_budget("download")
     def _run_download(self, job_id: str, api_key: str, generation: int = 0) -> None:
@@ -2451,7 +2495,8 @@ class JobManager(SegmentDeliveryMixin, SourceMediaMixin):
                     # The selected reference controls which source is primary, not
                     # whether independent YouTube evidence should be collected.
                     download_subtitles=options.get("download_subtitles", True),
-                    download_thumbnail=options.get("download_thumbnail", True),
+                    # Register the cover after the task publishes its main artifacts.
+                    download_thumbnail=False,
                     video_quality=options.get("video_quality", "1080"),
                     clip_options=normalize_range(options),
                     allow_missing_subtitles=(
@@ -2498,6 +2543,7 @@ class JobManager(SegmentDeliveryMixin, SourceMediaMixin):
                     artifacts=artifacts, reference_source='youtube', source_preflight=summary,
                 )
                 if waiting is not None:
+                    self._queue_cover(waiting, generation)
                     self._event_if_current(job_id, generation, 'info', message)
                     if defer_media:
                         self.request_source_video(job_id)
@@ -2708,6 +2754,7 @@ class JobManager(SegmentDeliveryMixin, SourceMediaMixin):
                 "info",
                 "自动字幕素材已就绪，可直接开始翻译",
             )
+            self._queue_cover(job, generation)
             if defer_media:
                 self.request_source_video(job_id)
         except (CookieCredentialUnavailable, YouTubeAuthenticationRequired) as error:
@@ -2881,6 +2928,7 @@ class JobManager(SegmentDeliveryMixin, SourceMediaMixin):
             **current,
             **(updates or {}),
         }
+        options = JobManager._with_job_hints(options)
         options["model"] = str(options.get("model", "")).strip()
         options["round2_model"] = str(
             options.get("round2_model", "")
@@ -3447,6 +3495,9 @@ class JobManager(SegmentDeliveryMixin, SourceMediaMixin):
                 diagnostic_callback=diagnostic_callback,
                 data_dir=data_dir,
                 video_context={
+                    **self._youtube_source_flags(job),
+                    **{k: options[k] for k in ("video_context", "job_glossary_overrides")
+                       if options.get(k)},
                     "title": str((job.get("metadata") or {}).get("title", "")),
                     "channel": str((job.get("metadata") or {}).get("channel", "")),
                     **({"duration_seconds":(job.get("metadata") or {}).get("duration")}

@@ -556,6 +556,9 @@ def _balanced_break(text: str, protected_terms: tuple[str, ...]) -> str:
         return text
     import unicodedata
     spans = protected_url_spans(text)
+    # Match each family separately so nested quotation spans stay protected.
+    for opening, closing in (("‘", "’"), ('"', '"'), ("“", "”"), ("「", "」"), ("『", "』"), ("《", "》")):
+        spans.extend(m.span() for m in re.finditer(opening + "[^" + closing + "]+" + closing, text))
     for regex in (_UNBREAKABLE, _CONNECTIVE_RE, _VERSION_NUMBER_RE):
         spans.extend(m.span() for m in regex.finditer(text))
     spans.extend(m.span() for m in re.finditer(r"\d+(?:[.年月日:，,/：\-]\d+)*[年个月日号秒分时万亿倍元％%]?", text))

@@ -1210,6 +1210,14 @@ def parse_youtube_cookie_text(content: str) -> bytearray:
     return encoded
 
 
+def _job_hints(context, terms):
+    from pipeline.job_context import job_options
+    try:
+        return job_options(_form_value(context), _form_value(terms))
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+
+
 @app.post("/api/jobs/from-url")
 async def create_job_from_url(
     url: str = Form(...),
@@ -1240,7 +1248,10 @@ async def create_job_from_url(
     source_language: str = Form("en"),
     target_language: str = Form("zh-CN"),
     youtube_cookies_text: Optional[str] = Form(None),
+    video_context: Optional[str] = Form(None),
+    job_glossary_overrides: Optional[str] = Form(None),
 ):
+    hints = _job_hints(video_context, job_glossary_overrides)
     download_video = bool(_form_value(download_video))
     download_subtitles = bool(_form_value(download_subtitles))
     download_thumbnail = bool(_form_value(download_thumbnail))
@@ -1298,7 +1309,7 @@ async def create_job_from_url(
         return _public_payload(manager.create_from_url(
             url,
             {
-                **translation_snapshot,
+                **translation_snapshot, **hints,
                 "proxy": proxy_value,
                 "download_video": download_video,
                 "download_subtitles": download_subtitles,
@@ -1536,7 +1547,10 @@ async def create_job(
     video: Optional[UploadFile] = File(None),
     source_language: str = Form("en"),
     target_language: str = Form("zh-CN"),
+    video_context: Optional[str] = Form(None),
+    job_glossary_overrides: Optional[str] = Form(None),
 ):
+    hints = _job_hints(video_context, job_glossary_overrides)
     primary = primary_srt if hasattr(primary_srt, "filename") else capcut_en
     secondary = secondary_srt if hasattr(secondary_srt, "filename") else whisper_en
     if primary is None or secondary is None:
@@ -1556,7 +1570,7 @@ async def create_job(
             files["video"] = await persist_upload(video)
         inherited = _translation_settings_snapshot()
         return _public_payload(manager.create(
-            files, options={**inherited, **language_pair}
+            files, options={**inherited, **language_pair, **hints}
         ))
     except ValueError as error:
         for path in files.values():

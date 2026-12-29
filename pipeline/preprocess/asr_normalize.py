@@ -54,8 +54,10 @@ def _patterns(items: tuple[tuple[str, str], ...]):
         if re.search(r"[A-Za-z]", key) and not re.search(
             r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\u3040-\u30ff\u4e00-\u9fff]", key
         ):
+            guard = (r"(?!\s+(?:rates?|chief|chair|policy|governor|meeting|interest|officials?|decision|hike)\b)"
+                     if key.casefold() == "new fed" else "")
             pattern = re.compile(
-                rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])", re.IGNORECASE,
+                rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])" + guard, re.IGNORECASE,
             )
             rules.append((pattern, replacement))
         else:

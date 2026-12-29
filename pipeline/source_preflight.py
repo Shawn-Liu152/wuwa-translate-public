@@ -131,14 +131,22 @@ def preflight_english_source(json3_path, cleaned_srt_path, destination_srt,
                            "bytes": path.stat().st_size})
     bindings = destination.with_suffix(".words.json")
     bindings.parent.mkdir(parents=True, exist_ok=True)
-    atomic_json(bindings, {"schema_version": 1, "source_sha256": tracks[0]["sha256"],
-                           "events": rows})
+    timeline = {"schema_version": 1, "source_sha256": tracks[0]["sha256"], "events": rows}
+    units = []
+    if not conflicts:
+        from pipeline.preprocess.word_segmenter import semantic_units
+        units = semantic_units(timeline)
+        if units:
+            timeline["semantic_units"] = units
+    atomic_json(bindings, timeline)
     if not conflicts:
         save_srt(str(destination), [Subtitle(i + 1, ms_to_timestamp(r["start_ms"]),
-                 ms_to_timestamp(r["end_ms"]), r["text"]) for i, r in enumerate(rows)])
+                 ms_to_timestamp(r["end_ms"]), r["text"]) for i, r in enumerate(units or rows)])
     report = {"schema_version": 1, "status": "review_required" if conflicts else "ready",
               "selected_source": str(cleaned if conflicts else destination),
               "original_source": original.name, "source_tracks": tracks,
+              "segmentation": "word-v1" if units else "original-events",
+              "semantic_unit_count": 0 if conflicts else len(units or rows),
               "speech_event_count": len(rows), "word_segment_count": sum(len(r["words"]) for r in rows),
               "coverage_verification": "event_local_word_offsets",
               "restored_event_count": sum(any(

@@ -730,6 +730,71 @@ def _dedupe_subtitle_variants(
                 pass
 
 
+_COVER_SLOTS = threading.BoundedSemaphore(3)
+
+
+def _cover_bytes(video_id, proxy):
+    """Public image host only, without redirects or task credentials."""
+    import httpx
+    with httpx.Client(timeout=3, follow_redirects=False, trust_env=False,
+                      **({"proxy": proxy} if proxy else {})) as client:
+        for size in ("maxresdefault", "sddefault", "hqdefault"):
+            with client.stream("GET", f"https://i.ytimg.com/vi/{video_id}/{size}.jpg") as response:
+                if response.status_code != 200 or response.headers.get("content-type", "").split(";")[0] != "image/jpeg":
+                    continue
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    data.extend(chunk)
+                    if len(data) > 6 * 1024 * 1024:
+                        raise ValueError("image size limit")
+                if len(data) > 1024 and data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
+                    return data
+    raise ValueError("no public cover")
+
+
+def _publish_cover(output, video_id, data):
+    target = output / (video_id + ".jpg")
+    temp = output / (".cover-" + uuid.uuid4().hex + ".tmp")
+    try:
+        with temp.open("xb") as stream:
+            stream.write(data)
+        # Atomic create. Never replace an existing file or follow a link.
+        os.link(temp, target)
+        return target
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def request_cover(url, output, proxy="", publish=None):
+    """Opportunistic companion to a media download. Never wait on the network."""
+    import logging
+    log = logging.getLogger(__name__)
+
+    def run():
+        try:
+            video_id = extract_video_id(url)
+            if not VIDEO_ID_RE.fullmatch(video_id):
+                return
+            data = _cover_bytes(video_id, proxy)
+            if publish:
+                publish(video_id, data)
+            else:
+                _publish_cover(Path(output), video_id, data)
+        except Exception as error:
+            log.info("跳过可选封面 (%s)", type(error).__name__)
+        finally:
+            _COVER_SLOTS.release()
+
+    if not _COVER_SLOTS.acquire(blocking=False):
+        log.info("封面下载繁忙，已跳过")
+        return
+    try:
+        threading.Thread(target=run, daemon=True, name="youtube-cover").start()
+    except Exception:
+        _COVER_SLOTS.release()
+        log.info("未能启动可选封面下载")
+
+
 def _pick_thumbnail(output: Path, video_id: str) -> Path | None:
     """Return a browser-displayable native thumbnail without media conversion."""
     priorities = {
@@ -1362,7 +1427,8 @@ def run_download(
             artifacts["metadata_json"] = str(metadata_path)
 
     # --- Thumbnail ---
-    if download_thumbnail:
+    if download_thumbnail and not (download_video or download_subtitles):
+        # Explicit cover-only requests deliver the requested file synchronously.
         execute(
             [
                 "--write-thumbnail",
@@ -1372,8 +1438,11 @@ def run_download(
             ],
             "正在下载封面",
         )
+    if download_thumbnail:
         thumbnail = _pick_thumbnail(output, video_id)
         if thumbnail:
-            artifacts["thumbnail"] = str(thumbnail)
+            artifacts["thumbnail"] = artifacts["youtube_thumbnail"] = str(thumbnail)
+        elif download_video or download_subtitles:
+            request_cover(url, output, proxy)
 
     return artifacts

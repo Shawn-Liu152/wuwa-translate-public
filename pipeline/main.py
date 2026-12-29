@@ -734,7 +734,8 @@ def run_pipeline(input_path: str,
                  batch_ready_callback=None,
                  translation_parallelism: int = 3,
                  manifest_storage: str | None = None,
-                 display_layout: str = "legacy") -> int:
+                 display_layout: str = "legacy",
+                 source_json3: str | None = None) -> int:
     """
     运行完整翻译管道。
 
@@ -771,6 +772,17 @@ def run_pipeline(input_path: str,
     if output_path is None:
         basename = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(Config.OUTPUT_DIR, f"{basename}.zh.srt")
+    if source_json3 is not None:
+        if source_language != "en":
+            raise ValueError("Word timing requires an English JSON3 track")
+        from pipeline.source_preflight import preflight_english_source
+        report = preflight_english_source(
+            source_json3, input_path, str(output_path)+".en.preflight.srt",
+            str(output_path)+".source-preflight.json")
+        if report["status"] != "ready":
+            raise ValueError("JSON3 与字幕不一致，请先核对原始字幕")
+        input_path = report["selected_source"]
+        dedupe = False
     if model is None:
         model = Config.LLM_MODEL
     if api_key is None:
@@ -2080,6 +2092,7 @@ def main():
         description="YouTube 英文 SRT 字幕自动翻译管道 — 鸣潮专用"
     )
     parser.add_argument("input", help="输入 SRT 文件路径")
+    parser.add_argument("--source-json3", help="同一英文字幕轨的 JSON3 词级时间轴")
     parser.add_argument("-o", "--output", default=None,
                         help="输出 SRT 文件路径 (默认: output/<文件名>.zh.srt)")
     parser.add_argument("--model", default=None, help="模型名称")
@@ -2146,7 +2159,7 @@ def main():
         Config.ENABLE_TERM_ANCHOR = False
 
     sys.exit(run_pipeline(
-        input_path=args.input,
+        input_path=args.input, source_json3=args.source_json3,
         output_path=args.output,
         model=args.model,
         api_key=args.api_key,

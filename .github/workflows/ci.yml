@@ -35,6 +35,7 @@ jobs:
         run: |
           node --check web/static/app.js
           node --check web/static/pet.js
+          node --check web/static/sky.js
           node --check web/static/workbench-core.js
           python -m compileall -q pipeline web tools
           git diff --check

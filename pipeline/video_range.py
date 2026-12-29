@@ -53,7 +53,7 @@ def _load_word_binding_events(word_bindings: Path | str | dict | None) -> list[d
     if not word_bindings:
         return []
     if isinstance(word_bindings, dict):
-        return list(word_bindings.get('events') or [])
+        return list(word_bindings.get('semantic_units') or []) + list(word_bindings.get('events') or [])
     path = Path(word_bindings)
     if not path.is_file():
         return []
@@ -61,7 +61,7 @@ def _load_word_binding_events(word_bindings: Path | str | dict | None) -> list[d
         payload = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError, TypeError):
         return []
-    return list(payload.get('events') or []) if isinstance(payload, dict) else []
+    return _load_word_binding_events(payload) if isinstance(payload, dict) else []
 
 
 def _audit_boundary_cue(cue: Subtitle, cue_start: int, cue_end: int,

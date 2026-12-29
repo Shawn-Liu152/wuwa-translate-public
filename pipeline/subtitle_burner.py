@@ -410,6 +410,101 @@ def select_encoder(
     return EncoderChoice(name="libx264", hardware=False)
 
 
+# Probe with one synthetic frame, never a user's source or task credentials.
+_DECODER_LOCK = threading.Lock()
+_DECODER_PROBES: dict[tuple, tuple[float, bool]] = {}
+_DECODE_FORMATS = {
+    "av1": ("libaom-av1", "ivf", "-cpu-used", "8"),
+    "vp9": ("libvpx-vp9", "ivf", "-deadline", "realtime"),
+    "h264": ("libx264", "h264", "-preset", "ultrafast"),
+    "hevc": ("libx265", "hevc", "-preset", "ultrafast"),
+}
+
+
+def _decode_profile(ffprobe, path):
+    try:
+        data = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,pix_fmt,avg_frame_rate,r_frame_rate",
+            "-of", "json", str(path)], capture_output=True, timeout=2, check=True)
+        stream = json.loads(data.stdout)["streams"][0]
+        return {key: str(stream.get(key, "")) for key in
+                ("codec_name", "pix_fmt", "avg_frame_rate", "r_frame_rate")}
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError):
+        return {}
+
+
+def _try_decoder(ffmpeg, codec, cancelled):
+    encoder, container, option, value = _DECODE_FORMATS[codec]
+    prefix = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    commands = [
+        ["-f", "lavfi", "-i", "color=s=320x240:r=30", "-frames:v", "1",
+         "-c:v", encoder, option, value, "-threads", "1", "-f", container, "pipe:1"],
+        ["-c:v", codec+"_cuvid", "-f", container, "-i", "pipe:0",
+         "-frames:v", "1", "-vf", "format=nv12", "-f", "rawvideo", "pipe:1"],
+    ]
+    deadline = time.monotonic()+3
+    data = None
+    for cmd in commands:
+        if cancelled():
+            raise BurnError("burn_cancelled")
+        child = subprocess.Popen(prefix+cmd, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            while time.monotonic() < deadline:
+                if cancelled():
+                    raise BurnError("burn_cancelled")
+                try:
+                    data, _ = child.communicate(input=data, timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    data = None  # communicate already sent the packet
+            else:
+                return False
+            if child.returncode or not data:
+                return False
+        finally:
+            _stop_process(child)
+    return len(data) == 320*240*3//2
+
+
+def probe_decoder(ffmpeg_path, codec, *, cancel_check=None, refresh=False):
+    cancelled = cancel_check or (lambda: False)
+    if codec not in _DECODE_FORMATS:
+        return False
+    key = _probe_key(shutil.which(ffmpeg_path) or ffmpeg_path, codec)
+    deadline = time.monotonic() + 3
+    while not _DECODER_LOCK.acquire(timeout=.1):
+        if time.monotonic() > deadline:
+            return False
+        if cancelled():
+            raise BurnError("burn_cancelled")
+    try:
+        if cancelled():
+            raise BurnError("burn_cancelled")
+        cached = _DECODER_PROBES.get(key)
+        if cached and not refresh and time.monotonic() < cached[0]:
+            return cached[1]
+        try:
+            available = _try_decoder(ffmpeg_path, codec, cancelled)
+        except (OSError, subprocess.SubprocessError):
+            available = False
+        if len(_DECODER_PROBES) >= 64:
+            _DECODER_PROBES.pop(next(iter(_DECODER_PROBES)))
+        _DECODER_PROBES[key] = (time.monotonic()+(600 if available else 60), available)
+        return available
+    finally:
+        _DECODER_LOCK.release()
+
+
+def decoder_startup_failure(error, completed):
+    detail = error.lower()
+    return completed < 1.0 and any(marker in detail for marker in (
+        "cuvid", "nvcuvid", "cuda", "hwaccel", "hwdownload", "device setup failed",
+        "initializing decoder", "initialising decoder", "opening decoder",
+        "failed to initialize decoder", "decoder initialization", "decoder init", "failed to open decoder", "decoder not found"))
+
+
 def build_burn_command(
     request: BurnRequest,
     encoder: EncoderChoice,
@@ -417,6 +512,7 @@ def build_burn_command(
     *,
     ffmpeg_path: str = "ffmpeg",
     copy_audio: bool = True,
+    decoder: str | None = None,
 ) -> list[str]:
     """Build an argv-only command using controlled names inside ``work_dir``."""
     del work_dir  # Paths are staged under fixed names by burn_subtitles.
@@ -432,7 +528,11 @@ def build_burn_command(
         # video encoding pass. Audio is also trimmed by decoding, not copying.
         command.extend(("-seek_timestamp", "1", "-ss", str(request.trim.start_seconds)))
         copy_audio = False
-    if request.hardware_decode and encoder.name == "h264_nvenc":
+    if decoder:
+        if not request.hardware_decode or encoder.name != "h264_nvenc" or decoder not in _DECODE_FORMATS:
+            raise ValueError("unsupported GPU decoder")
+        command.extend(("-c:v", decoder + "_cuvid"))
+    elif request.hardware_decode and encoder.name == "h264_nvenc":
         # CPU ASS accepts system frames. CUDA decoding downloads NV12 explicitly.
         command.extend(("-hwaccel", "cuda", "-hwaccel_output_format", "cuda"))
     command.extend(["-i", "input.mp4"])
@@ -444,7 +544,7 @@ def build_burn_command(
         "-map",
         "0:a?",
         "-vf",
-        (("hwdownload,format=nv12," if request.hardware_decode and encoder.name == "h264_nvenc" else "")
+        (("hwdownload,format=nv12," if not decoder and request.hardware_decode and encoder.name == "h264_nvenc" else "")
          + "ass=subtitles.ass:fontsdir=fonts"),
         "-c:v",
         encoder.name,
@@ -813,10 +913,23 @@ def burn_subtitles(
                     result = known[1]
                     receipt["encoder_probes"].append({"name": name, "available": result.available,
                         "error_kind": result.error_kind, "diagnostic": result.diagnostic})
+        decoder = None
+        if request.hardware_decode and selected.name == "h264_nvenc" and request.trim is None:
+            profile = _decode_profile(capability.ffprobe_path, video)
+            receipt["source_stream"] = profile
+            codec = profile.get("codec_name")
+            if (profile.get("pix_fmt") == "yuv420p"
+                    and profile.get("avg_frame_rate") not in ("", "0/0", None)
+                    and profile["avg_frame_rate"] == profile.get("r_frame_rate")
+                    and probe_decoder(capability.ffmpeg_path, codec, cancel_check=is_cancelled)):
+                decoder = codec
+        gpu_decode = bool(decoder) or (request.trim is not None and request.hardware_decode
+                                       and selected.name == "h264_nvenc")
+        receipt["decoder"] = decoder + "_cuvid" if decoder else ("cuda" if gpu_decode else None)
         attempts = [
             (selected, request.trim is None),
             *([(selected, request.trim is None)]
-              if request.hardware_decode and selected.name == "h264_nvenc" else []),
+              if gpu_decode else []),
             *(
                 [(EncoderChoice("libx264", False), request.trim is None)]
                 if selected.hardware else []
@@ -830,11 +943,12 @@ def burn_subtitles(
             # encoder incompatibility and must not trigger another full render.
             verify_storage()
             command = build_burn_command(
-                replace(request, hardware_decode=request.hardware_decode and attempt_index == 0),
+                replace(request, hardware_decode=gpu_decode and attempt_index == 0),
                 encoder,
                 work_dir,
                 ffmpeg_path=capability.ffmpeg_path,
                 copy_audio=copy_audio,
+                **({"decoder": decoder} if decoder and attempt_index == 0 else {}),
             )
             attempt: list[dict] = []
             try:
@@ -849,7 +963,7 @@ def burn_subtitles(
             finally:
                 for detail in attempt:
                     receipt["attempts"].append({"encoder": encoder.name, "copy_audio": copy_audio,
-                        "hardware_decode": request.hardware_decode and attempt_index == 0 and encoder.name == "h264_nvenc", **detail})
+                        "hardware_decode": gpu_decode and attempt_index == 0, **detail})
             if code == 0 and staged_output.is_file() and staged_output.stat().st_size > 0:
                 try:
                     if request.trim is None:
@@ -865,8 +979,8 @@ def burn_subtitles(
             detail = attempt[-1] if attempt else {}
             stderr = str(detail.get("stderr", "")).lower()
             startup = float(detail.get("completed_seconds", 0)) < 1.0
-            if request.hardware_decode and attempt_index == 0 and startup and any(
-                    marker in stderr for marker in ("cuda", "hwaccel", "hwdownload", "device setup failed")):
+            if gpu_decode and attempt_index == 0 and decoder_startup_failure(
+                    stderr, float(detail.get("completed_seconds", 0))):
                 continue
             if encoder.hardware:
                 if not hardware_startup_failure(stderr, float(detail.get("completed_seconds", 0))):

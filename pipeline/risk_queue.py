@@ -709,6 +709,7 @@ def build_risk_queue(
     source_language: str | None = None,
     context_glossary: Dict[str, str] | None = None,
     asr_confidence: dict | None = None,
+    english_alerts: Sequence[dict] = (),
 ) -> List[RiskItem]:
     """Create a stable list of subtitles deserving a second LLM pass."""
     glossary = glossary or {}
@@ -761,6 +762,10 @@ def build_risk_queue(
         from pipeline.preprocess.asr_normalize import honorific_alias_conflicts
         name_conflicts = honorific_alias_conflicts(asr_confidence)
         conflict_times = sorted(name_conflicts)
+    listening = {}
+    if english_alerts:
+        from pipeline.preprocess.english_asr import bind_alerts
+        listening = bind_alerts(canonical_subs, english_alerts)
     for candidate_index, candidate in enumerate(candidate_list):
         translated = by_time.get((candidate.start, candidate.end))
         text = translated.text if translated else ""
@@ -943,6 +948,8 @@ def build_risk_queue(
             ungrounded_person_targets=tuple(ungrounded_person_targets),
         )
         acoustic_signal = _asr_context_signal(canonical_subs, candidate_index, candidate_language)
+        if candidate_language == 'en':
+            semantic_evidence.extend(listening.get(candidate_index, ()))
         if acoustic_signal:
             semantic_evidence.append(acoustic_signal)
         if candidate_language == "ja" and name_conflicts:

@@ -380,6 +380,7 @@ def _union_cache_fingerprint(primary_path, secondary_path, source_language,
     context = video_context or {}
     digest.update(json.dumps({
         "version": 2, "source_language": source_language,
+        **({"word_segmentation":"word-v1"} if context.get("word_segmentation") == "word-v1" else {}),
         "clip_start_ms": context.get("clip_start_ms", 0),
         "clip_end_ms": context.get("clip_end_ms"),
         "task_evidence_sha256": context.get("task_evidence_sha256"),
@@ -589,9 +590,10 @@ def _write_union(
     # ASR 听错归一化：YouTube 自动字幕/Whisper 的人名术语变体先修正
     # 为标准形式（如 데미야/데니야 → 데니아），再进入滚动重叠修复与
     # 语义合并，保证术语匹配与翻译输入一致（data/asr_corrections.json）。
-    raw_primary = repair_rolling_overlaps(
-        parse_srt(primary_path), source_language=source_language,
-    )
+    word_bound = source_language == "en" and (video_context or {}).get("word_segmentation") == "word-v1"
+    raw_primary = parse_srt(primary_path)
+    if not word_bound:
+        raw_primary = repair_rolling_overlaps(raw_primary, source_language=source_language)
     raw_secondary = repair_rolling_overlaps(
         parse_srt(secondary_path), source_language=source_language,
     )
@@ -616,12 +618,13 @@ def _write_union(
     # Step 2: 修剪开头重复）——防止 coalesce_semantic_cues 拼接时
     # 产生重复文本，传染到最终翻译。
     from pipeline.preprocess.dedupe import dedupe_youtube_subs
-    raw_primary = dedupe_youtube_subs(
-        raw_primary, source_language=source_language,
-    )
-    primary = coalesce_semantic_cues(
-        coalesce_micro_cues(raw_primary), source_language=source_language,
-    )
+    if word_bound:
+        primary = raw_primary
+    else:
+        raw_primary = dedupe_youtube_subs(raw_primary, source_language=source_language)
+        primary = coalesce_semantic_cues(
+            coalesce_micro_cues(raw_primary), source_language=source_language,
+        )
     secondary = coalesce_semantic_cues(
         coalesce_micro_cues(raw_secondary), source_language=source_language,
     )
@@ -3213,6 +3216,10 @@ def _evidence_fingerprint(items: list[dict], video_context: dict | None = None) 
         "entity_candidates": item.get("entity_candidates") or [],
     } for item in items]
     if video_context:
+        local = {k: video_context[k] for k in ("video_context", "job_glossary_overrides")
+                 if video_context.get(k)}
+        if local:
+            evidence.append({"job_context": local})
         evidence.append({"scope": {key: video_context.get(key)
                                     for key in ("clip_start_ms", "clip_end_ms", "task_evidence_sha256")}})
     encoded = json.dumps(
@@ -3537,6 +3544,11 @@ def run_long_video(
         video_context = {**video_context, "task_evidence": task_pack}
         _atomic_json(paths["final"] + ".task-evidence.json", task_pack)
 
+    review_context = video_context
+    if source_language == "en" and game == "wuwa" and video_context.get("youtube_single_source"):
+        from pipeline.preprocess.english_asr import english_alerts
+        review_context = {**video_context, "_asr_alerts": english_alerts(parse_srt(primary_source_srt))}
+
     cue_classes: dict[int, CueClass] = {}
     round1_input = paths["union"]
     round1_output = paths["round1"]
@@ -3602,7 +3614,7 @@ def run_long_video(
                 task_pack=task_pack, canonical_rows=canonical_rows,
                 cue_classes=cue_classes, display_layout=display_layout,
                 target_ids=set(source_ids), cancel_check=cancel_check,
-                video_context=video_context,
+                video_context=review_context,
             )
 
         segment_collector = SegmentReviewCollector(
@@ -3673,7 +3685,7 @@ def run_long_video(
         source_language=source_language, game=game, data_dir=data_dir,
         task_pack=task_pack, resume=resume, local_whisper=local_whisper,
         cue_classes=cue_classes, display_layout=display_layout,
-        video=video, video_context=video_context, dry_run=dry_run,
+        video=video, video_context=review_context, dry_run=dry_run,
         cancel_check=cancel_check, asr_confidence=asr_conf,
     )
 
@@ -3742,6 +3754,9 @@ def _finalize_translation(
             source_language=source_language,
         )
     )
+    context_terms = _load_glossary(game, data_dir, source_language=source_language)
+    local_terms = (video_context or {}).get("job_glossary_overrides") or {}
+    alerts = (video_context or {}).get("_asr_alerts")
     risks = build_risk_queue(
         candidates,
         round1_subtitles,
@@ -3750,7 +3765,8 @@ def _finalize_translation(
         music_detector.is_pure_music,
         music_detector.strip_markers,
         source_language=source_language,
-        context_glossary=_load_glossary(game, data_dir, source_language=source_language),
+        context_glossary=context_terms,
+        **({'english_alerts': alerts} if alerts else {}),
         asr_confidence=asr_confidence,
     )
     if source_language == "en":
@@ -3793,6 +3809,11 @@ def _finalize_translation(
         if position is not None:
             risk.neighbor_before = neighbor(position-1)
             risk.neighbor_after = neighbor(position+1)
+        if local_terms:
+            from pipeline.job_context import local_term_hints
+            hints = local_term_hints(risk.source_text or risk.english, local_terms)
+            if hints:
+                risk.term_hints = {**(risk.term_hints or {}), **hints}
         if task_pack:
             from pipeline.task_evidence import term_evidence_for_cues
             cue = Subtitle(risk.subtitle_id, risk.start, risk.end, risk.source_text or risk.english)
@@ -3801,7 +3822,11 @@ def _finalize_translation(
             risk.term_hints = {**{term: target for term, target in (risk.term_hints or {}).items()
                                  if term.casefold() not in task_keys},
                                **{proof['source']: proof['target'] for proof in risk.task_term_evidence}}
-    save_generated_risks(paths["risk_generated"], risks)
+    snapshot = risks
+    if source_language == "en" and risks:
+        from pipeline.job_context import grouped_snapshot
+        snapshot = grouped_snapshot(risks, canonical_rows, {**context_terms, **local_terms})
+    save_generated_risks(paths["risk_generated"], snapshot)
     ensure_review_state(paths["review_state"])
     if not resume or not Path(paths["round2_results"]).exists():
         save_round2_results(
