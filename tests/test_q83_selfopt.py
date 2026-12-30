@@ -229,14 +229,16 @@ def test_ja_stopwords_ignore_everyday_katakana_loanwords():
         key="00:00:00,000|00:00:05,000|1",
         start="00:00:00,000", end="00:00:05,000",
         source_language="ja",
-        primary_evidence="バージョン4.1のキャラクターのプロフィールとストーリーとバフを解説しますアメシスト",
+        primary_evidence="バージョン4.1のキャラクターのプロフィールとストーリーとバフを解説しますザルガロンとアメシスト",
         secondary_evidence="",
     )
     units = arbitrate_candidates([c], source_language="ja")
     unknowns = units[c.key].unknown_entities
     for common in ("バージョン", "キャラクター", "プロフィール", "ストーリー", "バフ"):
         assert common not in unknowns
-    assert "アメシスト" in unknowns
+    # アメシスト is now an official 4.1 glossary term, while unseen katakana stays flagged.
+    assert "アメシスト" not in unknowns
+    assert "ザルガロン" in unknowns
 
 
 # ---- 5. P0 KO particle-aware term boundary ----
