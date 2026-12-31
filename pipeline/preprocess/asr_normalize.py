@@ -60,6 +60,18 @@ def _patterns(items: tuple[tuple[str, str], ...]):
                 rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])" + guard, re.IGNORECASE,
             )
             rules.append((pattern, replacement))
+        elif key in {"ネオニオン", "スタートウォッチ学園"}:
+            # A distinct longer katakana name must not be normalized by prefix.
+            pattern = re.compile(rf"(?<![ァ-ヿ]){re.escape(key)}(?![ァ-ヿ])")
+            rules.append((pattern, replacement))
+        elif key in {"콜레모스", "카르티시야"}:
+            from pipeline.preprocess.glossary import korean_term_matches
+
+            def replace_name(match, source=key, target=replacement):
+                token = match.group(0)
+                return target + token[len(source):] if korean_term_matches(token, source) else token
+
+            rules.append((re.compile(rf"(?<![가-힣]){re.escape(key)}[가-힣]*"), replace_name))
         else:
             rules.append((key, replacement))
     return tuple(rules)
@@ -75,7 +87,7 @@ def normalize_asr_text(text: str, corrections: Dict[str, str] | None = None) -> 
         if isinstance(pattern, str):
             text = text.replace(pattern, replacement)
         else:
-            text = pattern.sub(lambda m: replacement, text)
+            text = pattern.sub(replacement if callable(replacement) else lambda m: replacement, text)
     return text
 
 

@@ -1,7 +1,10 @@
 """Task-scoped, bounded listening for single-source English YouTube jobs."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import contextmanager
 import hashlib
+import threading
 import json
 from pathlib import Path
 import sys
@@ -20,25 +23,65 @@ def _binding(video, windows, items):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf8")).hexdigest()
 
 
-def _observe(video, plan, root, run, cancel_check):
+def _worker(video, request):
+    worker = Path(__file__).with_name("tools") / "listen_windows.py"
+    return [sys.executable, "-I", "-B", "-W", "ignore::UserWarning", "-X", "utf8",
+            str(worker), str(video), str(request)]
+
+
+def _read_result(request, plan, code, cancel_check):
+    raise_if_cancelled(cancel_check)
+    if code:
+        return {"status":"worker_failed", "exit":code}
+    obs = json.loads(request.with_name("observations.json").read_text(encoding="utf8"))
+    if [[w["start"], w["end"]] for w in obs["windows"]] != plan:
+        raise ValueError("listening window mismatch")
+    return {**obs, "status":"complete"}
+
+
+@contextmanager
+def prepare_listener(video, evidence_dir, run, enabled):
+    """Load weights while translating, with no access to a plan or task budget."""
+    if not enabled or not video or (Path(evidence_dir) / "listening-v1.started").exists():
+        yield None
+        return
+    try:
+        scratch = tempfile.TemporaryDirectory(prefix="listen-warm-")
+    except OSError:
+        yield None
+        return
+    with scratch, ThreadPoolExecutor(max_workers=1) as pool:
+        stop = threading.Event()
+        request = Path(scratch.name) / "request.json"
+        future = pool.submit(run, [*_worker(video, request), "--warm"], stop.is_set)
+        try:
+            yield request, future
+        finally:
+            stop.set()
+
+
+def _observe(video, plan, root, run, cancel_check, warm=None):
+    if warm is not None:
+        request, future = warm
+        if not future.done():
+            raise_if_cancelled(cancel_check)
+            _atomic_payload(request, plan)
+            # Once submitted, never dispatch a second worker, even on failure.
+            while not future.done():
+                raise_if_cancelled(cancel_check)
+                try:
+                    future.result(timeout=0.2)
+                except FutureTimeout:
+                    continue
+            return _read_result(request, plan, future.result(), cancel_check)
     with tempfile.TemporaryDirectory(dir=root, prefix=".listening-") as scratch:
         request = Path(scratch)/"request.json"
         _atomic_payload(request, plan)
-        worker = Path(__file__).with_name("tools") / "listen_windows.py"
-        code = run([sys.executable, "-I", "-B", "-W", "ignore::UserWarning", "-X", "utf8", str(worker),
-                    str(video), str(request)], cancel_check)
-        raise_if_cancelled(cancel_check)
-        if code:
-            return {"status":"worker_failed", "exit":code}
-        obs = json.loads(request.with_name("observations.json").read_text(encoding="utf8"))
-        timings = [[w["start"], w["end"]] for w in obs["windows"]]
-        if timings != plan:
-            raise ValueError("listening window mismatch")
-        return {**obs, "status":"complete"}
+        return _read_result(request, plan, run(_worker(video, request), cancel_check), cancel_check)
 
 
 def collect(video, evidence_dir, generated, results, blockers, run, cancel_check,
-            *, media_offset_ms=0, media_end_ms=None):
+            *, media_offset_ms=0, media_end_ms=None, warm=None):
     """Never grant a decision. A repeated call reuses only a matching completed job."""
     selected = {item["key"]:item for item in generated
                 if item.get("needs_audio_evidence") and
@@ -77,7 +120,7 @@ def collect(video, evidence_dir, generated, results, blockers, run, cancel_check
                         records = cached
                         failure = "budget_or_range" if prior["status"] == "complete" else "worker_failed"
             else:
-                observed = _observe(video, plan, root, run, cancel_check)
+                observed = _observe(video, plan, root, run, cancel_check, warm)
                 if _binding(video, plan, selected) != binding:
                     raise ValueError("input changed during listening")
                 if observed["status"] == "complete":

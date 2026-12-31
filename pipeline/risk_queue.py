@@ -13,6 +13,7 @@ from typing import Callable, Dict, Iterable, List, Sequence
 
 from pipeline.candidates import SourceCandidate, preferred_source_text
 from pipeline.config import Config
+from pipeline.postprocess.validate import TECHNICAL_LATIN, check_english_residual
 from pipeline.preprocess.glossary import _english_term_pattern, korean_term_matches
 from pipeline.entity_resolution import resolve_entity_candidates
 from pipeline.translate.term_senses import (
@@ -138,6 +139,27 @@ def _scaled_quantities(text: str, *, chinese: bool) -> list[int]:
     return sorted(values)
 
 
+_EN_MONTH_TO_NUM = {
+    "january": "1", "jan": "1",
+    "february": "2", "feb": "2",
+    "march": "3", "mar": "3",
+    "april": "4", "apr": "4",
+    "may": "5",
+    "june": "6", "jun": "6",
+    "july": "7", "jul": "7",
+    "august": "8", "aug": "8",
+    "september": "9", "sep": "9", "sept": "9",
+    "october": "10", "oct": "10",
+    "november": "11", "nov": "11",
+    "december": "12", "dec": "12",
+}
+_EN_MONTH_DAY_RE = re.compile(
+    r"\b(" + "|".join(_EN_MONTH_TO_NUM) + r")\.?\s+(?:[12]\d|3[01]|0?[1-9])(?:st|nd|rd|th)?\b"
+    r"|\b(?:[12]\d|3[01]|0?[1-9])(?:st|nd|rd|th)?\s+(?:of\s+)?(" + "|".join(_EN_MONTH_TO_NUM) + r")\.?\b",
+    re.IGNORECASE,
+)
+
+
 def _numbers_equivalent(source: str, translated: str, source_language: str) -> bool:
     """Return True when machine-readable numbers match directly or by exact scale/numeral rules."""
     source_nums = _numbers(source)
@@ -158,6 +180,20 @@ def _numbers_equivalent(source: str, translated: str, source_language: str) -> b
             return src_scaled == tgt_scaled
     if source_nums == translated_nums:
         return True
+    # English named month paired with a day (e.g. "December 28th and December 30th"
+    # -> "12月28号到30号"): only accept the exact matching "<month_num>月" in Chinese,
+    # never a wrong month number or altered day number.
+    if source_language == "en" and source_nums < translated_nums:
+        en_months = {
+            _EN_MONTH_TO_NUM[(m.group(1) or m.group(2)).casefold()]
+            for m in _EN_MONTH_DAY_RE.finditer(source or "")
+        }
+        matched_months = {
+            month for month in en_months
+            if re.search(rf"(?<!\d){month}月", translated or "")
+        }
+        if matched_months and (source_nums | matched_months) == translated_nums:
+            return True
     # Mixed Arabic + Chinese small numerals in one cue (e.g. 星5が2キャラ...12月31日 -> 两个五星...12月31日).
     if translated_nums < source_nums:
         missing = source_nums - translated_nums
@@ -206,7 +242,7 @@ _ENGLISH_RESIDUE_WORDS = {
     "when", "where", "will", "with", "you", "your",
 }
 
-_ALLOWED_LATIN_TOKENS = {
+_ALLOWED_LATIN_TOKENS = TECHNICAL_LATIN | {
     "AI", "AOE", "ATK", "BGM", "BOSS", "CD", "CPU", "DEF", "DMG", "DPS",
     "ER", "EXP", "FPS", "GPU", "HP", "NPC", "OST", "PC", "PVP", "SFX",
     "UI", "UID", "URL", "VPN",
@@ -230,14 +266,46 @@ def _mask_literal_phrases(text: str, phrases: Iterable[str]) -> str:
     return masked
 
 
+# The lowercase noun "discord" can mean disagreement. Only exact branded
+# spelling in the current source is unambiguous for suppressing a review card.
+_PLATFORM_WORD = re.compile(r"\b(?:Discord|YouTube)\b")
+
+
+def _grounded_platforms(source: str, translation: str) -> str:
+    """Exempt only the literal platform names covered by this source ID."""
+    if not re.search(r"youtube|discord", translation, re.I):
+        return translation
+    source = re.sub(r"\btacet\s+discord\b", " ", source, flags=re.I)
+    available = [m.group() for m in _PLATFORM_WORD.finditer(source)]
+
+    def consume(match):
+        token = match.group()
+        if token not in available:
+            return match.group()
+        available.remove(token)
+        return " "
+
+    return re.sub(r"(?<![a-z0-9_])(?:youtube|discord)(?![a-z0-9_])",
+                  consume, translation, flags=re.I)
+
+
 def _has_english_residue(
-    text: str, *, allowed_phrases: Iterable[str] = (),
+    text: str, *, allowed_phrases: Iterable[str] = (), include_attached: bool = False,
 ) -> bool:
     checked_text = _mask_literal_phrases(text, allowed_phrases)
-    words = re.findall(r"\b[A-Za-z]{2,}\b", checked_text)
+    # Flag attached names in the review queue without changing the legacy
+    # correction validator's Unicode word-boundary contract.
+    pattern = r"(?<![A-Za-z0-9_])[A-Za-z]{2,}(?![A-Za-z0-9_])" if include_attached else r"\b[A-Za-z]{2,}\b"
+    words = re.findall(pattern, checked_text)
     for word in words:
-        if word.upper() in _ALLOWED_LATIN_TOKENS:
+        if word in TECHNICAL_LATIN or (
+            word.upper() in _ALLOWED_LATIN_TOKENS and word.upper() not in TECHNICAL_LATIN
+        ):
             continue
+        # A first-pass residual may be the entire target. A missing Han
+        # character must not silently clear an unresolved name or phrase.
+        if include_attached and check_english_residual(word)[0]:
+            return True
         if word == word.lower() and word in _ENGLISH_RESIDUE_WORDS:
             return True
         # A title-cased/mixed-case token inside an otherwise Chinese subtitle is
@@ -534,6 +602,35 @@ def _requires_condition_review(language: str, source: str, reasons: set[str]) ->
     )
 
 
+def _same_inventory_count(source, translation):
+    """An observed count can introduce a description, not a viewing condition."""
+    if not source.lstrip().startswith("if you "):
+        return False
+    phrase = re.match(
+        r"^if you (?:take a )?look at ([^,;.!?]{1,96}),\s*"
+        r"(?:it|he|she|they|these|those) (?:has|have) "
+        r"(10|[1-9]|one|two|three|four|five|six|seven|eight|nine|ten)\b(?![.,]\d)",
+        source.strip(),
+    )
+    if not phrase or re.search(
+        r"\b(?:then|will|would|must|can|could|only|otherwise|may|might|if|unless|"
+        r"night|dawn|dusk|midnight|distance|angle|before|after|during|while|when)\b",
+        source[phrase.start(1):],
+    ):
+        return False
+    observed = re.match(
+        r"^(?:你|您|大家)看(?:看|一下)?[^。！？!?]{1,64}?有\s*"
+        r"(10|[1-9一二两三四五六七八九十])(?![零〇一二两三四五六七八九十百千万亿点\d]|[.,]\d)",
+        translation.strip(),
+    )
+    if not observed:
+        return False
+    value = phrase.group(2)
+    words = "one two three four five six seven eight nine ten".split()
+    count = int(value) if value.isdigit() else words.index(value) + 1
+    return observed.group(1).replace("两", "二") in (str(count), "一二三四五六七八九十"[count - 1])
+
+
 def _semantic_marker_issues(english: str, translated: str,
                             source_language: str = "en") -> set[str]:
     if source_language == "ja":
@@ -543,6 +640,7 @@ def _semantic_marker_issues(english: str, translated: str,
             r"(?<!ひ)まもなく|(?<![時期空仲るくぐすつぬぶむ])間もなく"
             r"|少なくとも|非常に|非常口|非常時|不思議"
             r"|かもしれ(?:ません|ない|なく)"
+            r"|過言(?:では|じゃ)(?:ない|なく|なかった|ありません(?:でした)?)"
             r"|死ぬ|往ぬ|去ぬ|たぬき|ぬくもり|ぬるい|ぬれる|ぬぐ|ぬく|ぬすむ|ぬける|ぬけ"
             r"|(?<![\u3040-\u309f\u4e00-\u9fff])(?:いぬ|きぬ|ぬる|ぬし|ぬま|ぬの)",
             " ",
@@ -668,6 +766,11 @@ def _semantic_marker_issues(english: str, translated: str,
     ):
         negative_source = re.sub(_tag_q, "?", negative_source, count=1)
     condition_source = re.sub(r"\bas if\b", "", lowered)
+    # A present-tense inventory introduced by "if you look at ..." may
+    # be rendered as a direct invitation to look. Require an explicit Chinese
+    # cue and count, and leave other conditions, denials and quantities intact.
+    if _same_inventory_count(condition_source.strip(), translated):
+        condition_source = re.sub(r"^\s*if\b", "", condition_source, count=1)
     # Consume only a leading conditional with its corresponding Chinese form.
     if re.match(r"^\s*一旦", translated):
         condition_source = re.sub(r"^\s*if\b", "", condition_source)
@@ -835,6 +938,11 @@ def build_risk_queue(
             person_keys_by_target.setdefault(target, []).append(term)
     entity_glossary = {**glossary, **person_glossary}
     candidate_list = list(candidates)
+    disputed = set()
+    if source_language == "ko" or (not source_language and any(
+            c.source_language == "ko" for c in candidate_list)):
+        from pipeline.preprocess.korean_overlap import disputed_readings
+        disputed = disputed_readings(candidate_list)
     by_time = {(sub.start, sub.end): sub for sub in translated_subs}
     items: List[RiskItem] = []
     canonical_subs = [Subtitle(by_time[(row.start, row.end)].id if (row.start, row.end) in by_time else -i,
@@ -918,6 +1026,8 @@ def build_risk_queue(
             )
 
         source_flags = set(candidate.flags or [])
+        if candidate_index in disputed:
+            source_flags.add("text_conflict")
         if "text_conflict" in source_flags:
             reasons.append("text_conflict")
             score += 3
@@ -954,7 +1064,8 @@ def build_risk_queue(
             reasons.append("contextual_entity_unverified")
             score += 2
         if candidate_language == "en" and _has_english_residue(
-            text, allowed_phrases=preserved_contextual_entities,
+            _grounded_platforms(english, text),
+            allowed_phrases=preserved_contextual_entities, include_attached=True,
         ):
             reasons.append("english_residue")
             score += 3

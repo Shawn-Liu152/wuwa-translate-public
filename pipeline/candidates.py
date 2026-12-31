@@ -33,6 +33,7 @@ class SourceCandidate:
     secondary_start: str = ""
     secondary_end: str = ""
     canonical_source_text: str = ""
+    offset_fragment: dict | None = None
 
     # Compatibility accessors for persisted English risk payloads and scripts.
     @property
@@ -240,6 +241,67 @@ def _near_same_text(target, intervals):
     return i > 0 and maximum_ends[i - 1] >= target.start - 2_000
 
 
+def _belongs_to_other_primary(row, target, primary_index) -> bool:
+    """Avoid letting a primary steal a secondary cue whose bulk belongs to an adjacent primary."""
+    target_cov = _coverage(row, target)
+    if target_cov >= 0.35:
+        return False
+    for other in primary_index.overlaps(row):
+        if other.key == target.key:
+            continue
+        other_cov = _coverage(row, other)
+        if other_cov >= 0.50 and other_cov > target_cov:
+            return True
+    return False
+
+
+_EN_STAGE_TAG_RE = re.compile(r"\[[^\]]*\]")
+_EN_POLARITY_RE = re.compile(
+    r"\b(?:no|not|never|without|neither|nor|cannot|\w+n['’]t)\b",
+    re.IGNORECASE,
+)
+
+
+def _en_secondary_covered_by_primary(primary_text: str, secondary_text: str) -> bool:
+    """True when an unmatched overlapping EN secondary cue is a partial echo of primary."""
+    p_clean = _EN_STAGE_TAG_RE.sub(" ", primary_text or "")
+    s_clean = _EN_STAGE_TAG_RE.sub(" ", secondary_text or "")
+    if ("?" in s_clean) != ("?" in p_clean):
+        return False
+    if _QUANTITY.findall(s_clean) and not set(_QUANTITY.findall(s_clean)).issubset(
+        set(_QUANTITY.findall(p_clean))
+    ):
+        return False
+    if set(w.lower() for w in _EN_POLARITY_RE.findall(s_clean)) - set(
+        w.lower() for w in _EN_POLARITY_RE.findall(p_clean)
+    ):
+        return False
+    p_words = re.findall(r"[a-z0-9']+", p_clean.lower().replace("’", "'"))
+    s_words = re.findall(r"[a-z0-9']+", s_clean.lower().replace("’", "'"))
+    width = len(s_words)
+    if width < 3 or width > len(p_words):
+        return False
+    min_exact = max(2, (width * 3 + 3) // 4)  # ceil(0.75 * width)
+    for start in range(0, len(p_words) - width + 1):
+        window = p_words[start:start + width]
+        exact = 0
+        ok = True
+        for left_w, right_w in zip(s_words, window):
+            if left_w == right_w:
+                exact += 1
+            elif (
+                SequenceMatcher(None, left_w, right_w).ratio() >= 0.50
+                or (left_w[0] == right_w[0] and SequenceMatcher(None, left_w, right_w).ratio() >= 0.40)
+            ):
+                continue
+            else:
+                ok = False
+                break
+        if ok and exact >= min_exact:
+            return True
+    return False
+
+
 def build_source_union(
     primary_subs: List[Subtitle], secondary_subs: List[Subtitle],
     min_coverage: float = 0.5, source_language: str = "en",
@@ -274,7 +336,11 @@ def build_source_union(
         # Whisper 粗分段长 cue 覆盖多个 primary 短 cue 时，若不加过滤，
         # combined 分支会把同一文本广播给所有重叠 primary → union 出现
         # 多条相同文本 → 翻译重复（holdout-l9NCconvSNA 实证）。
-        ordered = [row for row in overlaps if row.key not in matched_secondary_ids] if combine else []
+        ordered = [
+            row for row in overlaps
+            if row.key not in matched_secondary_ids
+            and not _belongs_to_other_primary(row, target, primary_index)
+        ] if combine else []
         combined_ratio = _combined_coverage_ratio(target, ordered) if combine else 0.0
         if combine and combined_ratio >= min_coverage:
             joiner = "" if source_language == "ja" else " "
@@ -343,8 +409,49 @@ def build_source_union(
                 _merge_evidence(primary_by_key[parent.key], secondary.text)
             continue
         normalised = _normalise_text(secondary.text, source_language)
-        if normalised and _near_same_text(target, primary_by_text.get(normalised)):
+        if not combine and normalised and _near_same_text(target, primary_by_text.get(normalised)):
             continue
+        if not combine and overlaps and _combined_coverage_ratio(target, overlaps) >= 0.70:
+            covered_parent = next(
+                (
+                    ov for ov in sorted(
+                        overlaps,
+                        key=lambda row: (_coverage(target, row), -row.position),
+                        reverse=True,
+                    )
+                    if _en_secondary_covered_by_primary(ov.cue.text, secondary.text)
+                ),
+                None,
+            )
+            if covered_parent is not None:
+                parent_cand = primary_by_key[covered_parent.key]
+                sec_piece = secondary.text.strip()
+                if not parent_cand.secondary_evidence:
+                    parent_cand.secondary_evidence = sec_piece
+                    parent_cand.secondary_start = secondary.start
+                    parent_cand.secondary_end = secondary.end
+                    parent_cand.flags = [
+                        f for f in (parent_cand.flags or []) if f != "whisper_missing"
+                    ]
+                elif sec_piece and sec_piece not in parent_cand.secondary_evidence:
+                    if (
+                        parent_cand.secondary_start
+                        and timestamp_to_ms(secondary.start) < timestamp_to_ms(parent_cand.secondary_start)
+                    ):
+                        parent_cand.secondary_evidence = (
+                            sec_piece + " " + parent_cand.secondary_evidence
+                        ).strip()
+                        parent_cand.secondary_start = secondary.start
+                    else:
+                        parent_cand.secondary_evidence = (
+                            parent_cand.secondary_evidence + " " + sec_piece
+                        ).strip()
+                        if (
+                            not parent_cand.secondary_end
+                            or timestamp_to_ms(secondary.end) > timestamp_to_ms(parent_cand.secondary_end)
+                        ):
+                            parent_cand.secondary_end = secondary.end
+                continue
         union.append(SourceCandidate(
             key=secondary_key, start=secondary.start, end=secondary.end,
             primary_evidence="", secondary_evidence=secondary.text,
@@ -359,8 +466,184 @@ def build_source_union(
             secondary_start=secondary.start, secondary_end=secondary.end,
         ))
 
-    union.sort(key=lambda item: (item.start, item.end, item.key))
-    return _merge_nested_candidates(union)
+    if combine and primary_subs and secondary_subs:
+        # A shared onset must put the containing interval first for the
+        # existing nested-evidence pass. Never synthesize a one-ms subtitle.
+        ends = {row.cue.end: row.end for idx in (primary_index, secondary_index)
+                for row in idx.original}
+        union.sort(key=lambda item: (item.start, -ends[item.end], item.key))
+    else:
+        union.sort(key=lambda item: (item.start, item.end, item.key))
+    merged = _merge_nested_candidates(union)
+    if combine and primary_subs and secondary_subs:
+        return _pair_offset_singles(merged, source_language)
+    return merged
+
+
+_POLARITY = re.compile(
+    r"않|없|못|아니|아닌|안(?=\s)|마세요|아뇨|말라|말고|금지|"
+    r"ない|なく|なかっ|ません|ぬ|禁止|だめ|ダメ|違う|いいえ"
+)
+_QUANTITY = re.compile(r"[-+−]?\d+(?:[.,]\d+)*%?|[〇零一二三四五六七八九十百千万億]+")
+_SENTENCE = re.compile(r"(?<=[。.!?！？])\s*")
+
+
+def _contains_utterance(longer: str, shorter: str, language: str, *, corroborated=False) -> bool:
+    # A higher edit similarity alone cannot distinguish names or a changed verb.
+    # Require verbatim coverage up to whitespace/punctuation of the entire
+    # shorter utterance. Additional clauses must survive in the chosen source.
+    left, right = (unicodedata.normalize("NFKC", s).strip() for s in (longer, shorter))
+    if any(pattern.findall(left) != pattern.findall(right)
+           for pattern in (_POLARITY, _QUANTITY)):
+        return False
+    if left.count("?") != right.count("?"):
+        return False
+    short = _normalise_text(right, language)
+    full = _normalise_text(left, language)
+    if len(short) < 6 or len(full) > 3 * len(short) or full.count(short) != 1:
+        return False
+    if full == short:
+        return True
+    # A short modifier preceding a complete Korean predicate is permissible
+    # only at a word boundary. Never cut into a name or a different ending.
+    for clause in _SENTENCE.split(left):
+        clause = re.sub(r"^>>+\s*", "", clause)
+        norm = _normalise_text(clause, language)
+        if ("?" in clause) != ("?" in right):
+            continue
+        if norm == short:
+            return True
+        if (corroborated and language == "ko" and norm.endswith(short)
+                and len(norm) - len(short) <= 5 and len(short) / len(norm) >= 0.58
+                and any(_normalise_text(clause[m.end():], language) == short
+                        for m in re.finditer(r"\s+", clause))):
+            return True
+    return False
+
+
+def _is_truncated_decimal_echo(primary_text: str, secondary_text: str, language: str) -> bool:
+    """True when secondary ends in an unfinished decimal (e.g. '今回は、4.') completed by primary ('今回は4.0...')."""
+    if language not in {"ja", "ko"}:
+        return False
+    sec = unicodedata.normalize("NFKC", secondary_text or "").strip()
+    if not re.search(r"\d+\.$", sec):
+        return False
+    frag = _normalise_text(sec, language)
+    if len(frag) < 3 or len(frag) > 20:
+        return False
+    prim_nfkc = unicodedata.normalize("NFKC", primary_text or "")
+    prim_compact = _normalise_text(prim_nfkc, language)
+    if len(prim_compact) <= len(frag):
+        return False
+    # Match the truncated prefix plus a completed fractional digit in primary.
+    m = re.search(r"(\d+)\.$", sec)
+    if not m:
+        return False
+    int_part = m.group(1)
+    prefix_before_num = _normalise_text(sec[:m.start()], language)
+    if not prefix_before_num:
+        return False
+    return bool(
+        re.search(
+            re.escape(prefix_before_num) + re.escape(int_part) + r"\.\d+",
+            re.sub(r"[\s、,。!！?？]+", "", prim_nfkc),
+        )
+    )
+
+
+def _is_opening_greeting_echo(a: SourceCandidate, b: SourceCandidate, language: str) -> bool:
+    """True when a video-opening secondary greeting repeats the first sentence of the opening primary cue."""
+    if language != "ja":
+        return False
+    if a.primary_evidence or not a.secondary_evidence or not b.primary_evidence:
+        return False
+    if timestamp_to_ms(a.start) > 1000:
+        return False
+    gap = timestamp_to_ms(b.start) - timestamp_to_ms(a.end)
+    if gap < 0 or gap > 4000:
+        return False
+    sec = unicodedata.normalize("NFKC", a.secondary_evidence).strip()
+    sec_canon = _normalise_text(sec.replace("みなさん", "皆さん"), "ja")
+    if len(sec_canon) < 6 or len(sec_canon) > 24:
+        return False
+    first_sentence = _SENTENCE.split(unicodedata.normalize("NFKC", b.primary_evidence).strip())[0]
+    first_canon = _normalise_text(first_sentence.replace("みなさん", "皆さん"), "ja")
+    return bool(first_canon and sec_canon == first_canon)
+
+
+def _offset_match(a: SourceCandidate, b: SourceCandidate, language: str):
+    primary, secondary = (a, b) if a.primary_evidence else (b, a)
+    if (not primary.primary_evidence or
+            secondary.primary_evidence or not secondary.secondary_evidence):
+        return None
+    if timestamp_to_ms(b.start) - timestamp_to_ms(a.end) > 2500:
+        return None
+    p, s = primary.primary_evidence, secondary.secondary_evidence
+    if (
+        secondary is a
+        and _is_truncated_decimal_echo(p, s, language)
+    ):
+        return primary, secondary, (
+            "offset_corroborated" if primary.secondary_evidence else "offset_primary"
+        )
+    if primary.secondary_evidence:
+        # Nested fallback may already have supplied a second reading. A stray
+        # fragment is redundant only when *both* independent readings cover it.
+        # Never overwrite that reading or bypass the normal conflict decision.
+        if ("secondary_missing" in (primary.flags or ()) and not primary.secondary_start
+                and _contains_utterance(p, s, language, corroborated=True)
+                and _contains_utterance(primary.secondary_evidence, s, language, corroborated=True)):
+            return primary, secondary, "offset_corroborated"
+        return None
+    if _contains_utterance(p, s, language):
+        return primary, secondary, "offset_primary"
+    if _contains_utterance(s, p, language):
+        return primary, secondary, "offset_secondary"
+    return None
+
+
+def _pair_offset_singles(rows, language):
+    """Linear mutual-neighbour pass; retain both timestamps and measured coverage."""
+    matches = [_offset_match(a, b, language) for a, b in zip(rows, rows[1:])]
+    paired = []
+    i = 0
+    while i < len(rows):
+        if (i < len(matches) and matches[i] and not (i and matches[i-1])
+                and not (i+1 < len(matches) and matches[i+1])):
+            primary, secondary, flag = matches[i]
+            if flag == "offset_corroborated":
+                primary.offset_fragment = {
+                    "text": secondary.secondary_evidence,
+                    "start": secondary.start, "end": secondary.end, "key": secondary.key,
+                }
+            else:
+                primary.secondary_evidence = secondary.secondary_evidence
+                primary.secondary_start = secondary.secondary_start
+                primary.secondary_end = secondary.secondary_end
+            primary.flags = [f for f in (primary.flags or []) if f != "secondary_missing"] + [flag]
+            paired.append(primary)
+            i += 2
+        else:
+            paired.append(rows[i])
+            i += 1
+    # Video-opening greeting echo (e.g. Whisper emits 0.00-0.82s 'みなさんこんにちは。'
+    # before YouTube auto-captions start at 3.69s with '皆さんこんにちは。...').
+    if len(paired) >= 2 and _is_opening_greeting_echo(paired[0], paired[1], language):
+        opening_sec, opening_pri = paired[0], paired[1]
+        opening_pri.offset_fragment = {
+            "text": opening_sec.secondary_evidence,
+            "start": opening_sec.start, "end": opening_sec.end, "key": opening_sec.key,
+        }
+        if "offset_corroborated" not in (opening_pri.flags or ()):
+            opening_pri.flags = [*(opening_pri.flags or []), "offset_corroborated"]
+        paired = paired[1:]
+    # Nested intervals have already been handled. Trim only the shared tail
+    # at the next supplied onset; the secondary evidence times stay untouched.
+    for left, right in zip(paired, paired[1:]):
+        if left.start < right.start < left.end:
+            left.end = right.start
+            left.flags = [*(left.flags or []), "union_overlap_clipped"]
+    return paired
 
 
 def _merge_evidence(candidate: SourceCandidate, text: str) -> None:

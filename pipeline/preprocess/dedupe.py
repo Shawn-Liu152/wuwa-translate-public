@@ -754,6 +754,45 @@ def dedupe_youtube_subs(subtitles: list, source_language: str = "en") -> list:
             prev_text = cur.text
             continue
         overlap = _find_head_tail_overlap(prev_text, cur.text)
+        if overlap == 0 and source_language != "ja" and "\n" in cur.text:
+            # 2026-12-31 q86: YouTube 2-line rolling captions often roll a single
+            # Korean token (e.g. '사람.', '질문하다니.', '사사일일') or stage mark
+            # ('[웃음]') from line 2 of cue N onto line 1 of cue N+1. Because
+            # _find_head_tail_overlap requires >= 2 words, strip an exact 1-line
+            # rollover when cur has multiple lines and line 1 matches prev's tail.
+            cur_lines = [line.strip() for line in cur.text.splitlines() if line.strip()]
+            prev_lines = [line.strip() for line in prev_text.splitlines() if line.strip()]
+            if len(cur_lines) >= 2 and prev_lines:
+                first_line = re.sub(r"^>>+\s*", "", cur_lines[0]).strip()
+                last_prev_line = re.sub(r"^>>+\s*", "", prev_lines[-1]).strip()
+                first_tokens = _window_tokens(first_line)
+                prev_line_tokens = _window_tokens(last_prev_line)
+                prev_all_tokens = _window_tokens(prev_text)
+                exact_stage_rollover = (
+                    bool(re.fullmatch(r"\[[^\]]+\]", first_line))
+                    and first_line == last_prev_line
+                )
+                exact_line_rollover = (
+                    bool(first_tokens)
+                    and (
+                        first_tokens == prev_line_tokens
+                        or (
+                            source_language == "ko"
+                            and len(first_tokens) == 1
+                            and len(first_tokens[0]) >= 2
+                            and bool(prev_all_tokens)
+                            and prev_all_tokens[-1] == first_tokens[0]
+                        )
+                    )
+                )
+                if exact_stage_rollover or exact_line_rollover:
+                    new_text = "\n".join(cur_lines[1:]).strip()
+                    if new_text:
+                        result.append(Subtitle(
+                            id=len(result) + 1, start=cur.start, end=cur.end, text=new_text
+                        ))
+                        prev_text = new_text
+                    continue
         if overlap > 0:
             # 去掉 cur 开头重复的词，只保留新增部分
             if source_language == "ja":

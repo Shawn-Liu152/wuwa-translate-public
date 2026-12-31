@@ -425,6 +425,37 @@ def build_adaptive_batches(
     return batches
 
 
+def _balance_short_japanese(batches, language, parallelism, saved_options):
+    """Use an idle worker only at a sentence boundary of a long single request.
+
+    None means a new task. A resume is governed by its recorded layout,
+    including when the worker count has changed since the original dispatch.
+    """
+    key = "ja_sentence_split"
+    previous = saved_options.get(key) if saved_options is not None else None
+    if previous not in (None, "v1"):
+        raise ValueError("未知的日语分批策略")
+    if (language != "ja" or len(batches) != 1 or
+            (saved_options is not None and not previous) or
+            (parallelism < 2 and not previous)):
+        return batches
+    rows = batches[0]
+    sizes = [len(row.text.strip()) for row in rows]
+    total = sum(sizes)
+    if total < 1200 or len(rows) < 20:
+        return batches
+    cost, options = 0, []
+    for split, (row, size) in enumerate(zip(rows, sizes), 1):
+        cost += size
+        if (8 <= split <= len(rows) - 8 and 2 * total <= 5 * cost <= 3 * total
+                and re.search(r"[。.!?！？][」』）)”’]*$", row.text.strip())):
+            options.append((abs(total - 2 * cost), split))
+    if not options:
+        return batches
+    _, index = min(options)
+    return [rows[:index], rows[index:]]
+
+
 def _rebase_round_one_manifest(
     old_manifest: dict,
     input_path: str,
@@ -692,6 +723,22 @@ def _round_one_entity_policy(manifest_path, resume, fresh):
     return _round_one_policy(manifest_path, resume, fresh, 'entity_discovery_policy')
 
 
+_GIVEN_NAMES = frozenset(
+    "Joe John James Michael David Daniel George Robert Richard Thomas William "
+    "Peter Charles Joseph Patrick Matthew Jonathan Jennifer Jessica Elizabeth".split()
+)
+
+
+def _source_given_names(source, words, confirmed):
+    """Defer only literal names without a known translation. Never grant approval."""
+    known = {term.casefold() for term in confirmed}
+    return bool(words) and all(
+        word in _GIVEN_NAMES and word.casefold() not in known
+        and re.search(r"(?<![A-Za-z0-9_])" + re.escape(word) + r"(?![A-Za-z0-9_])", source)
+        for word in words
+    )
+
+
 def _unknown_name_residual_spans(source, residual_words, official_terms, entity_policy):
     from pipeline.entity_resolution import resolve_entity_candidates
     candidates = resolve_entity_candidates(source, official_terms, source_language='en', policy=entity_policy)
@@ -867,6 +914,16 @@ def run_pipeline(input_path: str,
     if resume and not fresh and os.path.exists(manifest_path):
         from pipeline.pipeline_manifest import load_manifest
         prior_policy_options = load_manifest(manifest_path).get('options') or {}
+    convergence_policy = "same-residue-v1"
+    if prior_policy_options and prior_policy_options.get("residual_convergence") not in (None, convergence_policy):
+        raise ValueError("未知的英文残留收敛策略")
+    stop_on_repeat = (
+        source_language == "en" and residual_retry_policy == "source-unknown-name-v1"
+        and (not resume or fresh or not os.path.exists(manifest_path)
+             or prior_policy_options.get("residual_convergence") == convergence_policy)
+    )
+    if stop_on_repeat:
+        manifest_options["residual_convergence"] = convergence_policy
     for key, policy in (('tm_match_policy', tm_match_policy),
                         ('residual_retry_policy', residual_retry_policy),
                         ('entity_discovery_policy', entity_discovery_policy)):
@@ -1135,6 +1192,13 @@ def run_pipeline(input_path: str,
         translatable, batch_size, source_language=source_language,
     )
 
+    balanced = _balance_short_japanese(
+        batches, source_language, translation_parallelism,
+        prior_policy_options if resume and not fresh and os.path.exists(manifest_path) else None,
+    )
+    if balanced is not batches:
+        manifest_options["ja_sentence_split"] = "v1"
+        batches = balanced
     batch_sizes = [len(batch) for batch in batches]
     log.info(
         "  共 %d 批（Token 自适应，每批 %d–%d 条）",
@@ -1439,6 +1503,7 @@ def run_pipeline(input_path: str,
                 batch_cost = 0.0
                 # Q-3/S-3：语义校验失败原因落盘 + 批次 API 尝试预算
                 validation_events: list = []
+                first_residue = {}
                 transport_attempts_total = 0
                 budget_factory = getattr(translator, "new_batch_budget", None)
                 shared_batch_budget = budget_factory() if callable(budget_factory) else None
@@ -1596,7 +1661,22 @@ def run_pipeline(input_path: str,
                                 validation_events.append({'attempt': api_attempts,
                                     'kind': 'source_unknown_residual_deferred',
                                     'detail': {'id': item.id, 'source_spans': unknown_spans, 'review_required': True}})
-                            if has_residual and not unknown_spans and attempt < 2:
+                            converged = False
+                            if has_residual and not unknown_spans and stop_on_repeat:
+                                words = frozenset(residual_words)
+                                if attempt == 0:
+                                    first_residue[item.id] = words
+                                converged = (
+                                    (attempt == 1 and first_residue.get(item.id) == words)
+                                    or _source_given_names(source_by_id.get(item.id, ""), words, confirmed)
+                                )
+                                if converged:
+                                    validation_events.append({
+                                        "attempt": api_attempts, "kind": "residual_converged",
+                                        "detail": {"id": item.id, "residual_words": sorted(words),
+                                                   "review_required": True},
+                                    })
+                            if has_residual and not unknown_spans and not converged and attempt < 2:
                                 validation_events.append({
                                     "attempt": api_attempts,
                                     "kind": "english_residual",

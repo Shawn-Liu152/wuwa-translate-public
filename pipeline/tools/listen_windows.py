@@ -52,15 +52,8 @@ def recognize(model, pcm, vad):
     return words, vad
 
 
-def execute(video, windows, output):
-    from pipeline.local_transcribe import MAX_LISTEN_MS, MAX_LISTEN_CUES
+def _load_model():
     from pipeline.tools import whisper_transcribe as wt
-    if not (video.is_file() and 0 < len(windows) <= MAX_LISTEN_CUES
-            and all(type(a) is int and type(b) is int and 0 <= a < b and b-a <= 60000
-                    for a,b in windows)
-            and sum(b-a for a,b in windows) <= MAX_LISTEN_MS
-            and all(a[1] <= b[0] for a,b in zip(windows, windows[1:]))):
-        raise ValueError("invalid listening budget")
     wt._preflight_cuda_runtime()
     vad = vad_available(wt)
     from faster_whisper import WhisperModel
@@ -80,6 +73,18 @@ def execute(video, windows, output):
     model = WhisperModel(str(cache), device="cuda", compute_type="float16", local_files_only=True)
     result = {"model":model_name, "vad_preflight":vad, "windows":[],
               "load_seconds":round(time.perf_counter()-started, 4)}
+    return model, vad, result
+
+
+def execute(video, windows, output, *, loaded=None):
+    from pipeline.local_transcribe import MAX_LISTEN_MS, MAX_LISTEN_CUES
+    if not (video.is_file() and 0 < len(windows) <= MAX_LISTEN_CUES
+            and all(type(a) is int and type(b) is int and 0 <= a < b and b-a <= 60000
+                    for a,b in windows)
+            and sum(b-a for a,b in windows) <= MAX_LISTEN_MS
+            and all(a[1] <= b[0] for a,b in zip(windows, windows[1:]))):
+        raise ValueError("invalid listening budget")
+    model, vad, result = loaded if loaded is not None else _load_model()
     for a,b in windows:
         start = time.perf_counter()
         pcm = extract_pcm(video, a, b)
@@ -107,8 +112,17 @@ def main():
         sys.path.insert(1,str(root/".runtime_deps"))
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
     request = Path(sys.argv[2])
+    loaded = None
+    if sys.argv[3:] == ["--warm"]:
+        loaded = _load_model()
+        # No video reads until the parent atomically submits its claimed plan.
+        deadline = time.monotonic() + 120
+        while not request.exists():
+            if time.monotonic() >= deadline or not request.parent.is_dir():
+                raise TimeoutError("no listening plan")
+            time.sleep(0.05)
     windows = json.loads(request.read_text(encoding="utf8"))
-    execute(Path(sys.argv[1]), windows, request.with_name("observations.json"))
+    execute(Path(sys.argv[1]), windows, request.with_name("observations.json"), loaded=loaded)
 
 
 if __name__ == "__main__":

@@ -200,6 +200,9 @@ _EN_COMMON_SINGLE_WORDS = frozenset({
     # (zero lore/character overlap).
     "somebody", "based", "imagine", "clever", "caught", "greed",
     "clutch", "dealer", "fold", "raise", "scythe",
+    # 2026-12-31 q86 live 4.1 audit: ordinary sentence-initial words
+    # (zero glossary/lore overlap).
+    "version", "according", "earlier", "later", "unlike",
 })
 _EN_COMMON_WORDS = frozenset(
     word.casefold() for word in _EN_STOPWORDS
@@ -237,7 +240,7 @@ _EN_LEADING_FUNCTION_WORDS = frozenset({
     "before", "during", "since", "until", "while", "unless", "although", "though",
     "whether", "some", "every", "either", "neither", "very", "just", "only",
     "even", "still", "never", "ever", "often", "always", "also", "again",
-    "almost", "already", "perhaps", "maybe", "given",
+    "almost", "already", "perhaps", "maybe", "given", "unlike",
 })
 
 

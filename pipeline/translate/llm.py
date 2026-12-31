@@ -1348,6 +1348,36 @@ class OpenAICompatibleTranslator(BaseTranslator):
             "API 调用失败，请稍后重试", status_code=status_code
         ) from last_err
 
+    def request_reconstruction(self, prompt, *, max_tokens, attempts):
+        """Scope terminal response handling to this worker and this request."""
+        tls = self._transport_tls
+        previous = getattr(tls, "reconstruction", False)
+        tls.reconstruction = True
+        try:
+            return self._request_api(prompt, max_tokens=max_tokens, attempts=attempts)
+        finally:
+            tls.reconstruction = previous
+
+    def _check_completion(self, resp, finish, text, reasoning, refusal):
+        if not getattr(self._transport_tls, "reconstruction", False):
+            return
+        reason = finish if finish in ("stop", "length", "content_filter",
+                                      "insufficient_system_resource", "tool_calls") else None
+        if refusal or reason == "content_filter":
+            category = "content_filter" if reason == "content_filter" else "refusal"
+        elif reason == "length":
+            category = "reasoning_limit" if reasoning and not text.strip() else "truncated"
+        elif not text.strip():
+            category = "empty_response"
+        else:
+            return
+        # Repeating a refused or truncated request with identical settings is unsafe.
+        error_type = LLMTransientError if category == "empty_response" else LLMResponseError
+        error = error_type("重建响应不可用", status_code=getattr(resp, "status_code", None))
+        error.completion_category = category
+        error.finish_reason = reason
+        raise error
+
     def _consume_sse(self, resp) -> Tuple[str, int, int]:
         """Consume an OpenAI-compatible SSE stream and join content deltas.
 
@@ -1359,6 +1389,8 @@ class OpenAICompatibleTranslator(BaseTranslator):
         parts: list[str] = []
         tokens_in = tokens_out = 0
         finished = False
+        finish = None
+        reasoning = refusal = False
         started_at = time.monotonic()
         last_cancel_check = started_at
         self._check_cancelled()
@@ -1399,17 +1431,21 @@ class OpenAICompatibleTranslator(BaseTranslator):
             choice = choices[0]
             delta = choice.get("delta") or {}
             content = delta.get("content")
+            reasoning = reasoning or bool(delta.get("reasoning_content"))
+            refusal = refusal or bool(delta.get("refusal"))
             if content or delta.get("reasoning_content"):
                 self._observe_activity(token=True, visible=bool(content))
             if isinstance(content, str) and content:
                 parts.append(content)
             if choice.get("finish_reason"):
+                finish = choice["finish_reason"]
                 # 记录完成，但不 break：usage chunk / [DONE] 仍在流末尾
                 finished = True
         self._check_cancelled()
         if not finished:
             raise LLMTransientError("API 流式响应中断：未收到结束标记")
         text = "".join(parts)
+        self._check_completion(resp, finish, text, reasoning, refusal)
         if not text.strip():
             # 推理模型偶尔只输出 reasoning、content 为空（概率性，非必现）。
             # 视作可重试的瞬时错误，重试同一批次。
@@ -1437,6 +1473,11 @@ class OpenAICompatibleTranslator(BaseTranslator):
             message = choices[0].get("message")
             if isinstance(message, dict) and isinstance(message.get("content"), str):
                 text = message["content"]
+            message = message if isinstance(message, dict) else {}
+            self._check_completion(resp, choices[0].get("finish_reason"), text,
+                                   bool(message.get("reasoning_content")), bool(message.get("refusal")))
+        else:
+            self._check_completion(resp, None, text, False, False)
         if not text.strip():
             # 与 SSE 路径一致：推理模型可能只输出 reasoning、content 为空。
             raise LLMTransientError("API 返回空内容（推理模型可能只输出了推理）")

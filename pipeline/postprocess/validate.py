@@ -149,6 +149,12 @@ _KNOWN_SAFE_WORDS = {
 }
 
 
+# Case-sensitive. A character named Dot or Ed is not a status effect or ending.
+TECHNICAL_LATIN = frozenset(
+    "DDoS DDOS PV MV CG DLC RPG ARPG CV OP ED QTE HUD VFX RNG DOT CC PVE MMO SRT MP4 HDR".split()
+)
+
+
 _SOURCE_PLATFORM_WORDS = frozenset({'discord', 'youtube'})
 
 
@@ -170,7 +176,7 @@ def check_english_residual(text: str, *, source_text: str | None = None) -> Tupl
     # source. Neighbor speech and an unknown game entity never grant it.
     source_words = {word.casefold() for word in _ENGLISH_WORD_RE.findall(source_text or '')}
     # 排除已知安全词（大小写不敏感）
-    residual = [w for w in words if w not in _KNOWN_SAFE_WORDS
+    residual = [w for w in words if w not in TECHNICAL_LATIN and w not in _KNOWN_SAFE_WORDS
                 and w.upper() not in _KNOWN_SAFE_WORDS
                 and w.capitalize() not in _KNOWN_SAFE_WORDS
                 and not (w.casefold() in _SOURCE_PLATFORM_WORDS

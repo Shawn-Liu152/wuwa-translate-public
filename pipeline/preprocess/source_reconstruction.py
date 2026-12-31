@@ -235,6 +235,10 @@ def _evaluate_reconstruction_acceptance(
     ) not in evidence_questions:
         return "rejected", ["question_changed"]
 
+    if unit.source_language == "ko" and after:
+        from pipeline.preprocess.korean_overlap import borrows_next_utterance
+        if borrows_next_utterance(unit.canonical_source_text, proposed, after[0]):
+            return "rejected", ["next_utterance_overlap"]
     compact_proposed = _normalise_for_compare(proposed, unit.source_language)
     compact_evidence = [
         _normalise_for_compare(text, unit.source_language) for text in evidence
@@ -346,6 +350,42 @@ def _evaluate_reconstruction_acceptance(
     return "unresolved", ["insufficient_deterministic_support"]
 
 
+def _failure_details(exc, translator):
+    """Keep only bounded protocol metadata. Never serialize provider error text."""
+    from pipeline.translate.llm import LLMAPIError, LLMQuotaError, LLMTransientError
+    stats_fn = getattr(translator, "last_call_stats", None)
+    stats = stats_fn() if callable(stats_fn) else {}
+    stats = stats if isinstance(stats, dict) else {}
+    code = getattr(exc, "status_code", None) or stats.get("last_http_status")
+    status = code if type(code) is int and 100 <= code <= 599 else None
+    finish = getattr(exc, "finish_reason", None)
+    category = getattr(exc, "completion_category", None)
+    if category not in ("reasoning_limit", "truncated", "content_filter", "refusal", "empty_response"):
+        if isinstance(exc, LLMQuotaError):
+            category = "quota"
+        elif status == 429:
+            category = "rate_limited"
+        elif status and status >= 500:
+            category = "upstream"
+        elif status and status >= 400:
+            category = "rejected"
+        elif any(isinstance(err, TimeoutError) or "Timeout" in type(err).__name__
+                 for err in (exc, exc.__cause__)):
+            category = "timeout"
+        elif isinstance(exc, LLMTransientError):
+            category = "transport"
+        else:
+            category = "provider" if isinstance(exc, LLMAPIError) else "internal"
+    attempts = stats.get("transport_attempts")
+    return {
+        "error_category": category,
+        "http_status": status,
+        "finish_reason": finish if finish in ("stop", "length", "content_filter",
+                                               "insufficient_system_resource", "tool_calls") else None,
+        "transport_attempts": attempts if type(attempts) is int and attempts >= 0 else None,
+    }
+
+
 def reconstruct_sources(
     units: Dict[str, ArbitratedUnit],
     candidates: List,
@@ -400,11 +440,11 @@ def reconstruct_sources(
         prompt = build_reconstruction_prompt(unit, before, after, knowledge)
         prepared.append((unit, before, after, prompt))
 
-    # 2026-12-29 q83: 真实 translator 若未做 preflight_check，auto 模式下不会启用
-    # 关闭思考控制，导致单句重建走慢思考并耗尽 max_tokens 报 LLMTransientError。
-    # 预检结果写入进程内缓存，后续 Round 1 翻译会直接复用，无额外开销。
+    # Production implements preflight(); retain the legacy adapter hook.
     if prepared:
-        preflight = getattr(translator, "preflight_check", None)
+        preflight = getattr(translator, "preflight", None)
+        if not callable(preflight):
+            preflight = getattr(translator, "preflight_check", None)
         if callable(preflight):
             try:
                 preflight()
@@ -419,14 +459,15 @@ def reconstruct_sources(
         try:
             # max_tokens=1024：即使上游不支持关闭思考，也为长日/韩句保留充足余量，
             # 防止 reasoning 耗尽配额导致空正文或半句截断。
-            raw_response, _, _ = translator._request_api(
+            request = getattr(translator, "request_reconstruction", None) or translator._request_api
+            raw_response, _, _ = request(
                 prompt, max_tokens=1024, attempts=3,
             )
-            return unit, before, after, raw_response, ""
+            return unit, before, after, raw_response, "", {}
         except PipelineCancelled:
             raise
         except Exception as exc:
-            return unit, before, after, "", type(exc).__name__
+            return unit, before, after, "", type(exc).__name__, _failure_details(exc, translator)
 
     if max_workers is None:
         worker_count = (
@@ -452,7 +493,7 @@ def reconstruct_sources(
         for item in prepared:
             outcomes.append(_run_one(item))
 
-    for unit, before, after, raw_response, error_msg in outcomes:
+    for unit, before, after, raw_response, error_msg, details in outcomes:
         if error_msg:
             results[unit.key] = {
                 "text": "",
@@ -468,6 +509,7 @@ def reconstruct_sources(
                 acceptance="unresolved",
                 acceptance_reasons=["reconstruction_error"],
             ))
+            trace_entries[-1].update(details)
             if progress_callback:
                 try:
                     progress_callback(1)
@@ -511,7 +553,6 @@ def reconstruct_sources(
             trace_entries.append(_trace_entry(
                 unit, eligible=True, eligibility_reasons=_eligibility_reasons(unit),
                 status="called_unresolved", applied=False,
-                raw_response_preview=raw_response[:200] if raw_response else "",
                 acceptance="unresolved",
                 acceptance_reasons=["model_unresolved"],
             ))

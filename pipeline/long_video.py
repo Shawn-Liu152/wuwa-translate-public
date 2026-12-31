@@ -620,18 +620,25 @@ def _write_union(
     from pipeline.preprocess.dedupe import dedupe_youtube_subs
     if word_bound:
         primary = raw_primary
+        # word-v1 keeps primary at sentence granularity; keep secondary at
+        # Whisper's natural cue granularity so multi-sentence coalescing does
+        # not let an earlier primary consume an adjacent cue's Whisper evidence.
+        secondary = coalesce_micro_cues(raw_secondary)
     else:
         raw_primary = dedupe_youtube_subs(raw_primary, source_language=source_language)
         primary = coalesce_semantic_cues(
             coalesce_micro_cues(raw_primary), source_language=source_language,
         )
-    secondary = coalesce_semantic_cues(
-        coalesce_micro_cues(raw_secondary), source_language=source_language,
-    )
+        secondary = coalesce_semantic_cues(
+            coalesce_micro_cues(raw_secondary), source_language=source_language,
+        )
     candidates = build_source_union(
         primary, secondary, source_language=source_language,
         primary_source="primary", secondary_source="secondary",
     )
+    if source_language == "ko" and raw_secondary:
+        from pipeline.preprocess.korean_overlap import align_timed_replies
+        candidates = align_timed_replies(candidates, raw_secondary)
     Path(union_path).parent.mkdir(parents=True, exist_ok=True)
     if source_language == "en":
         # The legacy English selector intentionally rejects pure CJK.  Mixed
@@ -650,8 +657,19 @@ def _write_union(
     else:
         union_subtitles = union_to_subtitles(candidates)
     if source_language == "en":
-        from pipeline.preprocess.en_entity_normalize import snapshot_normalizer
+        from pipeline.preprocess.en_entity_normalize import snapshot_normalizer, _load_en_glossary, _glossary_revision
+        from pipeline.preprocess.dual_source_glossary import (
+            load_entity_glossary_terms,
+            reconcile_en_dual_source_glossary,
+        )
         normalize_en_entities = snapshot_normalizer(source_data)
+        en_entity_terms = load_entity_glossary_terms(source_data, "en")
+        en_all_glossary_lower = frozenset(
+            term.casefold()
+            for term in _load_en_glossary(
+                os.path.abspath(source_data), _glossary_revision(os.path.abspath(source_data))
+            )
+        )
         candidate_by_time = {(item.start, item.end): item for item in candidates}
         for subtitle in union_subtitles:
             before = subtitle.text
@@ -664,6 +682,28 @@ def _write_union(
                 source_changes.append(record)
             subtitle.text = normalized.text
             candidate = candidate_by_time.get((subtitle.start, subtitle.end))
+            if (
+                candidate is not None
+                and candidate.primary_evidence
+                and candidate.secondary_evidence
+                and en_entity_terms
+            ):
+                reconciled_text, dual_events = reconcile_en_dual_source_glossary(
+                    subtitle.text,
+                    candidate.secondary_evidence,
+                    entity_terms=en_entity_terms,
+                    all_glossary_lower=en_all_glossary_lower,
+                    normalize_en_fn=normalize_en_entities,
+                )
+                if dual_events:
+                    record = build_source_change_record(
+                        subtitle.text, reconciled_text, cue_id=subtitle.id,
+                        stage="en_dual_source_glossary", events=dual_events)
+                    record.update(cue_space="union", start=subtitle.start, end=subtitle.end)
+                    source_changes.append(record)
+                    subtitle.text = reconciled_text
+                    if "text_conflict" not in (candidate.flags or ()):
+                        candidate.flags = [*(candidate.flags or []), "text_conflict"]
             if candidate is not None:
                 candidate.canonical_source_text = subtitle.text
     # ja/ko：逐句证据仲裁 → canonical 覆盖 union 文本（en 保持旧链路）
@@ -739,6 +779,8 @@ def _write_union(
                     "secondary", "single_secondary",
                 ):
                     use_secondary_timing = True
+            if "timed_overlap" in (candidate.flags or ()):
+                use_secondary_timing = True
             if use_secondary_timing:
                 timing = secondary_timing
                 start_ms = timestamp_to_ms(candidate.secondary_start)
@@ -2964,6 +3006,7 @@ def _collect_local_evidence(
     media_offset_ms: int = 0,
     media_end_ms: int | None = None,
     youtube_single_source: bool = False,
+    warm_listener=None,
 ) -> None:
     """Load Whisper once and transcribe all audio-dependent risk windows."""
     generated_items = load_generated_risks(risk_path)
@@ -2977,7 +3020,7 @@ def _collect_local_evidence(
         from pipeline.listening import collect
         collect(video_path, evidence_dir, generated_items, result_by_key, include_keys or set(),
                 _run_cancellable, cancel_check, media_offset_ms=media_offset_ms,
-                media_end_ms=media_end_ms)
+                media_end_ms=media_end_ms, warm=warm_listener)
         save_round2_results(results_path, result_by_key.values(),
                             metrics=results_payload.get("metrics", {}),
                             risk_sha256=file_sha256(risk_path))
@@ -3641,65 +3684,72 @@ def run_long_video(
         or CueClass.ENGLISH_REACTION in cue_classes.values()
         or CueClass.MIXED in cue_classes.values()
     )
-    if has_translatable_cues:
-        if frozen_paid_source:
-            frozen_paid_source.validate()
-        status = run_pipeline(
-            round1_input,
-            round1_output,
-            model=model,
-            api_key=api_key,
-            batch_size=batch_size,
-            game=game,
-            term_anchor=True,
-            manifest_path=paths["round1_manifest"],
-            manifest_storage=manifest_storage,
-            resume=resume,
-            dry_run=dry_run,
-            dedupe=False,
-            preserve_skipped=False,
-            base_url=base_url,
-            proxy=proxy,
-            cancel_check=cancel_check,
-            progress_callback=progress_callback,
-            data_dir=data_dir,
-            # Media proof is an output constraint, not a paid prompt change.
-            video_context={key: value for key, value in (video_context or {}).items()
-                           if key != '_media_end_ms'},
-            source_language=source_language,
-            target_language=target_language,
-            progress_detail_callback=progress_detail_callback,
-            diagnostic_callback=diagnostic_callback,
-            translation_parallelism=translation_parallelism,
-            batch_ready_callback=(segment_collector.batch_ready if segment_collector else None),
-        )
-        if status:
-            return status
-
-    if source_language == "en":
-        _merge_en_classified_round1(
-            paths["union"],
-            round1_output if has_translatable_cues else None,
-            paths["round1"],
-            cue_classes,
-        )
-
-    asr_conf = None
-    if primary_source_srt:
-        sidecar = Path(str(primary_source_srt) + ".whisper-confidence.json")
-        if sidecar.exists():
-            from pipeline.risk_queue import load_whisper_confidence
-            asr_conf = load_whisper_confidence(
-                sidecar, source_path=primary_source_srt, source_language=source_language,
-            ) or None
-    return _finalize_translation(
-        paths, candidates, primary_count, secondary_count,
-        source_language=source_language, game=game, data_dir=data_dir,
-        task_pack=task_pack, resume=resume, local_whisper=local_whisper,
-        cue_classes=cue_classes, display_layout=display_layout,
-        video=video, video_context=review_context, dry_run=dry_run,
-        cancel_check=cancel_check, asr_confidence=asr_conf,
+    from pipeline.listening import prepare_listener
+    can_warm = (
+        has_translatable_cues and local_whisper and source_language == "en"
+        and not dry_run and not frozen_paid_source and bool(review_context.get("_asr_alerts"))
+        and bool(review_context.get("youtube_single_source"))
     )
+    with prepare_listener(video, paths["evidence_dir"], _run_cancellable, can_warm) as warm:
+        if has_translatable_cues:
+            if frozen_paid_source:
+                frozen_paid_source.validate()
+            status = run_pipeline(
+                round1_input,
+                round1_output,
+                model=model,
+                api_key=api_key,
+                batch_size=batch_size,
+                game=game,
+                term_anchor=True,
+                manifest_path=paths["round1_manifest"],
+                manifest_storage=manifest_storage,
+                resume=resume,
+                dry_run=dry_run,
+                dedupe=False,
+                preserve_skipped=False,
+                base_url=base_url,
+                proxy=proxy,
+                cancel_check=cancel_check,
+                progress_callback=progress_callback,
+                data_dir=data_dir,
+                # Media proof is an output constraint, not a paid prompt change.
+                video_context={key: value for key, value in (video_context or {}).items()
+                               if key != '_media_end_ms'},
+                source_language=source_language,
+                target_language=target_language,
+                progress_detail_callback=progress_detail_callback,
+                diagnostic_callback=diagnostic_callback,
+                translation_parallelism=translation_parallelism,
+                batch_ready_callback=(segment_collector.batch_ready if segment_collector else None),
+            )
+            if status:
+                return status
+
+        if source_language == "en":
+            _merge_en_classified_round1(
+                paths["union"],
+                round1_output if has_translatable_cues else None,
+                paths["round1"],
+                cue_classes,
+            )
+
+        asr_conf = None
+        if primary_source_srt:
+            sidecar = Path(str(primary_source_srt) + ".whisper-confidence.json")
+            if sidecar.exists():
+                from pipeline.risk_queue import load_whisper_confidence
+                asr_conf = load_whisper_confidence(
+                    sidecar, source_path=primary_source_srt, source_language=source_language,
+                ) or None
+        return _finalize_translation(
+            paths, candidates, primary_count, secondary_count,
+            source_language=source_language, game=game, data_dir=data_dir,
+            task_pack=task_pack, resume=resume, local_whisper=local_whisper,
+            cue_classes=cue_classes, display_layout=display_layout,
+            video=video, video_context=review_context, dry_run=dry_run,
+            cancel_check=cancel_check, asr_confidence=asr_conf, warm_listener=warm,
+        )
 
 def _canonical_risk_candidates(candidates, canonical_rows):
     """Keep raw tracks as evidence. Never guess when timing keys collide."""
@@ -3723,7 +3773,7 @@ def _finalize_translation(
     source_language="en", game="wuwa", data_dir=None, task_pack=None,
     resume=False, local_whisper=False, video=None, video_context=None,
     dry_run=False, cancel_check=None, canonical_rows=None, target_ids=None,
-    cue_classes=None, display_layout="legacy", asr_confidence=None,
+    cue_classes=None, display_layout="legacy", asr_confidence=None, warm_listener=None,
 ) -> int:
     """Shared risk, evidence correction and display stage for full and candidate output."""
     from pipeline.main import _round_one_entity_policy
@@ -3873,6 +3923,7 @@ def _finalize_translation(
             media_offset_ms=int((video_context or {}).get("clip_start_ms", 0) or 0),
             media_end_ms=media_end,
             **({"youtube_single_source": True} if single else {}),
+            **({"warm_listener": warm_listener} if warm_listener is not None else {}),
         )
 
     if dry_run:

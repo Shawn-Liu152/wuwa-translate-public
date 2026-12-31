@@ -794,6 +794,43 @@ def arbitrate_candidates(
     results: Dict[str, ArbitratedUnit] = {}
     cleaned_primaries = [_strip_evidence_prefix((c.primary_evidence or "").strip()) for c in candidates]
     cleaned_secondaries = [_strip_evidence_prefix((c.secondary_evidence or "").strip()) for c in candidates]
+    from pipeline.preprocess.dual_source_glossary import (
+        load_entity_glossary_terms,
+        reconcile_cjk_dual_source_glossary,
+    )
+    entity_source_terms = set(
+        load_entity_glossary_terms(data_dir or Config.DATA_DIR, lang).keys()
+    ) | set(knowledge.person_terms)
+    lang_stopwords = _KO_STOPWORDS if lang == "ko" else _JA_STOPWORDS
+    prev_emitted = ""
+
+    def _commit(unit: ArbitratedUnit, alt_text: str = "") -> None:
+        nonlocal prev_emitted
+        if (
+            alt_text
+            and unit.canonical_source_text
+            and unit.source_decision in ("primary", "secondary", "unresolved")
+            and entity_source_terms
+        ):
+            repaired, recovered_terms = reconcile_cjk_dual_source_glossary(
+                unit.canonical_source_text,
+                alt_text,
+                source_language=lang,
+                entity_terms=entity_source_terms,
+                all_known_terms=knowledge.known_source_terms,
+                stopwords=lang_stopwords,
+            )
+            if recovered_terms:
+                unit.canonical_source_text = repaired
+                unit.source_conflict = True
+                unit.reasons.append(
+                    "dual_source_glossary_slot:" + ",".join(recovered_terms)
+                )
+        finalized = _finalize_unit(unit, knowledge)
+        results[unit.key] = finalized
+        if finalized.canonical_source_text:
+            prev_emitted = finalized.canonical_source_text
+
     for cand_idx, cand in enumerate(candidates):
         primary = (cand.primary_evidence or "").strip()
         secondary = (cand.secondary_evidence or "").strip()
@@ -820,7 +857,7 @@ def arbitrate_candidates(
             unit.source_confidence = 0.0
             unit.source_conflict = True
             unit.reasons = ["no_evidence"]
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit)
             continue
 
         # 先应用 ASR corrections（长词优先）——canonical 永远输出修复后的标准形式
@@ -832,7 +869,7 @@ def arbitrate_candidates(
             unit.source_decision = "single_primary"
             unit.source_confidence = 0.7
             unit.reasons = ["single_source"]
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit)
             continue
 
         if not primary:
@@ -840,7 +877,27 @@ def arbitrate_candidates(
             unit.source_decision = "single_secondary"
             unit.source_confidence = 0.7
             unit.reasons = ["single_source"]
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit)
+            continue
+
+        flags = cand.flags or ()
+        if lang == "ko" and "timed_overlap" in flags:
+            unit.canonical_source_text = primary_norm
+            unit.source_decision = "unresolved"
+            unit.source_conflict = True
+            unit.source_confidence = 0.35
+            unit.reasons = ["timed_overlap"]
+            _commit(unit)
+            continue
+        if "offset_primary" in flags or "offset_secondary" in flags:
+            # One source fully contains the other. Retain the complete evidence,
+            # including adjacent speech, and still run normal unknown-name checks.
+            use_primary = "offset_primary" in flags
+            unit.canonical_source_text = primary_norm if use_primary else secondary_norm
+            unit.source_decision = "primary" if use_primary else "secondary"
+            unit.source_confidence = 0.7
+            unit.reasons = ["offset_pair"]
+            _commit(unit)
             continue
 
         # 两源一致（应用 ASR 修复后归一化比较，韩语词序无关）→ 高置信，不仲裁
@@ -849,7 +906,7 @@ def arbitrate_candidates(
             unit.source_decision = "identical"
             unit.source_confidence = 0.95
             unit.reasons = ["identical"]
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit)
             continue
 
         # 打分仲裁
@@ -875,30 +932,55 @@ def arbitrate_candidates(
         primary_reasons += primary_quality_reasons
         secondary_reasons += secondary_quality_reasons
 
-        # Neighbor-spillover guard (q83): if one track is longer only because it
-        # glued the previous/next already-emitted cue, keep the clean non-duplicating
-        # track rather than letting completeness/length override it and emit duplicates.
-        prev_p = cleaned_primaries[cand_idx - 1] if cand_idx > 0 else ""
+        # Neighbor-spillover guard (q83/q86): compare head spillover ONLY against
+        # prev_emitted (the actually committed previous canonical, never an unchosen
+        # raw track — comparing against unchosen prev_s silently dropped dialogue in
+        # ko_new #42/#64 and ja_new #49). Also prevent shrinking below 45% of the
+        # other track's length, and reject picking a track that spills into next_p.
         next_p = cleaned_primaries[cand_idx + 1] if cand_idx + 1 < len(candidates) else ""
-        prev_s = cleaned_secondaries[cand_idx - 1] if cand_idx > 0 else ""
         next_s = cleaned_secondaries[cand_idx + 1] if cand_idx + 1 < len(candidates) else ""
-        sec_spill, pri_cov = _neighbor_spillover_info(secondary_norm, primary_norm, prev_p, next_p, lang)
-        pri_spill, sec_cov = _neighbor_spillover_info(primary_norm, secondary_norm, prev_s, next_s, lang)
-        if sec_spill >= 0.65 and pri_spill < 0.65 and not _is_fragment(primary_norm, knowledge):
+        sec_spill, pri_cov = _neighbor_spillover_info(secondary_norm, primary_norm, prev_emitted, next_p, lang)
+        pri_spill, sec_cov = _neighbor_spillover_info(primary_norm, secondary_norm, prev_emitted, next_s, lang)
+        p_len_c = len(_normalise_for_compare(primary_norm, lang))
+        s_len_c = len(_normalise_for_compare(secondary_norm, lang))
+        # Direct tail-prefix check against next_p so choosing secondary cannot
+        # introduce a cross-track boundary echo into the following primary cue.
+        next_p_c = _normalise_for_compare(next_p, lang)
+        sec_c = _normalise_for_compare(secondary_norm, lang)
+        sec_echoes_next_p = (
+            len(next_p_c) >= 6
+            and len(sec_c) >= 6
+            and any(
+                sec_c.endswith(next_p_c[:k])
+                for k in range(min(len(sec_c), len(next_p_c), 24), 5, -1)
+            )
+        )
+        if (
+            sec_spill >= 0.65
+            and pri_spill < 0.65
+            and not _is_fragment(primary_norm, knowledge)
+            and p_len_c >= 0.45 * max(s_len_c, 1)
+        ):
             unit.canonical_source_text = primary_norm
             unit.source_decision = "primary"
             unit.source_confidence = round(max(0.65, primary_score), 3)
             unit.source_conflict = pri_cov < 0.85
             unit.reasons = primary_reasons + [f"neighbor_spillover_guard:{sec_spill:.2f}"]
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit, secondary_norm)
             continue
-        if pri_spill >= 0.65 and sec_spill < 0.65 and not _is_fragment(secondary_norm, knowledge):
+        if (
+            pri_spill >= 0.65
+            and sec_spill < 0.65
+            and not sec_echoes_next_p
+            and not _is_fragment(secondary_norm, knowledge)
+            and s_len_c >= 0.45 * max(p_len_c, 1)
+        ):
             unit.canonical_source_text = secondary_norm
             unit.source_decision = "secondary"
             unit.source_confidence = round(max(0.65, secondary_score), 3)
             unit.source_conflict = sec_cov < 0.85
             unit.reasons = secondary_reasons + [f"neighbor_spillover_guard:{pri_spill:.2f}"]
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit, primary_norm)
             continue
 
         diff = abs(primary_score - secondary_score)
@@ -929,14 +1011,16 @@ def arbitrate_candidates(
             if primary_score >= secondary_score:
                 unit.canonical_source_text = primary_norm
                 unit.reasons = primary_reasons
+                alt_norm = secondary_norm
             else:
                 unit.canonical_source_text = secondary_norm
                 unit.reasons = secondary_reasons
+                alt_norm = primary_norm
             unit.source_decision = "unresolved"
             unit.source_confidence = 0.35
             unit.source_conflict = True
             unit.reasons.append("severe_disagreement")
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit, alt_norm)
             continue
         # 残片不优先：高分路是残片而另一路明显更完整时，选完整路并标记冲突
         primary_frag = _is_fragment(primary_norm, knowledge)
@@ -947,7 +1031,7 @@ def arbitrate_candidates(
             unit.source_confidence = round(max(0.45, secondary_score), 3)
             unit.source_conflict = True
             unit.reasons = secondary_reasons + ["fragment_overridden"]
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit, primary_norm)
             continue
         if secondary_frag and not primary_frag and len(primary_norm) >= 3 * len(secondary_norm):
             unit.canonical_source_text = primary_norm
@@ -955,7 +1039,7 @@ def arbitrate_candidates(
             unit.source_confidence = round(max(0.45, primary_score), 3)
             unit.source_conflict = True
             unit.reasons = primary_reasons + ["fragment_overridden"]
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit, secondary_norm)
             continue
 
         # 明显 completeness/coverage 优势是强证据；glossary 弱加分不得逆转它。
@@ -973,7 +1057,7 @@ def arbitrate_candidates(
             unit.source_confidence = round(max(0.55, secondary_score), 3)
             unit.source_conflict = True
             unit.reasons = secondary_reasons + ["completeness_overridden"]
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit, primary_norm)
             continue
         if (
             primary_length >= max(secondary_length * 1.8, secondary_length + 4)
@@ -985,7 +1069,7 @@ def arbitrate_candidates(
             unit.source_confidence = round(max(0.55, primary_score), 3)
             unit.source_conflict = True
             unit.reasons = primary_reasons + ["completeness_overridden"]
-            results[cand.key] = _finalize_unit(unit, knowledge)
+            _commit(unit, secondary_norm)
             continue
 
         if diff >= 0.2:
@@ -993,10 +1077,12 @@ def arbitrate_candidates(
                 unit.canonical_source_text = primary_norm
                 unit.source_decision = "primary"
                 unit.reasons = primary_reasons
+                alt_norm = secondary_norm
             else:
                 unit.canonical_source_text = secondary_norm
                 unit.source_decision = "secondary"
                 unit.reasons = secondary_reasons
+                alt_norm = primary_norm
             unit.source_confidence = round(max(primary_score, secondary_score), 3)
             unit.source_conflict = False
         else:
@@ -1005,9 +1091,11 @@ def arbitrate_candidates(
             if primary_score >= secondary_score:
                 unit.canonical_source_text = primary_norm
                 unit.reasons = primary_reasons
+                alt_norm = secondary_norm
             else:
                 unit.canonical_source_text = secondary_norm
                 unit.reasons = secondary_reasons
+                alt_norm = primary_norm
             unit.source_confidence = round(max(primary_score, secondary_score), 3)
             unit.source_conflict = True
             # 两路差异极大（归一化后相似度 < 0.5）→ 无法仲裁，必须人工
@@ -1020,7 +1108,7 @@ def arbitrate_candidates(
                 unit.source_decision = "primary" if primary_score >= secondary_score else "secondary"
             unit.reasons.append("conflict_low_margin")
 
-        results[cand.key] = _finalize_unit(unit, knowledge)
+        _commit(unit, alt_norm)
 
     return results
 
@@ -1149,6 +1237,13 @@ def _extract_zh_transliteration_spans(text: str) -> List[str]:
     return spans
 
 
+_GROUNDED_SCIENTIFIC_TRANSLITERATIONS = {
+    # Universal non-game math/science transliterations grounded ONLY when the
+    # exact foreign stem appears in this cue's source text.
+    "莫比乌斯": ("メビウス", "뫼비우스", "메비우스", "mobius", "möbius"),
+}
+
+
 def detect_hallucinated_entities(
     chinese_text: str,
     unit: ArbitratedUnit,
@@ -1171,6 +1266,9 @@ def detect_hallucinated_entities(
     if not unit.unknown_entities:
         return []
     known_zh = knowledge.known_target_terms
+    source_blob = (
+        f"{unit.canonical_source_text} {unit.primary_evidence} {unit.secondary_evidence}"
+    ).casefold()
     # 提取连续 2~4 汉字串
     masked_text = chinese_text
     for term in sorted((t for t in known_zh if t and len(t) >= 2), key=len, reverse=True):
@@ -1190,6 +1288,9 @@ def detect_hallucinated_entities(
         if any(k and (k in run or run in k) for k in known_zh):
             continue
         if any(common and (common in run or run in common) for common in _ZH_COMMON):
+            continue
+        stems = _GROUNDED_SCIENTIFIC_TRANSLITERATIONS.get(run)
+        if stems and any(stem in source_blob for stem in stems):
             continue
         if run in unit.unknown_entities:
             continue

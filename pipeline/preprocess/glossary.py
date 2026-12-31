@@ -80,6 +80,15 @@ def _normalise_name(value: str) -> str:
     return "".join(re.findall(r"[a-z0-9]+", value.casefold()))
 
 
+def _name_mask(normalised: str) -> int:
+    # Only ASCII letters/digits reach this point. Each insertion/substitution
+    # can introduce at most one new distinct symbol. A transposition adds none.
+    mask = 0
+    for ch in normalised:
+        mask |= 1 << ord(ch)
+    return mask
+
+
 def _edit_distance(left: str, right: str) -> int:
     """Damerau-Levenshtein distance, including adjacent ASR transpositions."""
     if left == right:
@@ -573,10 +582,17 @@ class GlossaryDB:
         }
         candidates: dict[str, str] = {}
         evaluated: set[str] = set()
-        for word_count in sorted({
-            len(re.findall(r"[A-Za-z]+", english))
-            for english, _ in self._character_terms
-        }):
+        # Keep the surface evaluation order. Rank ties by the original tuple,
+        # never by bucket order. The index lives only for this glossary snapshot.
+        index_by_size = {}
+        for official, chinese in self._character_terms:
+            count = len(re.findall(r"[A-Za-z]+", official))
+            term = _normalise_name(official)
+            index_by_size.setdefault(count, {}).setdefault(len(term), []).append(
+                (official, chinese, term, _name_mask(term))
+            )
+        for word_count in sorted(index_by_size):
+            by_length = index_by_size[word_count]
             if word_count < 1 or word_count > 3:
                 continue
             for index in range(0, len(words) - word_count + 1):
@@ -597,35 +613,25 @@ class GlossaryDB:
                 evaluated.add(normalised)
 
                 ranked = []
-                for official, chinese in self._character_terms:
-                    official_words = re.findall(r"[A-Za-z]+", official)
-                    if len(official_words) != word_count:
-                        continue
-                    official_normalised = _normalise_name(official)
-                    length = max(len(normalised), len(official_normalised))
-                    if abs(
-                        len(normalised) - len(official_normalised)
-                    ) > (2 if has_name_casing else 1):
-                        continue
-                    if (
-                        not has_name_casing
-                        and normalised[0] != official_normalised[0]
-                    ):
-                        continue
-                    distance = _edit_distance(normalised, official_normalised)
-                    if has_name_casing:
-                        maximum_distance = 1 if length <= 5 else 2
-                        minimum_ratio = 0.80 if length <= 5 else 0.82
-                    else:
-                        maximum_distance = 1
-                        minimum_ratio = 0.85
-                    ratio = SequenceMatcher(
-                        None, normalised, official_normalised
-                    ).ratio()
-                    if distance <= maximum_distance and ratio >= minimum_ratio:
-                        ranked.append(
-                            (ratio, -distance, official, chinese)
-                        )
+                size = len(normalised)
+                mask = _name_mask(normalised)
+                radius = 2 if has_name_casing else 1
+                for term_size in range(size - radius, size + radius + 1):
+                    length = max(size, term_size)
+                    limit = 2 if has_name_casing and length > 5 else 1
+                    minimum_ratio = (0.80 if length <= 5 else 0.82) if has_name_casing else 0.85
+                    for official, chinese, term, term_mask in by_length.get(term_size, ()):
+                        if not has_name_casing and normalised[0] != term[0]:
+                            continue
+                        if ((mask & ~term_mask).bit_count() > limit
+                                or (term_mask & ~mask).bit_count() > limit):
+                            continue
+                        distance = _edit_distance(normalised, term)
+                        if distance > limit:
+                            continue
+                        ratio = SequenceMatcher(None, normalised, term).ratio()
+                        if ratio >= minimum_ratio:
+                            ranked.append((ratio, -distance, official, chinese))
                 ranked.sort(reverse=True)
                 if not ranked:
                     continue
