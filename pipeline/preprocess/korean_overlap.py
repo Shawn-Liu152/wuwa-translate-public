@@ -108,7 +108,54 @@ def borrows_next_utterance(original, proposed, following):
     readings = (original, proposed, following)
     # Keep the literal veto. A caption may also interleave known sound cues
     # with a spoken clause. Compare speech only without editing the evidence.
-    return borrows(readings) or borrows(map(strip_music_annotations, readings))
+    if borrows(readings) or borrows(map(strip_music_annotations, readings)):
+        return True
+    # A long added suffix may be only the opening clause of the next
+    # utterance. Reject the proposal; don't cut words out of either source.
+    tail = (proposed or "").split()
+    lead = (following or "").split()
+    for offset in (0, 1):
+        if offset and (not lead or lead[0] not in {"그", "어", "음"}):
+            continue
+        for size in range(6, min(len(tail), len(lead) - offset + 1, 33)):
+            words = tail[-size:]
+            if not all(re.fullmatch("[가-힣]+[.,]?", w) for w in words):
+                continue
+            phrase = "".join(w.rstrip(".,") for w in words)
+            if (len(phrase) >= 16 and phrase not in _compact(original)
+                    and words[0].rstrip(".,") == lead[offset].rstrip(".,")
+                    and [w.rstrip(".,") for w in words] ==
+                        [w.rstrip(".,") for w in lead[offset:offset + size]]):
+                return True
+    return False
+
+
+def remove_timed_rollover(previous_primary, emitted, primary, secondary, text, lead_ms):
+    """Remove only a verbatim cross-track prefix already emitted next door."""
+    if not 1000 <= lead_ms <= 4500 or not all((previous_primary, emitted, primary, secondary, text)):
+        return text
+    # Require a substantial Korean phrase and its continuation as whole words.
+    # No fuzzy edits, deleted digits, speaker labels, or legal primary repeats.
+    words = list(re.finditer(r"\S+", text))
+    main = _ko_words(primary)
+    if len(main) < 3 or len("".join(main[:3])) < 7:
+        return text
+    for count in range(5, min(len(words) - 2, 21)):
+        group = [m.group() for m in words[:count]]
+        if not all(re.fullmatch("[가-힣]+", w) for w in group):
+            break
+        phrase = "".join(group)
+        if len(phrase) < 12 or phrase in _compact(primary):
+            continue
+        rest = text[words[count].start():]
+        if (not _compact(previous_primary).endswith(phrase)
+                or not _compact(emitted).endswith(phrase)
+                or secondary.split()[:count] != group
+                or _ko_words(rest)[:3] != main[:3]
+                or _ko_words(secondary)[count:count + 3] != main[:3]):
+            continue
+        return rest
+    return text
 
 
 def disputed_readings(rows):
@@ -153,3 +200,61 @@ def disputed_readings(rows):
                         disputed.update((i, i + 1))
                         break
     return disputed
+
+
+# Only compare complete inflected words followed by the same lexical anchor.
+_PARTICLES = frozenset("은 는 이 가 을 를 와 과 도 만 의 에 에게 한테 이도 이는 이가 이랑 랑 하고 께서".split())
+
+
+def _ko_words(text):
+    return re.findall("[가-힣]+", text or "")
+
+
+def annotate_listening_hints(risks, glossary):
+    """Suggest nearby readings for existing mandatory cards, never a binding."""
+    observations = {}
+    for row in risks:
+        if not row.term_hints or not row.secondary_evidence:
+            continue
+        primary = _ko_words(row.primary_evidence)
+        secondary = _ko_words(row.secondary_evidence)
+        canonical = _ko_words(row.source_text)
+        anchors = set(zip(secondary, secondary[1:])) & set(zip(canonical, canonical[1:]))
+        for name, target in row.term_hints.items():
+            if not re.fullmatch("[가-힣]{2,8}", name) or glossary.get(name) != target:
+                continue
+            for word, after in zip(primary, primary[1:]):
+                stem, particle = word[:len(name)], word[len(name):]
+                if (particle not in _PARTICLES or stem == name or stem in glossary
+                        or len(after) < 2 or (name + particle, after) not in anchors):
+                    continue
+                observations.setdefault(stem, {}).setdefault(name, set()).add(row.subtitle_id)
+
+    for row in risks:
+        if not row.review_required or not any(r.startswith("unknown_entity:") for r in row.reasons):
+            continue
+        words = _ko_words(row.source_text)
+        for stem in sorted({w[:n] for w in words for n in range(2, min(len(w), 9))
+                            if w[n:] in _PARTICLES and w[:n] in observations}):
+            choices = observations[stem]
+            if len(choices) != 1:
+                continue
+            name, ids = next(iter(choices.items()))
+            nearby = sorted(i for i in ids if 0 < abs(i - row.subtitle_id) <= 5)
+            if (len(nearby) < 2 or name in (row.secondary_evidence or "")
+                    or name in row.source_text or stem not in (row.primary_evidence or "")
+                    or sum(w.startswith(stem) and w[len(stem):] in _PARTICLES for w in words) < 2):
+                continue
+            evidence = list(row.semantic_evidence or [])
+            if any(e.get("kind") == "nearby_reading" for e in evidence):
+                break
+            refs = "、".join(map(str, nearby))
+            evidence.append({
+                "kind": "nearby_reading", "reason": "unknown_entity", "source_span": stem,
+                "source_ids": nearby,
+                "explanation": f"请复听本句。附近第 {refs} 句的副轨出现 {name}（{glossary[name]}），"
+                               "本句缺少同词佐证，仅供对照。",
+            })
+            row.semantic_evidence = evidence
+            row.needs_audio_evidence = True
+            break

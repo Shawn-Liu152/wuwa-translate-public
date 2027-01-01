@@ -9,7 +9,7 @@
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/app.css?v=20261229-sky3">
   <link rel="stylesheet" href="/static/pet.css?v=20261228-pet6">
-  <link rel="stylesheet" href="/static/sky.css?v=20261229-sky3">
+  <link rel="stylesheet" href="/static/sky.css?v=20270101-sky4">
 </head>
 <body class="workbench-active empty-state">
   <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -506,7 +506,7 @@
         <button type="button" id="notifications" aria-pressed="false"><i data-glyph="bell"></i>完成通知 <span>关</span></button>
         <button type="button" id="settings-keys">键盘快捷键 <kbd>?</kbd></button>
         <span class="service-status">本地服务</span><small id="health" aria-live="polite">检测中…</small>
-      <small class="app-version" id="app-version" translate="no">v0.3.0-beta.4</small>
+      <small class="app-version" id="app-version" translate="no">v0.3.0</small>
 <a href="https://commons.moegirl.org.cn/File%3A%E8%8F%B2%E6%AF%94%E8%A1%A8%E6%83%85%E5%8C%85-%E8%8F%B2%E6%AF%94%E5%95%BE%E6%AF%94.png"
              target="_blank" rel="noopener noreferrer">图片来源</a></div>
       <form id="app-settings-form">
@@ -680,7 +680,7 @@
           <b>字幕说明书</b>
         </div>
             <details class="guide-note"><summary>如何撤回刚才的放行？</summary><p>单句放行后有 5 秒可以撤回。倒计时结束才会保存。关闭或刷新页面会取消尚未提交的操作，已经提交的记录请在审校筛选中查看。批量操作仍需单独确认。</p></details>
-            <details class="guide-note"><summary>本地图片、拖放和粘贴如何使用？</summary><p>头像与壁纸保存在此浏览器的当前站点，不会上传。粘贴链接可预填新任务。拖入本地素材时，仍需提供主字幕和辅助字幕。按 ? 查看快捷键。</p></details>
+            <details class="guide-note"><summary>本地图片、拖放和粘贴如何使用？</summary><p>头像与壁纸保存在此浏览器的当前站点，不会上传。粘贴链接可预填新任务。拖入本地素材时，仍需提供主字幕和辅助字幕。视频可用于原声试听和压制，音频不能生成带字幕视频。按 ? 查看快捷键。</p></details>
       </div>
 
       <nav class="manual-route-grid" aria-label="按当前情况选择说明">
@@ -824,7 +824,7 @@
             </details>
             <details class="faq-item" data-faq-keywords="会话无效 任务列表读取失败 启动 401 重新启动 bootstrap 登录失效">
               <summary><span>Q</span>启动后提示“工作台会话无效 / 任务列表读取失败”</summary>
-              <div><p><b>现象：</b>刚启动就看到任务列表读取失败或会话无效；若根目录启动脚本立即显示“系统找不到指定的路径”，说明尚未进入服务。<br><b>原因：</b>服务重启或浏览器会话失效后，需要重新建立本地安全连接；这不表示任务丢失。旧版根目录脚本曾因 Windows 936 代码页误读中文目录；当前入口和目录已改为英文名。旧实例记录未清理时，即使旧程序已经退出，也可能因 Windows 进程查询受限而被拦住。<br><b>操作步骤：</b>从 cc 根目录双击“start_workbench.bat”；它会调用 project_files 中的现役工作台。若仍提示路径错误，确认“project_files/subtitle_pipeline/start_web.bat”存在，不要从历史隔离副本运行。更新到当前版本后重新从桌面启动器打开。重复启动不会打开旧地址，也不会启动第二个服务。启动失败时窗口会保留报错，不再闪退；若旧启动窗口已关闭但仍有后台工作台，请先等待任务完成或暂停任务，再运行 project_files/stop_workbench.bat 停止本目录服务，然后重新双击根入口。请回到原页面；临时断网可点“重新连接”。页面连接凭据仅保存在页面内存，刷新或关闭页面后需要重新启动服务。先等待任务完成，或从仍可用的页面暂停任务，再正常关闭启动窗口并从根入口重启；未保存的编辑请先复制留存。若提示旧实例状态无法确认，请先确认本目录启动窗口均已退出，再将 .runtime/workbench-instance.json 移到备份位置后重试。不要在服务运行时移动状态文件。未成功的保存或导出不会自动重放。</p></div>
+              <div><p><b>现象：</b>刚启动就看到任务列表读取失败或会话无效；若根目录启动脚本立即显示“系统找不到指定的路径”，说明尚未进入服务。<br><b>原因：</b>服务重启或浏览器会话失效后，需要重新建立本地安全连接；这不表示任务丢失。旧版根目录脚本曾因 Windows 936 代码页误读中文目录；当前入口和目录已改为英文名。旧实例记录未清理时，即使旧程序已经退出，也可能因 Windows 进程查询受限而被拦住。<br><b>操作步骤：</b>从 cc 根目录双击“start_workbench.bat”；它会调用 project_files 中的现役工作台。若仍提示路径错误，确认“project_files/subtitle_pipeline/start_web.bat”存在，不要从历史隔离副本运行。更新到当前版本后重新从桌面启动器打开。重复启动不会打开旧地址，也不会启动第二个服务。启动失败时窗口会保留报错，不再闪退；若旧启动窗口已关闭但仍有后台工作台，请先等待任务完成或暂停任务，再运行 project_files/stop_workbench.bat 停止本目录服务。停服会终止本实例的转码和听写子进程。若脚本返回失败，请确认当前账户有权查询进程，然后重新双击根入口。请回到原页面；临时断网可点“重新连接”。页面连接凭据仅保存在页面内存，刷新或关闭页面后需要重新启动服务。先等待任务完成，或从仍可用的页面暂停任务，再正常关闭启动窗口并从根入口重启；未保存的编辑请先复制留存。若提示旧实例状态无法确认，请先确认本目录启动窗口均已退出，再将 .runtime/workbench-instance.json 移到备份位置后重试。不要在服务运行时移动状态文件。未成功的保存或导出不会自动重放。</p></div>
             </details>
             <details class="faq-item" data-faq-code="job_state" data-faq-keywords="operation_blocked metadata_update_error cancelled interrupted 任务当前状态不允许执行此操作 任务信息更新失败 任务已取消 服务重启中断 状态 刷新 job_state">
               <summary><span>Q</span>错误码是 operation_blocked / cancelled / interrupted，任务卡住不能操作</summary>

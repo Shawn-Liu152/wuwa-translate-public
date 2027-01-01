@@ -755,6 +755,72 @@ def _neighbor_spillover_info(
     return best_spill, best_rem_sim
 
 
+def _ja_timed_lookahead(
+    current: SourceCandidate, primary: str, secondary: str, following: list[SourceCandidate],
+) -> bool:
+    """A long second reading spans one or two independently emitted primary cues."""
+    if not current.secondary_start or not current.secondary_end or not following:
+        return False
+    end = timestamp_to_ms(current.end)
+    limit = timestamp_to_ms(current.secondary_end)
+    if limit - end < 800 or not (
+        timestamp_to_ms(current.start) - 250 <= timestamp_to_ms(current.secondary_start) < end
+    ):
+        return False
+    head = _normalise_for_compare(primary, "ja")
+    broad = _normalise_for_compare(secondary, "ja")
+    if len(head) < 4 or len(broad) < len(head) + 8 or len(broad) > 180:
+        return False
+    if any(mark in secondary for mark in ("?", "？")):
+        return False
+    for index, row in enumerate(following[:2]):
+        start = timestamp_to_ms(row.start)
+        if row.secondary_evidence or not row.primary_evidence or not 0 <= start - end <= 850:
+            return False
+        end = timestamp_to_ms(row.end)
+        if end <= start:
+            return False
+        if abs(limit - end) > 250:
+            continue
+        tail = _normalise_for_compare(row.primary_evidence, "ja")
+        if not index:
+            return (len(tail) >= 8 and broad.startswith(head)
+                    and broad in (tail, head + tail)
+                    and not re.search(r"[?？]", row.primary_evidence))
+        # Allow a short interjection and one disputed short noun on a two-cue span.
+        # The disputed raw reading stays visible and requires review.
+        middle = _normalise_for_compare(following[0].primary_evidence, "ja")
+        if len(middle) < 12 or len(tail) < 8:
+            return False
+        for lead in (head, re.sub(r"^(?:ええ|ああ|うん)", "", head)):
+            if len(lead) < 4 or not broad.startswith(lead):
+                continue
+            body = broad[len(lead):]
+            for last in (tail, re.sub(r"^(?:ええ|ああ|うん)", "", tail)):
+                if len(last) < 8 or not body.endswith(last):
+                    continue
+                inner = body[:-len(last)]
+                if len(inner) != len(middle):
+                    continue
+                changes = [i for i, pair in enumerate(zip(inner, middle)) if pair[0] != pair[1]]
+                if changes:
+                    lo, hi = changes[0], changes[-1] + 1
+                    changed = inner[lo:hi] + middle[lo:hi]
+                    if (hi - lo > 2 or 10 * len(changes) > len(body)
+                            or not re.fullmatch(r"[一-龥]+", changed)
+                            or re.search(r"[〇一二三四五六七八九十百千万億兆]", changed)):
+                        continue
+                raw = following[0].primary_evidence
+                if _is_question(raw, "ja") != _is_question(inner, "ja"):
+                    continue
+                if _NUMBER_RE.findall(raw) != _NUMBER_RE.findall(inner):
+                    continue
+                markers = _NEGATION_MARKERS["ja"] + _CJK_NEGATION_MARKERS
+                if all((m in inner) == (m in middle) for m in markers):
+                    return True
+    return False
+
+
 def arbitrate_candidates(
     candidates: Iterable[SourceCandidate],
     *,
@@ -826,6 +892,20 @@ def arbitrate_candidates(
                 unit.reasons.append(
                     "dual_source_glossary_slot:" + ",".join(recovered_terms)
                 )
+        if (lang == "ko" and cand_idx and cand.secondary_start
+                and candidates[cand_idx - 1].end == cand.start):
+            from pipeline.preprocess.korean_overlap import remove_timed_rollover
+            prior = results.get(candidates[cand_idx - 1].key)
+            if prior and prior.canonical_source_text:
+                trimmed = remove_timed_rollover(
+                    prior.primary_evidence, prior.canonical_source_text,
+                    unit.primary_evidence, unit.secondary_evidence, unit.canonical_source_text,
+                    unit.start_ms - timestamp_to_ms(cand.secondary_start),
+                )
+                if trimmed != unit.canonical_source_text:
+                    unit.canonical_source_text = trimmed
+                    unit.source_conflict = True
+                    unit.reasons.append("timed_secondary_rollover")
         finalized = _finalize_unit(unit, knowledge)
         results[unit.key] = finalized
         if finalized.canonical_source_text:
@@ -906,6 +986,17 @@ def arbitrate_candidates(
             unit.source_decision = "identical"
             unit.source_confidence = 0.95
             unit.reasons = ["identical"]
+            _commit(unit)
+            continue
+
+        if lang == "ja" and _ja_timed_lookahead(
+            cand, primary, secondary, candidates[cand_idx + 1:cand_idx + 3],
+        ):
+            unit.canonical_source_text = primary_norm
+            unit.source_decision = "primary"
+            unit.source_conflict = True
+            unit.source_confidence = 0.5
+            unit.reasons = ["timed_secondary_lookahead"]
             _commit(unit)
             continue
 

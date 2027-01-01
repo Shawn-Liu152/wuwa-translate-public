@@ -521,6 +521,20 @@ class JobManager(SegmentDeliveryMixin, SourceMediaMixin):
                 )
                 for name, value in values.items()
             }
+        # Local uploads historically registered the filename only. Reuse the
+        # validated binding for preview and delivery, including archived jobs.
+        inputs = job.get("inputs")
+        artifacts = job.get("artifacts")
+        if (isinstance(inputs, dict) and isinstance(artifacts, dict)
+                and not job.get("url") and not (job.get("options") or {}).get("clip_enabled")
+                and not any(k in artifacts for k in ("video", "prepared_video", "prepared_video_range"))):
+            media = inputs.get("video")
+            if isinstance(media, str) and media:
+                name = Path(media).name
+                if (name == "source" + Path(media).suffix
+                        and Path(media).suffix.lower() in DELIVERY_MEDIA_SUFFIXES
+                        and artifacts.get(name) == media):
+                    artifacts["video"] = media
         snapshot = job.get("config_snapshot")
         if isinstance(snapshot, dict) and isinstance(snapshot.get("path"), str):
             if snapshot["path"]:

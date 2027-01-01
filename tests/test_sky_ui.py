@@ -31,7 +31,7 @@ def test_sky_navigation_and_boot_order():
     assert {"general-tab", "new-task-dialog", "risk-list", "review-task-select", "batch-bar", "bulk-recommended",
             "url-video-context", "url-job-glossary", "upload-video-context", "upload-job-glossary", "finish-cover"} <= dom.ids
     assert PAGE.index("workbench-core.js?") < PAGE.index("sky.js?") < PAGE.index("app.js?")
-    assert "sky.css?v=20261229-sky3" in PAGE
+    assert "sky.css?v=20270101-sky4" in PAGE
     assert 'class="focus-bar"' in PAGE
     assert PAGE.index('id="bulk-recommended"') > PAGE.index('class="focus-bar"')
     assert 'class="legacy-hidden" hidden' in PAGE
@@ -68,3 +68,13 @@ def test_sky_desktop_and_accessible_motion():
     for theme in ("day", "stars", "phoebe", "plain"):
         assert f'data-theme="{theme}"' in PAGE
 
+
+def test_dark_task_overview_uses_glass_palette():
+    css = (WEB / "static" / "sky.css").read_text(encoding="utf8")
+    selector = "body[data-glass=dark] #detail #detail-panel-overview"
+    assert "body[data-glass=dark] #jobs-list .job-error-banner" in css
+    assert selector in css
+    block = css.split(selector, 1)[1].split("}", 1)[0]
+    assert "color:var(--text)" in block
+    for item in (".workflow-step", ".overview-phoebe-status", ".overview-download"):
+        assert item in css.split(selector, 1)[1]

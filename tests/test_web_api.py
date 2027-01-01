@@ -274,7 +274,8 @@ def test_review_fix_faq_explains_actual_recovery_and_privacy():
     for explanation in [
         '重复启动不会打开旧地址', '页面连接凭据仅保存在页面内存',
         '旧实例记录未清理', 'Windows 进程查询受限',
-        '启动失败时窗口会保留报错', 'stop_workbench.bat',
+        '启动失败时窗口会保留报错', 'stop_workbench.bat', '停服会终止本实例的转码和听写子进程',
+        '视频可用于原声试听和压制，音频不能生成带字幕视频',
         '补充 API Key 后仍从已完成批次恢复', '视频文件仍在任务目录',
         '相同游戏、相同语言对', '相关句子的参考示例',
         '全局翻译记忆、其他任务快照及外部备份不会随任务删除',

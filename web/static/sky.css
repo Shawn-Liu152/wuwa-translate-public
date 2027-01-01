@@ -482,7 +482,13 @@ body.motion-lite *,body.motion-lite *::before,body.motion-lite *::after{animatio
 #review-delivery{margin:0}
 .review-tools .panel-head{margin:0}
 #review .review-tools .review-toolbar button{box-shadow:none;border:none}
-#jobs-list .job-wrap>.error-banner{width:100%;flex:none}
+#jobs-list .job-wrap>.job-error-banner{width:100%;flex:none}
+body[data-glass=dark] #jobs-list .job-error-banner{
+  background:var(--cream);color:var(--text);border-color:var(--amber)
+}
+body[data-glass=dark] #jobs-list .job-error-banner :is(.job-error-action-text,.job-error-reason,.job-error-status){
+  color:var(--text)
+}
 .jobs.expanded #job-status-summary button,.jobs.expanded .batch-toolbar,.jobs.expanded .batch-toolbar button{height:auto;min-height:28px;box-shadow:none;border:none;border-radius:10px;background:var(--control);color:var(--text)}
 .jobs.expanded .batch-toolbar{padding:9px}
 .jobs.expanded #job-status-summary button[aria-pressed=true]{color:var(--blue);background:var(--tint-blue)}
@@ -503,3 +509,9 @@ body.motion-lite *,body.motion-lite *::before,body.motion-lite *::after{animatio
 #batch-bar #batch-delete{color:var(--red)}
 #batch-bar button{padding:6px 8px}
 .jobs.expanded .job-check{align-self:center}
+
+/* In dark mode the overview must not inherit the legacy navy panel color. */
+body[data-glass=dark] #detail #detail-panel-overview,
+body[data-glass=dark] #detail #detail-panel-overview :is(.workflow-step,.overview-phoebe-status,.overview-download,.section-title){
+  color:var(--text)
+}

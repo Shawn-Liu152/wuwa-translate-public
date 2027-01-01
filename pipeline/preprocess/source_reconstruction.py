@@ -235,6 +235,14 @@ def _evaluate_reconstruction_acceptance(
     ) not in evidence_questions:
         return "rejected", ["question_changed"]
 
+    if unit.source_language == "ja" and "timed_secondary_lookahead" in unit.reasons:
+        if _normalise_for_compare(proposed, "ja") != _normalise_for_compare(unit.canonical_source_text, "ja"):
+            return "rejected", ["next_utterance_overlap"]
+    if unit.source_language == "ko" and "timed_secondary_rollover" in unit.reasons:
+        # Do not reinsert the rejected prefix via the raw secondary reading.
+        anchor = unit.canonical_source_text.split()
+        if not anchor or not proposed.startswith(anchor[0]):
+            return "rejected", ["previous_utterance_overlap"]
     if unit.source_language == "ko" and after:
         from pipeline.preprocess.korean_overlap import borrows_next_utterance
         if borrows_next_utterance(unit.canonical_source_text, proposed, after[0]):

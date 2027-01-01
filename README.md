@@ -1,6 +1,6 @@
 # 鸣潮视频字幕翻译工作台
 
-**当前版本：0.3.0-beta.4 · Beta 测试版 · 支持英语 / 日语 / 韩语 → 简体中文**
+**当前版本：0.3.0 · 支持英语 / 日语 / 韩语 → 简体中文**
 
 ![字幕翻译工作台 Demo 界面](docs/assets/demo-workbench.png)
 
@@ -11,7 +11,7 @@ OpenAI `chat/completions` 的模型完成中文翻译、术语统一和风险复
 所有任务文件默认保存在项目的 `download/<任务 ID>/` 中。API Base URL、主模型和代理由后端原子保存并在下次启动时恢复；API Key 与完整接口地址绑定后保存到 Windows Credential Manager；改地址不会自动沿用旧 Key。旧版无绑定凭据仍保留，但升级后须确认地址并重新输入。API 只返回“已配置”状态而不回显原文；安全存储不可用时仅退回当前会话，绝不写入 JSON、localStorage、任务文件或日志。
 
 > [!WARNING]
-> 这是面向受邀测试者的 Beta 版本，不是“无需复核”的稳定版。英语流程可用于测试；日语和韩语仍属实验性功能。重要字幕发布前请人工复核，尤其是人名、数字、否定和上下文相关句子。
+> 译文必须按风险队列人工核对。尤其留意专名、数字、否定、跨句上下文及多说话人。邻句给出的韩语专名线索只用于复听，不能作为本句的确定证据。
 
 > [!IMPORTANT]
 > 英语使用英语优化的 Distil-Whisper；日语和韩语默认使用多语言 Whisper
@@ -64,7 +64,7 @@ OpenAI `chat/completions` 的模型完成中文翻译、术语统一和风险复
 不要保存旧的 `127.0.0.1:8765` 书签或手动访问本机端口。每次启动都会建立
 新的临时安全会话；页面连接凭据仅在页面内存中。短暂失联可在原页点重新连接；刷新或关页后，请先等待任务完成或暂停，再关闭启动窗口并重新启动。重复启动只显示原实例仍运行，不会重新发放连接凭据。
 
-名称以 `windows-beta-source.zip` 结尾的文件仍是“安装后运行”的源码包，不是
+历史归档中名称以 `windows-beta-source.zip` 结尾的文件仍是“安装后运行”的源码包，不是
 免安装 EXE；只有 `windows-x64-portable.zip` 已包含 Python 运行时。两种包都必须
 先完整解压，不能直接在 ZIP 压缩包内部运行。
 
@@ -238,7 +238,7 @@ Benchmark CSV 只有填写真实 reviewer、带时区的 reviewed_at 与 evidenc
 powershell -ExecutionPolicy Bypass -File tools\build_github_package.ps1
 ```
 
-脚本会在 `github-package/` 下生成带版本号的独立目录，并同时生成名称明确的
+首次运行会核对素材再分发许可。当前 13 项图片待核实，脚本会停止，不能发布带图压缩包或便携包。请使用源码安装流程。授权齐备后，脚本会在 `github-package/` 下生成带版本号的独立目录，并同时生成名称明确的
 `windows-beta-source.zip` 与对应 `.sha256` 校验文件。发布目录只包含程序、页面、
 术语数据、README 所需演示图、测试和安装脚本。`docs/` 采用公开文件白名单，
 不会整目录复制。发布目录也不会包含 `download/`、`reports/`、
@@ -249,7 +249,7 @@ SHA-256 文件清单。该目录没有原仓库 Git 历史，适合在确认许�
 
 ## 生成 Windows x64 便携包
 
-先提交所有发布输入，再在项目根目录运行：
+仅在所有图片授权已核验后，先提交所有发布输入，再在项目根目录运行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build_windows_portable.ps1

@@ -3884,6 +3884,9 @@ def _finalize_translation(
             risk.term_hints = {**{term: target for term, target in (risk.term_hints or {}).items()
                                  if term.casefold() not in task_keys},
                                **{proof['source']: proof['target'] for proof in risk.task_term_evidence}}
+    if source_language == "ko" and risks:
+        from pipeline.preprocess.korean_overlap import annotate_listening_hints
+        annotate_listening_hints(risks, context_terms)
     snapshot = risks
     if source_language == "en" and risks:
         from pipeline.job_context import grouped_snapshot

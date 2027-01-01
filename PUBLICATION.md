@@ -1,9 +1,5 @@
-# Public source snapshot
+# Public source 0.3.0
 
-This public Windows Beta (`0.2.0-beta.7`, synced from internal baseline `q79`) is a local Wuthering Waves subtitle translation workbench for English, Japanese and Korean to Simplified Chinese. It supports source subtitle download or SRT upload, local Whisper transcription, translation, focused human review, inline clip preview, and gated NVENC delivery. The user supplies their own compatible model API Key.
+This Windows source tree includes the q87 maintenance changes. Use Python 3.11 and follow README.md. The public TM is empty. No user jobs, credential files, private evaluation corpora or local runtime are part of the release. Private fixture checks require their original local data.
 
-This repository excludes local tasks, private reports, screenshots, personal translation memory, private benchmark corpora and corpus-seeding scripts. The glossary retains curated game terms (`VACUUM`ed to remove unused SQLite pages in this public copy). Private-corpus tests are explicitly skipped when local private fixtures are absent. No private development Git history is imported.
-
-Project-authored source code and documentation are MIT licensed; see `LICENSE`. This grant does not relicense third-party runtime components, artwork, game assets or trademarks; see `THIRD-PARTY-NOTICES.md` and `ASSET-RIGHTS.json`.
-
-The translation-memory file (`data/translation_memory.json`) is an empty schema (`schema_version: 2`, `entries: []`), not the owner's personal memory. See `docs/PUBLIC_SECURITY_PRIVACY_STATUS.md` for the current publication boundary.
+MIT covers project code only. See THIRD-PARTY-NOTICES.md and ASSET-RIGHTS.json. Thirteen image records remain unverified. Do not redistribute a portable application or custom asset package until documented rights or cleared replacements pass the package check.
