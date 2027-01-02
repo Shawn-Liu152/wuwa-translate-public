@@ -366,7 +366,7 @@ def _union_cache_fingerprint(primary_path, secondary_path, source_language,
                         (PROJECT_ROOT / "pipeline/data").resolve()}, key=str):
         for name in (
             "asr_corrections.json", "asr_corrections_en.json", "glossary.db",
-            "glossary.db-wal", "alias.json",
+            "glossary.db-wal", "alias.json", "term_supplements.json",
             f"{source_language}_person_terms.json", "translation_memory.json",
             "translation_memory.csv", "contextual_term_senses.json",
         ):
@@ -671,6 +671,7 @@ def _write_union(
             )
         )
         candidate_by_time = {(item.start, item.end): item for item in candidates}
+        prev_secondary_text = ""
         for subtitle in union_subtitles:
             before = subtitle.text
             normalized = normalize_en_entities(before)
@@ -685,7 +686,7 @@ def _write_union(
             if (
                 candidate is not None
                 and candidate.primary_evidence
-                and candidate.secondary_evidence
+                and (candidate.secondary_evidence or prev_secondary_text)
                 and en_entity_terms
             ):
                 reconciled_text, dual_events = reconcile_en_dual_source_glossary(
@@ -694,6 +695,7 @@ def _write_union(
                     entity_terms=en_entity_terms,
                     all_glossary_lower=en_all_glossary_lower,
                     normalize_en_fn=normalize_en_entities,
+                    neighbor_secondary_text=prev_secondary_text,
                 )
                 if dual_events:
                     record = build_source_change_record(
@@ -706,6 +708,9 @@ def _write_union(
                         candidate.flags = [*(candidate.flags or []), "text_conflict"]
             if candidate is not None:
                 candidate.canonical_source_text = subtitle.text
+                prev_secondary_text = candidate.secondary_evidence or ""
+            else:
+                prev_secondary_text = ""
     # ja/ko：逐句证据仲裁 → canonical 覆盖 union 文本（en 保持旧链路）
     arbitrated = {}
     if source_language in {"ja", "ko"}:

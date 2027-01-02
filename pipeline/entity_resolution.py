@@ -203,6 +203,10 @@ _EN_COMMON_SINGLE_WORDS = frozenset({
     # 2026-12-31 q86 live 4.1 audit: ordinary sentence-initial words
     # (zero glossary/lore overlap).
     "version", "according", "earlier", "later", "unlike",
+    # 2027-01-02 q88 live 4.1 audit: ordinary sentence-initial words
+    # (zero glossary/lore overlap).
+    "following", "next", "subscribe", "alongside", "out",
+    "moving", "keeping", "starting", "leading", "continuing", "packed",
 })
 _EN_COMMON_WORDS = frozenset(
     word.casefold() for word in _EN_STOPWORDS
@@ -241,6 +245,7 @@ _EN_LEADING_FUNCTION_WORDS = frozenset({
     "whether", "some", "every", "either", "neither", "very", "just", "only",
     "even", "still", "never", "ever", "often", "always", "also", "again",
     "almost", "already", "perhaps", "maybe", "given", "unlike",
+    "following", "alongside", "out", "next",
 })
 
 

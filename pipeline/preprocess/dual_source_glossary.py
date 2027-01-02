@@ -36,6 +36,32 @@ _ENTITY_CATEGORIES = frozenset({
     "boss",
     "enemy",
     "entity",
+    "element",
+})
+
+# Closed-class function words / sentence starters that must NEVER be replaced
+# even when capitalized at cue start (e.g. "Over" != "Rover").
+_EN_NON_REPLACEABLE_WORDS = frozenset({
+    "a", "an", "the", "and", "or", "but", "if", "so", "as", "at", "by", "for",
+    "from", "in", "into", "of", "on", "onto", "out", "over", "to", "under",
+    "up", "with", "within", "without", "about", "after", "before", "during",
+    "since", "until", "while", "when", "where", "who", "whom", "whose", "which",
+    "what", "why", "how", "that", "this", "these", "those", "there", "here",
+    "he", "she", "it", "we", "they", "you", "me", "him", "her", "us", "them",
+    "my", "your", "his", "its", "our", "their", "is", "are", "was", "were",
+    "be", "been", "being", "am", "have", "has", "had", "do", "does", "did",
+    "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+    "not", "no", "nor", "never", "yes", "all", "any", "both", "each", "every",
+    "some", "few", "more", "most", "much", "many", "such", "own", "same",
+    "other", "another", "just", "only", "also", "even", "still", "already",
+    "very", "too", "quite", "rather", "really", "actually", "basically",
+    "literally", "honestly", "probably", "maybe", "perhaps", "now", "then",
+    "today", "tomorrow", "yesterday", "again", "once", "next", "first",
+    "second", "third", "last", "finally", "following", "according", "alongside",
+    "however", "therefore", "though", "although", "because", "unless", "whether",
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "january", "february", "march", "april", "june", "july", "august",
+    "september", "october", "november", "december",
 })
 
 _STAGE_TAG_RE = re.compile(r"\[[^\]]*\]")
@@ -153,44 +179,16 @@ def _build_en_official_entity_map(
     return official
 
 
-def reconcile_en_dual_source_glossary(
-    primary_text: str,
-    secondary_text: str,
+def _match_en_glossary_slots(
+    p_tokens: list[_WordToken],
+    s_tokens: list[_WordToken],
     *,
-    entity_terms: Mapping[str, str],
+    official_entities: Mapping[str, str],
     all_glossary_lower: frozenset[str],
-    normalize_en_fn: Callable[[str], object] | None = None,
-) -> tuple[str, list[SourceChangeEvent]]:
-    """Recover misheard English proper nouns in primary using aligned secondary glossary hits.
-
-    Safety invariants:
-    - Never modifies words already in glossary or in common English words.
-    - Requires an exact single-word proper-noun glossary entity in normalized secondary.
-    - Requires strict adjacent context word agreement (flanking anchors on both sides,
-      or >= 2 adjacent anchor words at cue start/end).
-    - Emits full SourceChangeEvent records; caller preserves original raw tracks and
-      keeps the cue in human review.
-    """
-    if not primary_text or not secondary_text or not entity_terms:
-        return primary_text, []
-
-    official_entities = _build_en_official_entity_map(entity_terms)
-    if not official_entities:
-        return primary_text, []
-
-    secondary_for_align = secondary_text
-    if normalize_en_fn is not None:
-        try:
-            normalized = normalize_en_fn(secondary_text)
-            secondary_for_align = getattr(normalized, "text", secondary_text) or secondary_text
-        except Exception:
-            secondary_for_align = secondary_text
-
-    p_tokens = _tokenize_en_with_spans(primary_text)
-    s_tokens = _tokenize_en_with_spans(secondary_for_align)
+    require_both_flanks: bool = False,
+) -> list[tuple[_WordToken, str]]:
     if len(p_tokens) < 3 or len(s_tokens) < 3:
-        return primary_text, []
-
+        return []
     p_words = [tok.lower for tok in p_tokens]
     s_words = [tok.lower for tok in s_tokens]
     matcher = SequenceMatcher(None, p_words, s_words, autojunk=False)
@@ -198,7 +196,11 @@ def reconcile_en_dual_source_glossary(
 
     replacements: list[tuple[_WordToken, str]] = []
     for idx, (tag, i1, i2, j1, j2) in enumerate(opcodes):
-        if tag != "replace" or (i2 - i1) != 1 or (j2 - j1) < 1:
+        if tag != "replace":
+            continue
+        p_span = i2 - i1
+        s_span = j2 - j1
+        if p_span < 1 or s_span < 1:
             continue
         left_eq = 0
         if idx > 0 and opcodes[idx - 1][0] == "equal":
@@ -207,42 +209,124 @@ def reconcile_en_dual_source_glossary(
         if idx + 1 < len(opcodes) and opcodes[idx + 1][0] == "equal":
             right_eq = opcodes[idx + 1][2] - opcodes[idx + 1][1]
 
-        if (j2 - j1) == 1:
-            s_tok = s_tokens[j1]
+        pairs: list[tuple[_WordToken, _WordToken]] = []
+        if p_span == 1:
+            if s_span == 1:
+                anchored = (
+                    (left_eq >= 1 and right_eq >= 1)
+                    or (not require_both_flanks and i1 == 0 and right_eq >= 2)
+                    or (not require_both_flanks and i2 == len(p_tokens) and left_eq >= 2)
+                )
+                if anchored:
+                    pairs.append((p_tokens[i1], s_tokens[j1]))
+            elif not require_both_flanks and i2 == len(p_tokens) and left_eq >= 2:
+                pairs.append((p_tokens[i1], s_tokens[j1]))
+            elif not require_both_flanks and i1 == 0 and right_eq >= 2:
+                pairs.append((p_tokens[i1], s_tokens[j2 - 1]))
+            elif (
+                right_eq >= 2
+                and i1 > 0
+                and j2 - 2 >= j1
+                and s_tokens[j2 - 2].lower == p_tokens[i1 - 1].lower
+            ):
+                # Greedy matcher aligned an earlier duplicate function word (e.g. "and")
+                # far to the left; verify the token immediately preceding s_tokens[j2 - 1]
+                # matches p_tokens[i1 - 1] so both flanks remain strictly anchored.
+                pairs.append((p_tokens[i1], s_tokens[j2 - 1]))
+        elif p_span == s_span and p_span <= 4:
             anchored = (
                 (left_eq >= 1 and right_eq >= 1)
-                or (i1 == 0 and right_eq >= 2)
-                or (i2 == len(p_tokens) and left_eq >= 2)
+                or (not require_both_flanks and (left_eq >= 2 or right_eq >= 2))
             )
-        elif i2 == len(p_tokens) and left_eq >= 2:
-            # Secondary continued into the following sentence right after the cue end.
-            s_tok = s_tokens[j1]
-            anchored = True
-        elif i1 == 0 and right_eq >= 2:
-            # Secondary carried a leading tail from the previous sentence right before cue start.
-            s_tok = s_tokens[j2 - 1]
-            anchored = True
-        else:
-            continue
-        if not anchored:
-            continue
+            if anchored:
+                for offset in range(p_span):
+                    pairs.append((p_tokens[i1 + offset], s_tokens[j1 + offset]))
 
-        p_tok = p_tokens[i1]
-        if p_tok.lower == s_tok.lower:
-            continue
-        if p_tok.lower in all_glossary_lower or p_tok.lower in _EN_COMMON_WORDS:
-            continue
-        canonical = official_entities.get(s_tok.lower)
-        if not canonical:
-            continue
-        # Primary surface should look like a capitalized proper-name candidate
-        # or share meaningful orthographic similarity with the official term.
-        if not (
-            p_tok.base[0].isupper()
-            or SequenceMatcher(None, p_tok.lower, s_tok.lower).ratio() >= 0.45
+        for p_tok, s_tok in pairs:
+            if p_tok.lower == s_tok.lower:
+                continue
+            if p_tok.lower in all_glossary_lower or p_tok.lower in _EN_NON_REPLACEABLE_WORDS:
+                continue
+            canonical = official_entities.get(s_tok.lower)
+            if not canonical:
+                continue
+            sim = SequenceMatcher(None, p_tok.lower, s_tok.lower).ratio()
+            if p_tok.lower in _EN_COMMON_WORDS:
+                if not (p_tok.base[0].isupper() and sim >= 0.45):
+                    continue
+            elif not (p_tok.base[0].isupper() or sim >= 0.45):
+                continue
+            if p_span > 1 and sim < 0.45:
+                continue
+            replacements.append((p_tok, canonical + p_tok.possessive))
+    return replacements
+
+
+def reconcile_en_dual_source_glossary(
+    primary_text: str,
+    secondary_text: str,
+    *,
+    entity_terms: Mapping[str, str],
+    all_glossary_lower: frozenset[str],
+    normalize_en_fn: Callable[[str], object] | None = None,
+    neighbor_secondary_text: str = "",
+) -> tuple[str, list[SourceChangeEvent]]:
+    """Recover misheard English proper nouns in primary using aligned secondary glossary hits.
+
+    Safety invariants:
+    - Never modifies words already in glossary or closed-class function words.
+    - Requires an exact single-word proper-noun/element glossary entity in normalized secondary.
+    - Requires strict adjacent context word agreement (flanking anchors on both sides,
+      or >= 2 adjacent anchor words at cue start/end).
+    - Emits full SourceChangeEvent records; caller preserves original raw tracks and
+      keeps the cue in human review.
+    """
+    if not primary_text or not (secondary_text or neighbor_secondary_text) or not entity_terms:
+        return primary_text, []
+
+    official_entities = _build_en_official_entity_map(entity_terms)
+    if not official_entities:
+        return primary_text, []
+
+    def _norm_sec(raw: str) -> str:
+        if not raw:
+            return ""
+        if normalize_en_fn is not None:
+            try:
+                normalized = normalize_en_fn(raw)
+                return getattr(normalized, "text", raw) or raw
+            except Exception:
+                return raw
+        return raw
+
+    p_tokens = _tokenize_en_with_spans(primary_text)
+    if len(p_tokens) < 3:
+        return primary_text, []
+
+    replacements: list[tuple[_WordToken, str]] = []
+    if secondary_text:
+        s_tokens = _tokenize_en_with_spans(_norm_sec(secondary_text))
+        replacements = _match_en_glossary_slots(
+            p_tokens, s_tokens,
+            official_entities=official_entities,
+            all_glossary_lower=all_glossary_lower,
+            require_both_flanks=False,
+        )
+    if neighbor_secondary_text:
+        tail_words = neighbor_secondary_text.split()[-12:]
+        combined_sec = f"{' '.join(tail_words)} {secondary_text}".strip()
+        s_comb_tokens = _tokenize_en_with_spans(_norm_sec(combined_sec))
+        already_starts = {tok.start for tok, _ in replacements}
+        for p_tok, repl in _match_en_glossary_slots(
+            p_tokens, s_comb_tokens,
+            official_entities=official_entities,
+            all_glossary_lower=all_glossary_lower,
+            require_both_flanks=True,
         ):
-            continue
-        replacements.append((p_tok, canonical + p_tok.possessive))
+            if p_tok.start not in already_starts:
+                replacements.append((p_tok, repl))
+                already_starts.add(p_tok.start)
+        replacements.sort(key=lambda item: item[0].start)
 
     if not replacements:
         return primary_text, []

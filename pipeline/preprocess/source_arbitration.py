@@ -145,6 +145,23 @@ _KO_STOPWORDS = {
     # Universal Korean titles / honorifics / interrogatives (never unknown proper names)
     "선생", "선생님", "박사", "박사님", "교수", "교수님", "여러분",
     "없나", "있나", "알고", "모르고",
+    # q88: ordinary Korean gaming/analysis vocabulary that must not flood unknown_entity
+    "관심", "변경", "특화", "오성", "기록", "재현", "플레이어", "피해", "피해량",
+    "상태", "포함", "여러", "분신", "개인", "가운데", "걸러서", "두고", "되감기",
+    "메커니즘", "딜러", "픽업", "버프", "스탯", "스냅샷", "오프필드", "사이클",
+    "유연성", "공명자", "공명", "해방", "조합", "가치", "기대", "평가", "세부",
+    "정보", "설계", "최적화", "보람", "전투", "형태", "능력", "특징", "조건",
+    "적용", "출전", "본래", "파티", "팀원", "발동", "최근", "단계", "구성",
+    "핵심", "시사", "효과", "동안", "남아", "가능성", "예상", "등장", "전반",
+    "후반", "초기", "야심", "메인", "서브", "사용자", "장식", "분위기", "디자인",
+    "애니메이션", "생생하게", "구현", "질서", "근원", "애도", "변화", "스타일",
+    "부여", "독립적", "흥미로운", "순서", "미리", "준비", "유지", "보너스",
+    "얼마", "정확", "강화", "종료", "꼼꼼하게", "즐기는", "가운데제가",
+    "변경될", "재현할", "포함한", "특화된", "기록했다가", "남아있을", "갖춘",
+    "지녀", "풍긴다고", "궁금합니다", "소환할", "기대됩니다", "높일", "더할",
+    "평가하려면", "필요하지만", "선호", "할인", "플랫폼", "안전", "신뢰",
+    "리뷰", "셀프", "충전", "옵션", "이용", "간편", "클릭", "신규", "쿠폰",
+    "받으세요", "링크", "아래", "구매", "가격", "제공", "저렴", "훌륭한",
 }
 
 _JA_STOPWORDS = {
@@ -1037,6 +1054,7 @@ def arbitrate_candidates(
         # Direct tail-prefix check against next_p so choosing secondary cannot
         # introduce a cross-track boundary echo into the following primary cue.
         next_p_c = _normalise_for_compare(next_p, lang)
+        pri_c = _normalise_for_compare(primary_norm, lang)
         sec_c = _normalise_for_compare(secondary_norm, lang)
         sec_echoes_next_p = (
             len(next_p_c) >= 6
@@ -1046,16 +1064,34 @@ def arbitrate_candidates(
                 for k in range(min(len(sec_c), len(next_p_c), 24), 5, -1)
             )
         )
+        # Also detect when secondary contains primary_norm + a tail that closely
+        # matches the start of next_p (allowing minor ASR kanji/word diffs like
+        # 高提供/高低強化 or 使用時間/始動時間). Choosing primary_norm loses zero
+        # dialogue because next_p emits that exact tail in the very next cue.
+        sec_spills_next_p = False
         if (
-            sec_spill >= 0.65
-            and pri_spill < 0.65
+            len(pri_c) >= 6
+            and len(next_p_c) >= 10
+            and len(sec_c) >= len(pri_c) + 10
+        ):
+            head_ratio = SequenceMatcher(None, pri_c, sec_c[:len(pri_c)]).ratio()
+            if head_ratio >= 0.70:
+                extra_tail = sec_c[len(pri_c):]
+                next_slice = next_p_c[:min(len(next_p_c), len(extra_tail) + 6)]
+                tail_ratio = SequenceMatcher(None, extra_tail, next_slice).ratio()
+                if tail_ratio >= 0.68:
+                    sec_spills_next_p = True
+        if (
+            (
+                (sec_spill >= 0.65 and pri_spill < 0.65 and (p_len_c >= 0.45 * max(s_len_c, 1) or sec_echoes_next_p or sec_spills_next_p))
+                or sec_spills_next_p
+            )
             and not _is_fragment(primary_norm, knowledge)
-            and p_len_c >= 0.45 * max(s_len_c, 1)
         ):
             unit.canonical_source_text = primary_norm
             unit.source_decision = "primary"
             unit.source_confidence = round(max(0.65, primary_score), 3)
-            unit.source_conflict = pri_cov < 0.85
+            unit.source_conflict = True if sec_spills_next_p else (pri_cov < 0.85)
             unit.reasons = primary_reasons + [f"neighbor_spillover_guard:{sec_spill:.2f}"]
             _commit(unit, secondary_norm)
             continue
@@ -1252,6 +1288,7 @@ _ZH_COMMON = {
     "很快", "很久", "很好", "不好", "不错", "一般", "普通", "简单", "复杂",
     "晚安", "早安", "午安", "谢谢", "拜拜", "哈哈", "呵呵", "嘿嘿", "啦啦",
     "安全", "安宁", "安心", "安静", "安排", "安装", "安慰",
+    "卡池", "登场", "上半", "下半", "复刻", "角色", "技能", "机制", "输出",
 }
 
 # 高频功能字（2026-08-11 Phase 7）：专名（人名/地名）几乎不含这些字。

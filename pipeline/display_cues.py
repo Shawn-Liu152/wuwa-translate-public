@@ -9,25 +9,29 @@ from pipeline.postprocess.punctuation import protected_url_spans
 
 
 _CLAUSE_RE = re.compile(r"[^，。！？；：,.!?;:…]+[，。！？；：,.!?;:…]*")
-_VERSION_NUMBER_RE = re.compile(r"(?<!\d)\d+(?:\.\d+)+(?!\d)")
+_VERSION_NUMBER_RE = re.compile(r"(?<!\d)\d+(?:\.(?:\d+|[xX]))+(?![A-Za-z0-9])")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9'_-]*")
 # Grammatical connectives containing the single-character boundary hints below.
 # This is a bounded boundary guard, not a general Chinese tokenizer/term list.
 _CONNECTIVE_RE = re.compile(r"于是|但是|可是|而是|就是|还是|只是|以及|而且|或者|并且|因为|所以")
 
 
 def _protect_version_number_boundary(text: str, cut: int) -> int:
-    """Move a cut inside ``3.1``/``2.4.1`` to the end of the number."""
+    """Move a cut inside ``3.1``/``3.x`` or an ASCII Latin word to its boundary."""
     for match in _VERSION_NUMBER_RE.finditer(text):
+        if match.start() < cut < match.end():
+            return match.end()
+    for match in _LATIN_WORD_RE.finditer(text):
         if match.start() < cut < match.end():
             return match.end()
     return cut
 
 
 def _merge_split_version_numbers(pieces: list[str]) -> list[str]:
-    """Repair punctuation-led clause splitting at ``3.|1剧情``."""
+    """Repair punctuation-led clause splitting at ``3.|1剧情`` or ``3.|x版本``."""
     merged: list[str] = []
     for piece in pieces:
-        if merged and re.search(r"\d+\.$", merged[-1]) and re.match(r"\d", piece):
+        if merged and re.search(r"\d+\.$", merged[-1]) and re.match(r"(?:\d|[xX](?![A-Za-z]))", piece):
             merged[-1] += piece
         else:
             merged.append(piece)

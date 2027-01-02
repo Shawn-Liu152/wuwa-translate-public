@@ -56,6 +56,7 @@ class BurnStyle:
     font_size: int
     outline: float
     margin: int
+    backdrop: str = "outline"
 
 
 @dataclass(frozen=True)
@@ -105,10 +106,13 @@ class BurnRequest:
     hardware_decode: bool = False
     concat_safe: bool = False
     faststart: bool = True
+    subtitle_backdrop: str = "outline"
 
     def __post_init__(self):
         if self.profile not in {"balanced", "fast"}:
             raise ValueError("Unknown burn profile")
+        if self.subtitle_backdrop not in {"outline", "box", "auto"}:
+            raise ValueError("Unknown subtitle backdrop")
         if (type(self.hardware_decode) is not bool or type(self.concat_safe) is not bool
                 or type(self.faststart) is not bool):
             raise ValueError("Burn decode/concat options must be boolean")
@@ -136,10 +140,13 @@ def style_for_resolution(
     height: int,
     *,
     font_name: str,
+    backdrop: str = "outline",
 ) -> BurnStyle:
-    """Return the confirmed black-outline/white-fill preset for a frame size."""
+    """Return the confirmed black-outline/white-fill or translucent-box preset."""
     width = max(1, int(width))
     height = max(1, int(height))
+    if backdrop not in {"outline", "box"}:
+        backdrop = "outline"
     return BurnStyle(
         width=width,
         height=height,
@@ -147,7 +154,53 @@ def style_for_resolution(
         font_size=max(32, min(84, round(height * 0.06))),
         outline=max(2.0, min(6.0, round(height * 0.004, 1))),
         margin=max(24, min(84, round(height / 18))),
+        backdrop=backdrop,
     )
+
+
+def detect_bottom_hardsub(
+    ffmpeg_path: str,
+    video_path: Path,
+    duration_seconds: float,
+) -> bool:
+    """Fast 3-frame heuristic checking whether source video carries bright bottom hardsubs.
+
+    Samples 3 timestamps across the bottom 18% band (center 60% width) as raw
+    luma bytes. High contrast edge transitions between very bright pixels (>=225)
+    and dark outlines (<=45) across >=2 sampled frames indicates existing bottom
+    burned-in captions, triggering a clean semi-transparent dark backdrop box
+    so Chinese subtitles remain legible without clashing.
+    """
+    if not ffmpeg_path or not duration_seconds or duration_seconds < 4.0:
+        return False
+    hits = 0
+    sample_w, sample_h = 320, 48
+    for frac in (0.15, 0.30, 0.45, 0.65, 0.82):
+        ts = max(1.0, min(duration_seconds - 1.0, duration_seconds * frac))
+        cmd = [
+            ffmpeg_path, "-hide_banner", "-loglevel", "error",
+            "-ss", f"{ts:.2f}", "-i", str(video_path),
+            "-frames:v", "1",
+            "-vf", f"crop=iw*0.60:ih*0.18:iw*0.20:ih*0.80,scale={sample_w}:{sample_h},format=gray",
+            "-f", "rawvideo", "pipe:1",
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=8, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        buf = proc.stdout
+        if proc.returncode != 0 or len(buf) < sample_w * sample_h:
+            continue
+        bright_edges = 0
+        for row in range(sample_h):
+            base = row * sample_w
+            for col in range(sample_w - 2):
+                a, b, c = buf[base + col], buf[base + col + 1], buf[base + col + 2]
+                if (a >= 210 and (b <= 75 or c <= 75)) or (c >= 210 and (a <= 75 or b <= 75)):
+                    bright_edges += 1
+        if bright_edges >= 180:
+            hits += 1
+    return hits >= 2
 
 
 def _ass_timestamp(value: str) -> str:
@@ -177,6 +230,16 @@ def write_ass(source: Path, output: Path, style: BurnStyle, *, allow_empty: bool
     subtitles = parse_srt(str(source))
     if not subtitles and not allow_empty:
         raise BurnError("burn_input_missing")
+    if style.backdrop == "box":
+        border_style = 3
+        outline_colour = "&H22000000"
+        back_colour = "&H22000000"
+        outline_width = max(8.0, style.outline * 2.2)
+    else:
+        border_style = 1
+        outline_colour = "&H00000000"
+        back_colour = "&H00000000"
+        outline_width = style.outline
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -191,8 +254,8 @@ def write_ass(source: Path, output: Path, style: BurnStyle, *, allow_empty: bool
         "MarginR,MarginV,Encoding\n"
         "Style: BlackOutlineWhite2,"
         f"{style.font_name},{style.font_size},&H00FFFFFF,&H00FFFFFF,"
-        "&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,"
-        f"{style.outline:.1f},0.0,2,{style.margin},{style.margin},"
+        f"{outline_colour},{back_colour},-1,0,0,0,100,100,0,0,{border_style},"
+        f"{outline_width:.1f},0.0,2,{style.margin},{style.margin},"
         f"{style.margin},1\n\n"
         "[Events]\n"
         "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,"
@@ -899,10 +962,20 @@ def burn_subtitles(
         _stage_input(video, staged_video)
         storage_info["source_staged"] = True
         _stage_input(capability.font.path, fonts_dir / capability.font.path.name)
+        resolved_backdrop = request.subtitle_backdrop
+        if resolved_backdrop == "auto":
+            resolved_backdrop = (
+                "box"
+                if detect_bottom_hardsub(capability.ffmpeg_path, staged_video, duration)
+                else "outline"
+            )
+        receipt["subtitle_backdrop"] = resolved_backdrop
         write_ass(
             subtitles,
             staged_ass,
-            style_for_resolution(width, height, font_name=capability.font.name),
+            style_for_resolution(
+                width, height, font_name=capability.font.name, backdrop=resolved_backdrop,
+            ),
             allow_empty=request.concat_safe,
         )
         selected = select_encoder(capability.ffmpeg_path, cancel_check=is_cancelled)

@@ -273,7 +273,7 @@ def semantic_review_signals(
         })
 
     grounded_titles = set(source_title_targets)
-    if re.search(r'\b(?:Wuthering\s+Waves?|Weathering\s+Waves?|Weathering\s+Race|WuWa|Wua|WooWa)\b|鳴潮|명조', source, re.I):
+    if re.search(r'\b(?:Wuthering\s+Waves?|Weathering\s+Waves?|Weathering\s+Race|WuWa|Wua|WooWa)\b|鳴潮|명조|워더링\s*웨이브', source, re.I):
         grounded_titles.add('鸣潮')
     for title_zh in _CHINESE_GUILLEMET_TITLE.finditer(translated):
         inner = title_zh.group(1).strip()

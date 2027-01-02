@@ -60,7 +60,7 @@ def _patterns(items: tuple[tuple[str, str], ...]):
                 rf"(?<![A-Za-z0-9]){re.escape(key)}(?![A-Za-z0-9])" + guard, re.IGNORECASE,
             )
             rules.append((pattern, replacement))
-        elif key in {"ネオニオン", "スタートウォッチ学園"}:
+        elif key in {"ネオニオン", "スタートウォッチ学園", "サメイ", "ネウニオン", "ルシュル", "ヒューキ", "カルテジャ", "ラファエルロ", "アベシスト", "アビシスト", "アミシスト"}:
             # A distinct longer katakana name must not be normalized by prefix.
             pattern = re.compile(rf"(?<![ァ-ヿ]){re.escape(key)}(?![ァ-ヿ])")
             rules.append((pattern, replacement))
@@ -77,6 +77,13 @@ def _patterns(items: tuple[tuple[str, str], ...]):
     return tuple(rules)
 
 
+_EN_ARROW_COMBAT_SLOT_RE = re.compile(
+    r"(?<![A-Za-z0-9])arrow(?=\s+(?:echo(?:\s+skill)?|gauntlet|tune\s+rupture|"
+    r"main\s+dps|sub[- ]dps|dps|resonator|rover|attribute|damage)\b)",
+    re.IGNORECASE,
+)
+
+
 def normalize_asr_text(text: str, corrections: Dict[str, str] | None = None) -> str:
     """Apply the same ordered, literal replacements to input and arbitration."""
     if not text:
@@ -88,6 +95,11 @@ def normalize_asr_text(text: str, corrections: Dict[str, str] | None = None) -> 
             text = text.replace(pattern, replacement)
         else:
             text = pattern.sub(replacement if callable(replacement) else lambda m: replacement, text)
+    if _EN_ARROW_COMBAT_SLOT_RE.search(text):
+        text = _EN_ARROW_COMBAT_SLOT_RE.sub(
+            lambda m: "Aero" if m.group(0)[0].isupper() else "aero",
+            text,
+        )
     return text
 
 

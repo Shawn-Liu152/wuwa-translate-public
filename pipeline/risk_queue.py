@@ -158,6 +158,30 @@ _EN_MONTH_DAY_RE = re.compile(
     r"|\b(?:[12]\d|3[01]|0?[1-9])(?:st|nd|rd|th)?\s+(?:of\s+)?(" + "|".join(_EN_MONTH_TO_NUM) + r")\.?\b",
     re.IGNORECASE,
 )
+_EN_MONTH_PREP_RE = re.compile(
+    r"\b(?:in|during|since|by|until|from|of|last|next|this|early|mid|late)\s+("
+    + "|".join(_EN_MONTH_TO_NUM) + r")\b",
+    re.IGNORECASE,
+)
+_DISCOUNT_PCT_RE = re.compile(
+    r"(?<!\d)(5|10|15|20|25|30|35|40|50|60|70|80|90)\s*%\s*(?:off\b|discount\b|割引|オフ|할인)",
+    re.IGNORECASE,
+)
+_ZH_DISCOUNT_EQUIV = {
+    "5": ("95", "9.5", "九五"),
+    "10": ("9", "九"),
+    "15": ("85", "8.5", "八五"),
+    "20": ("8", "八"),
+    "25": ("75", "7.5", "七五"),
+    "30": ("7", "七"),
+    "35": ("65", "6.5", "六五"),
+    "40": ("6", "六"),
+    "50": ("5", "五", "半价"),
+    "60": ("4", "四"),
+    "70": ("3", "三"),
+    "80": ("2", "二", "两"),
+    "90": ("1", "一"),
+}
 
 
 def _numbers_equivalent(source: str, translated: str, source_language: str) -> bool:
@@ -180,13 +204,37 @@ def _numbers_equivalent(source: str, translated: str, source_language: str) -> b
             return src_scaled == tgt_scaled
     if source_nums == translated_nums:
         return True
-    # English named month paired with a day (e.g. "December 28th and December 30th"
-    # -> "12月28号到30号"): only accept the exact matching "<month_num>月" in Chinese,
-    # never a wrong month number or altered day number.
+    # East Asian discount arithmetic equivalence (e.g. "20% 할인" / "20% off" <-> "打8折" / "打八折").
+    # Only swaps exact verified discount percentages paired with explicit "折" (or "半价").
+    discount_matches = _DISCOUNT_PCT_RE.findall(source or "")
+    if discount_matches and re.search(r"折|半价", translated or ""):
+        adj_src = set(source_nums)
+        adj_tgt = set(translated_nums)
+        swapped = False
+        for pct in discount_matches:
+            equivalents = _ZH_DISCOUNT_EQUIV.get(pct, ())
+            for eq in equivalents:
+                if eq == "半价" and "半价" in (translated or ""):
+                    adj_src.discard(pct)
+                    swapped = True
+                    break
+                if re.search(rf"(?<!\d){re.escape(eq)}\s*折", translated or ""):
+                    adj_src.discard(pct)
+                    adj_tgt.discard(re.sub(r"[.,]", "", eq))
+                    swapped = True
+                    break
+        if swapped and adj_src == adj_tgt:
+            return True
+    # English named month paired with a day or temporal preposition
+    # (e.g. "December 28th" -> "12月28号", "rerun back in July" -> "7月复刻"):
+    # only accept the exact matching "<month_num>月" in Chinese, never a wrong month.
     if source_language == "en" and source_nums < translated_nums:
         en_months = {
             _EN_MONTH_TO_NUM[(m.group(1) or m.group(2)).casefold()]
             for m in _EN_MONTH_DAY_RE.finditer(source or "")
+        } | {
+            _EN_MONTH_TO_NUM[m.group(1).casefold()]
+            for m in _EN_MONTH_PREP_RE.finditer(source or "")
         }
         matched_months = {
             month for month in en_months
@@ -638,7 +686,7 @@ def _semantic_marker_issues(english: str, translated: str,
         # while preserving real negations (時間もなく / 驚く間もなく / 逆らぬ / できぬ).
         negative_source = re.sub(
             r"(?<!ひ)まもなく|(?<![時期空仲るくぐすつぬぶむ])間もなく"
-            r"|少なくとも|非常に|非常口|非常時|不思議"
+            r"|少なくとも|非常に|非常口|非常時|不思議|是非"
             r"|かもしれ(?:ません|ない|なく)"
             r"|過言(?:では|じゃ)(?:ない|なく|なかった|ありません(?:でした)?)"
             r"|死ぬ|往ぬ|去ぬ|たぬき|ぬくもり|ぬるい|ぬれる|ぬぐ|ぬく|ぬすむ|ぬける|ぬけ"
@@ -646,6 +694,15 @@ def _semantic_marker_issues(english: str, translated: str,
             " ",
             english,
         )
+        # Japanese speculative soft-assertion "(ん)じゃないかな / ではないかな"
+        # ("I think it's probably...") is not a logical negation when Chinese
+        # conveys speculation/hedging. Consume once so any real negation remains checked.
+        _ja_spec_neg = r"(?:ん)?(?:じゃ|では)ないかな"
+        if re.search(_ja_spec_neg, negative_source) and re.search(
+            r"应该|大概|可能|吧|觉得|猜|估计|或许|恐怕|似乎|看来|极高|很大",
+            translated,
+        ):
+            negative_source = re.sub(_ja_spec_neg, " ", negative_source, count=1)
         # Consume at most one matched lexical negation pair; a second negation still triggers.
         if re.search(r"只有|仅有|唯有|只剩", translated):
             negative_source = re.sub(
@@ -670,11 +727,23 @@ def _semantic_marker_issues(english: str, translated: str,
         ))
         # Conditional 〜ば always attaches to an e-row stem (or なら+ば); passive/lexical
         # ば (呼ばれた, 選ばれ, 飛ばす, ばかり, ことば, やばい, がんばって) is excluded.
+        # Exclude epistemic "かもしれない/かもしれません" (contains substring もし),
+        # topic introducer "といえば/と言えば", and ordinary "普段なら" / polite "ありましたら".
         condition_source = re.sub(
-            r"(?<![\w])(?:もしもし|たとえば|例えば)(?![\w])|ばらばら",
+            r"(?<![\w])(?:もしもし|たとえば|例えば)(?![\w])|ばらばら"
+            r"|かもしれ(?:ません|ない|なく|ぬ)"
+            r"|とい(?:え|っ)ば|と言えば",
             " ",
             english,
         )
+        if re.search(r"普段なら", condition_source) and re.search(
+            r"平时|通常|一般|平常|往常", translated,
+        ):
+            condition_source = re.sub(r"普段なら", " ", condition_source, count=1)
+        if re.search(r"(?:あり|ござい)ましたら", condition_source) and re.search(
+            r"有什么|有任何|欢迎", translated,
+        ):
+            condition_source = re.sub(r"(?:あり|ござい)ましたら", " ", condition_source, count=1)
         has_condition = bool(re.search(
             r"(?:\u3082\u3057|\u306a\u3089"
             r"|(?<=[えけげせぜてでねへべめれら])\u3070(?!かり|っか)"
@@ -757,6 +826,15 @@ def _semantic_marker_issues(english: str, translated: str,
         and re.match(r"^\s*直到[^.!?;。！？；]+才\s*\w", translated)
     ):
         negative_source = re.sub(r"^\s*not\s+until\b", "", negative_source)
+    # "does not launch until Jan 14" -> "要到1月14号才上线"
+    _delay_until = r"\b(?:(?:does|do|did|will)\s+not|(?:doesn|don|didn|won)['’]t)\s+[a-z]+\s+until\b"
+    if re.search(_delay_until, negative_source) and re.search(r"(?:要|直)?到[^。！？!?]+才", translated):
+        negative_source = re.sub(_delay_until, " ", negative_source, count=1)
+    # "not far behind" -> "紧随其后 / 紧跟"
+    if re.search(r"\bnot\s+far\s+behind\b", negative_source) and re.search(
+        r"紧随其后|紧跟|相距不远|没差多远|就在后面", translated,
+    ):
+        negative_source = re.sub(r"\bnot\s+far\s+behind\b", " ", negative_source, count=1)
     # English negative tag question paired with a Chinese confirmation tag;
     # consume only the trailing tag so any main-clause negation remains checked.
     _tag_q = r",\s*(?:haven|hasn|hadn|isn|aren|wasn|weren|don|doesn|didn|won|wouldn|can|couldn|shouldn)['’]t\s+(?:you|we|they|he|she|it|there)\s*[?？]\s*$"
@@ -791,7 +869,7 @@ def _semantic_marker_issues(english: str, translated: str,
         "免", "缺", "少", "零", "休想", "不曾",
     )
     condition_markers = (
-        "如果", "若", "如有", "要是", "除非", "只要", "是否", "的话",
+        "如果", "若", "如有", "要是", "除非", "只要", "只有在", "是否", "的话",
         "能不能", "会不会", "到底", "取决于",
     )
     issues = set()
@@ -898,6 +976,39 @@ _EN_RECIPIENT_MISMATCH = re.compile(
     r"(?(singular)me|us)\b",
     re.IGNORECASE,
 )
+
+
+def _ja_kanji_track_disagreement(primary: str, secondary: str) -> list[tuple[str, str]]:
+    """Detect substantive kanji/katakana noun divergence between JA dual tracks.
+
+    Whole-sentence similarity ratios miss 2-4 char kanji homophone swaps on
+    35+ char Japanese sentences (e.g. 脅迫者 vs 漂白者, 逆層黒石 vs 逆走黒石,
+    原神 vs 名刺, 新サメ vs 審査名). Benign hiragana<->kanji spelling variants
+    (e.g. つなげる vs 繋げる, いか vs 以下) are ignored.
+    """
+    from difflib import SequenceMatcher
+    left_norm = re.sub(r"[\s\W_]+", "", unicodedata.normalize("NFKC", primary or ""))
+    right_norm = re.sub(r"[\s\W_]+", "", unicodedata.normalize("NFKC", secondary or ""))
+    if not left_norm or not right_norm or left_norm == right_norm:
+        return []
+    hits: list[tuple[str, str]] = []
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, left_norm, right_norm, autojunk=False).get_opcodes():
+        if tag != "replace":
+            continue
+        l_seg, r_seg = left_norm[i1:i2], right_norm[j1:j2]
+        if len(l_seg) > 8 or len(r_seg) > 8:
+            continue
+        l_kanji = re.findall(r"[\u4e00-\u9fff]", l_seg)
+        r_kanji = re.findall(r"[\u4e00-\u9fff]", r_seg)
+        l_kana = re.findall(r"[\u30a0-\u30ff]", l_seg)
+        r_kana = re.findall(r"[\u30a0-\u30ff]", r_seg)
+        if (
+            (l_kanji and r_kanji and set(l_kanji) != set(r_kanji))
+            or (len(l_kanji) >= 2 and len(r_kana) >= 2)
+            or (len(r_kanji) >= 2 and len(l_kana) >= 2)
+        ):
+            hits.append((l_seg, r_seg))
+    return hits
 
 
 def _asr_context_signal(rows: Sequence[Subtitle], index: int, language: str) -> dict | None:
@@ -1188,6 +1299,22 @@ def build_risk_queue(
             semantic_evidence.extend(listening.get(candidate_index, ()))
         if acoustic_signal:
             semantic_evidence.append(acoustic_signal)
+        if candidate_language == "ja" and capcut_en and whisper_en:
+            from pipeline.preprocess.asr_normalize import (
+                load_asr_corrections, normalize_asr_text, scoped_corrections,
+            )
+            ja_corr = scoped_corrections(load_asr_corrections(source_language="ja"), "ja")
+            kanji_diffs = _ja_kanji_track_disagreement(
+                normalize_asr_text(capcut_en, ja_corr),
+                normalize_asr_text(whisper_en, ja_corr),
+            )
+            if kanji_diffs:
+                preview_pairs = "、".join(f"{l}/{r}" for l, r in kanji_diffs[:3])
+                semantic_evidence.append({
+                    "reason": "asr_context_unverified",
+                    "source_span": kanji_diffs[0][0],
+                    "explanation": f"日语双轨存在汉字/专名同音分歧（{preview_pairs}），请结合画面或原声核对。",
+                })
         if candidate_language == "ja" and name_conflicts:
             lo = bisect_left(conflict_times, (candidate.start,))
             hi = bisect_left(conflict_times, (candidate.end,))

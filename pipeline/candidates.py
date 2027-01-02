@@ -260,24 +260,57 @@ _EN_POLARITY_RE = re.compile(
     r"\b(?:no|not|never|without|neither|nor|cannot|\w+n['’]t)\b",
     re.IGNORECASE,
 )
+_EN_NUMBER_WORDS = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+    "ten": "10", "eleven": "11", "twelve": "12", "thirteen": "13",
+    "fourteen": "14", "fifteen": "15", "sixteen": "16", "seventeen": "17",
+    "eighteen": "18", "nineteen": "19", "twenty": "20",
+    "first": "1", "second": "2", "third": "3", "fourth": "4", "fifth": "5",
+    "sixth": "6", "seventh": "7", "eighth": "8", "ninth": "9", "tenth": "10",
+}
 
 
-def _en_secondary_covered_by_primary(primary_text: str, secondary_text: str) -> bool:
+def _en_normalise_number_tokens(words: list[str]) -> list[str]:
+    return [_EN_NUMBER_WORDS.get(w, w) for w in words]
+
+
+def _en_quantity_set(text: str) -> set[str]:
+    nums = set(_QUANTITY.findall(text))
+    for w in re.findall(r"[a-z]+", text.lower()):
+        mapped = _EN_NUMBER_WORDS.get(w)
+        if mapped is not None:
+            nums.add(mapped)
+    return nums
+
+
+def _en_secondary_covered_by_primary(
+    primary_text: str,
+    secondary_text: str,
+    *,
+    allow_question_superset: bool = False,
+) -> bool:
     """True when an unmatched overlapping EN secondary cue is a partial echo of primary."""
     p_clean = _EN_STAGE_TAG_RE.sub(" ", primary_text or "")
     s_clean = _EN_STAGE_TAG_RE.sub(" ", secondary_text or "")
-    if ("?" in s_clean) != ("?" in p_clean):
+    if allow_question_superset:
+        if "?" in s_clean and "?" not in p_clean:
+            return False
+    elif ("?" in s_clean) != ("?" in p_clean):
         return False
-    if _QUANTITY.findall(s_clean) and not set(_QUANTITY.findall(s_clean)).issubset(
-        set(_QUANTITY.findall(p_clean))
-    ):
+    s_nums = _en_quantity_set(s_clean)
+    if s_nums and not s_nums.issubset(_en_quantity_set(p_clean)):
         return False
     if set(w.lower() for w in _EN_POLARITY_RE.findall(s_clean)) - set(
         w.lower() for w in _EN_POLARITY_RE.findall(p_clean)
     ):
         return False
-    p_words = re.findall(r"[a-z0-9']+", p_clean.lower().replace("’", "'"))
-    s_words = re.findall(r"[a-z0-9']+", s_clean.lower().replace("’", "'"))
+    p_words = _en_normalise_number_tokens(
+        re.findall(r"[a-z0-9']+", p_clean.lower().replace("’", "'"))
+    )
+    s_words = _en_normalise_number_tokens(
+        re.findall(r"[a-z0-9']+", s_clean.lower().replace("’", "'"))
+    )
     width = len(s_words)
     if width < 3 or width > len(p_words):
         return False
@@ -299,6 +332,31 @@ def _en_secondary_covered_by_primary(primary_text: str, secondary_text: str) -> 
                 break
         if ok and exact >= min_exact:
             return True
+    # Allow a 1-token word-split/merge (e.g. 'Suisui' vs 'Sui Sui', 'Chuyuan' vs 'Chou Yuan')
+    # via SequenceMatcher over the best local primary window of comparable length.
+    if width >= 4:
+        best_win_ratio = 0.0
+        for win_len in (width - 1, width, width + 1, width + 2):
+            if win_len < 3 or win_len > len(p_words):
+                continue
+            for start in range(0, len(p_words) - win_len + 1):
+                window = p_words[start:start + win_len]
+                # Require strong word-sequence agreement (exact or fuzzy) and high compact char ratio.
+                s_join = "".join(s_words)
+                w_join = "".join(window)
+                char_ratio = SequenceMatcher(None, s_join, w_join).ratio()
+                if char_ratio > best_win_ratio:
+                    best_win_ratio = char_ratio
+                if char_ratio >= 0.84:
+                    shared = sum(
+                        1 for sw in s_words
+                        if any(
+                            sw == pw or SequenceMatcher(None, sw, pw).ratio() >= 0.60
+                            for pw in window
+                        )
+                    )
+                    if shared >= max(3, int(width * 0.75)):
+                        return True
     return False
 
 
@@ -419,7 +477,9 @@ def build_source_union(
                         key=lambda row: (_coverage(target, row), -row.position),
                         reverse=True,
                     )
-                    if _en_secondary_covered_by_primary(ov.cue.text, secondary.text)
+                    if _en_secondary_covered_by_primary(
+                        ov.cue.text, secondary.text, allow_question_superset=True,
+                    )
                 ),
                 None,
             )
@@ -452,6 +512,38 @@ def build_source_union(
                         ):
                             parent_cand.secondary_end = secondary.end
                 continue
+            if len(overlaps) >= 2:
+                chrono_overlaps = sorted(overlaps, key=lambda row: (row.start, row.position))
+                combined_primary_text = " ".join(
+                    ov.cue.text.strip() for ov in chrono_overlaps if ov.cue.text.strip()
+                )
+                if _en_secondary_covered_by_primary(
+                    combined_primary_text, secondary.text, allow_question_superset=True,
+                ):
+                    sec_piece = secondary.text.strip()
+                    # Attach straddling evidence to an overlapping parent that lacks secondary,
+                    # otherwise keep both parents' existing secondary evidence intact without
+                    # emitting a duplicate capcut_missing orphan.
+                    missing_parent = next(
+                        (
+                            primary_by_key[ov.key]
+                            for ov in sorted(
+                                chrono_overlaps,
+                                key=lambda row: (_coverage(target, row), -row.position),
+                                reverse=True,
+                            )
+                            if not primary_by_key[ov.key].secondary_evidence
+                        ),
+                        None,
+                    )
+                    if missing_parent is not None and sec_piece:
+                        missing_parent.secondary_evidence = sec_piece
+                        missing_parent.secondary_start = secondary.start
+                        missing_parent.secondary_end = secondary.end
+                        missing_parent.flags = [
+                            f for f in (missing_parent.flags or []) if f != "whisper_missing"
+                        ]
+                    continue
         union.append(SourceCandidate(
             key=secondary_key, start=secondary.start, end=secondary.end,
             primary_evidence="", secondary_evidence=secondary.text,

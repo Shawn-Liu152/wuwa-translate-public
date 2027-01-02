@@ -12,7 +12,9 @@ def _local_only_term(term, target, scope_layout):
                   ((term.casefold() == 'blade' and target == '长刃')
                    or (term.casefold() == 'tide' and target == '黑潮')
                    or (term.casefold() == 'works' and target == '生效')
-                   or (term.casefold() == 'ultimate' and target == '大招')))
+                   or (term.casefold() == 'ultimate' and target == '大招')
+                   or (term.casefold() == 'launch' and target == '击飞')
+                   or (term.casefold() == 'window' and target in {'输出窗口期', '输出窗口', '窗口期'})))
 
 
 def unscoped_game_terms(glossary, source_language='en', *, scope_layout='source-local-v2'):
@@ -45,6 +47,18 @@ def scoped_term_hints(source, glossary, source_language='en', *, scope_layout='s
     ASR capitalization, nor a different ID provides word-sense evidence.
     """
     hints = dict(glossary or {})
+    if source_language == 'ko':
+        for term, target in list(hints.items()):
+            if term == '아메시스트' and target == '哀莫西什':
+                gemstone_ctx = bool(re.search(r'보석|탄생석|자수정|석어|원석|보석말|광물', source))
+                character_ctx = bool(re.search(
+                    r'캐릭터|공명자|공명\s*해방|스킬|반주|딜러|픽업|버전|오성|5성|응결|대검|'
+                    r'전투|형태|분신|팀원|파티|조화\s*유지|메커니즘|공격|피해량|버프|스탯',
+                    source,
+                ))
+                if gemstone_ctx and not character_ctx:
+                    hints.pop(term, None)
+        return hints
     if source_language != 'en':
         return hints
     compound_spans = None
@@ -107,6 +121,33 @@ def scoped_term_hints(source, glossary, source_language='en', *, scope_layout='s
             if occurrences and all(
                 re.match(r'[\s-]+up\b', source[m.end():], re.I) for m in occurrences
             ):
+                hints.pop(term)
+        elif term.casefold() == 'launch' and target == '击飞':
+            combat_launch = bool(re.search(
+                r'\b(?:airborne|mid-?air|juggle|knock|enemy|enemies|boss|combo|attack|hit|hits|strike|skill|heavy\s+attack)\b',
+                source, re.I,
+            ))
+            release_launch = bool(re.search(
+                r'\b(?:patch|version|banner|phase|beta|game|update|release|until|january|february|march|april|may|june|july|august|september|october|november|december|live|server|day|date)\b',
+                source, re.I,
+            ))
+            if release_launch or not combat_launch:
+                hints.pop(term)
+        elif term.casefold() == 'window' and target in {'输出窗口期', '输出窗口', '窗口期'}:
+            combat_window = bool(re.search(
+                r'\b(?:dps|damage|dmg|burst|rotation|combo|buff|debuff|cooldown|cd|'
+                r'attack|dodge|parry|counter|stagger|vulnerability|iframe|invincibility|'
+                r'boss|uptime|downtime|proc|cast|opening)\b',
+                source, re.I,
+            ))
+            schedule_window = bool(re.search(
+                r'\b(?:marketing|drip|beta|release|patch|banner|rerun|schedule|timeline|'
+                r'event|update|launch|reveal|valentine|holiday|date|skin|outfit|pre-?load|'
+                r'january|february|march|april|may|june|july|august|september|october|'
+                r'november|december|browser|app|software|door|glass|curtain)\b',
+                source, re.I,
+            ))
+            if schedule_window or not combat_window:
                 hints.pop(term)
         elif term.casefold() == 'ultimate' and target == '大招':
             occurrences = _term_occurrences(source, term)

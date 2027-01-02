@@ -280,10 +280,34 @@ class GlossaryDB:
         finally:
             conn.close()
 
+    def _read_only_supplements(self, game: str, language: str) -> Dict[str, str]:
+        """Load optional read-only term supplements without touching glossary.db."""
+        sup_path = os.path.join(os.path.dirname(self._db_path), "term_supplements.json")
+        if not os.path.isfile(sup_path):
+            return {}
+        try:
+            with open(sup_path, encoding="utf-8-sig") as stream:
+                payload = json.load(stream)
+        except (OSError, ValueError, json.JSONDecodeError):
+            return {}
+        game_map = payload.get(game)
+        if not isinstance(game_map, dict):
+            return {}
+        lang_map = game_map.get(language)
+        if not isinstance(lang_map, dict):
+            return {}
+        return {
+            unicodedata.normalize("NFKC", str(k).strip()): str(v).strip()
+            for k, v in lang_map.items()
+            if str(k).strip() and str(v).strip()
+        }
+
     def arbitration_terms(self, game: str, language: str) -> Dict[str, str]:
         """Read the task glossary and overlay the JA/KO seeds without writing."""
         rows = self.list_all(game=game, source_language=language) if os.path.isfile(self._db_path) else []
         terms = {row["source_term"]: row["target_term"] for row in rows}
+        for source, target in self._read_only_supplements(game, language).items():
+            terms.setdefault(source, target)
         if language in {"ja", "ko"}:
             for source, target, seed_game, _, lang, *_ in _shipped_rows(os.path.dirname(self._db_path)):
                 if game == seed_game and language == lang:
@@ -489,10 +513,13 @@ class GlossaryDB:
         })["source_language"]
         if (self._all_terms is None or self._all_terms_game != game
                 or self._all_terms_language != source_language):
-            self._all_terms = {
+            loaded = {
                 item["source_term"]: item["target_term"]
                 for item in self.list_all(game=game, source_language=source_language)
             }
+            for sup_src, sup_tgt in self._read_only_supplements(game, source_language).items():
+                loaded.setdefault(sup_src, sup_tgt)
+            self._all_terms = loaded
             self._all_terms_game = game
             self._all_terms_language = source_language
         searchable_text = text
@@ -591,6 +618,7 @@ class GlossaryDB:
             index_by_size.setdefault(count, {}).setdefault(len(term), []).append(
                 (official, chinese, term, _name_mask(term))
             )
+        from pipeline.entity_resolution import _EN_COMMON_WORDS
         for word_count in sorted(index_by_size):
             by_length = index_by_size[word_count]
             if word_count < 1 or word_count > 3:
@@ -607,6 +635,7 @@ class GlossaryDB:
                     or normalised in exact_normalised
                     or normalised in evaluated
                     or normalised in _FUZZY_NAME_STOPWORDS
+                    or (word_count == 1 and normalised in _EN_COMMON_WORDS)
                     or (not has_name_casing and len(normalised) < 6)
                 ):
                     continue
